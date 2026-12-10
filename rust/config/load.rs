@@ -78,18 +78,32 @@ pub fn resolve_default_config_path_with_roots(
     candidates.into_iter().find(|path| path.is_file())
 }
 
-/// Detects config format from file extension, falling back to leading `[` content sniffing.
+/// Detects config format from file extension, falling back to leading `#`-comment-skipped `[` sniffing.
 #[must_use]
 pub fn detect_format(path: &Path, content: &str) -> ConfigSourceKind {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("toml") => ConfigSourceKind::Toml,
         Some(ext) if ext.eq_ignore_ascii_case("conf") => ConfigSourceKind::Conf,
         _ => {
-            if content.trim_start().starts_with('[') {
-                ConfigSourceKind::Toml
-            } else {
-                ConfigSourceKind::Conf
+            let mut rest = content.as_bytes();
+            while let Some(&b) = rest.first() {
+                if b == b'#' {
+                    if let Some(nl) = rest.iter().position(|&c| c == b'\n') {
+                        rest = &rest[nl + 1..];
+                    } else {
+                        return ConfigSourceKind::Conf;
+                    }
+                } else if b.is_ascii_whitespace() {
+                    rest = &rest[1..];
+                } else {
+                    return if b == b'[' {
+                        ConfigSourceKind::Toml
+                    } else {
+                        ConfigSourceKind::Conf
+                    };
+                }
             }
+            ConfigSourceKind::Conf
         }
     }
 }
@@ -498,9 +512,9 @@ impl LoadState {
         ordered_sections.sort_by_key(|(line, _, _)| *line);
 
         for (_, sec_name, sec_val) in ordered_sections {
-            let (sec_line, sec_raw) = locator.find_section_or_key(&sec_name, 0, &sec_name);
             match sec_name.as_str() {
                 "global" => {
+                    let (sec_line, sec_raw) = locator.find_section_header(&sec_name, 0);
                     let toml::Value::Table(entries) = sec_val else {
                         self.errors.record_error(
                             Some(&file_str),
@@ -513,6 +527,7 @@ impl LoadState {
                     self.apply_toml_global(file, &file_str, &locator, entries, depth);
                 }
                 "var" => {
+                    let (sec_line, sec_raw) = locator.find_section_header(&sec_name, 0);
                     let toml::Value::Table(entries) = sec_val else {
                         self.errors.record_error(
                             Some(&file_str),
@@ -525,6 +540,7 @@ impl LoadState {
                     self.apply_toml_vars(&file_str, &locator, entries);
                 }
                 "env" => {
+                    let (sec_line, sec_raw) = locator.find_section_header(&sec_name, 0);
                     let toml::Value::Table(entries) = sec_val else {
                         self.errors.record_error(
                             Some(&file_str),
@@ -563,6 +579,7 @@ impl LoadState {
                     );
                 }
                 "rule" => {
+                    let (sec_line, sec_raw) = locator.find_section_header(&sec_name, 0);
                     let toml::Value::Table(rules) = sec_val else {
                         self.errors.record_error(
                             Some(&file_str),
@@ -581,16 +598,31 @@ impl LoadState {
                     }
                 }
                 rule_type if rule_type == "tag_rule" || rule_defer_reason(rule_type).is_some() => {
+                    let (sec_line, sec_raw) = locator.find_section_header(&sec_name, 0);
                     self.apply_toml_rule_entries(
                         file, &file_str, &locator, &sec_name, &sec_name, sec_line, sec_raw, sec_val,
                     );
                 }
-                other => {
+                other if matches!(sec_val, toml::Value::Table(_)) => {
+                    let (sec_line, sec_raw) = locator.find_section_header(other, 0);
                     self.errors.record_error(
                         Some(&file_str),
                         sec_line,
                         Some(sec_raw),
-                        format!("unknown TOML section or top-level key '{other}'"),
+                        format!("unknown TOML section '[{other}]'"),
+                    );
+                }
+                _ => {
+                    let (line, raw_line) = locator.find_root_key(&sec_name);
+                    self.apply_toml_entry(
+                        file,
+                        &file_str,
+                        line,
+                        raw_line,
+                        &sec_name,
+                        sec_val,
+                        depth,
+                        "TOML root",
                     );
                 }
             }
@@ -651,88 +683,88 @@ impl LoadState {
         ordered.sort_by_key(|(line, _, _, _)| *line);
 
         for (line, raw_line, key, v) in ordered {
-            match v {
-                toml::Value::Table(_) => {
+            self.apply_toml_entry(file, file_str, line, raw_line, &key, v, depth, "[global]");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_toml_entry(
+        &mut self,
+        file: &Path,
+        file_str: &str,
+        line: usize,
+        raw_line: &str,
+        key: &str,
+        v: toml::Value,
+        depth: usize,
+        ctx_label: &str,
+    ) {
+        match v {
+            toml::Value::Table(_) => {
+                self.errors.record_error(
+                    Some(file_str),
+                    line,
+                    Some(raw_line),
+                    format!("unexpected nested table for key '{key}' in {ctx_label}"),
+                );
+            }
+            toml::Value::Array(items) => {
+                if !comma_list_allows_toml_array(key) {
                     self.errors.record_error(
                         Some(file_str),
                         line,
                         Some(raw_line),
-                        format!("unexpected nested table for key '{key}' in [global]"),
+                        format!("unexpected array value for scalar key '{key}' in {ctx_label}"),
                     );
+                    return;
                 }
-                toml::Value::Array(items) => {
-                    if !comma_list_allows_toml_array(&key) {
-                        self.errors.record_error(
-                            Some(file_str),
-                            line,
-                            Some(raw_line),
-                            format!("unexpected array value for scalar key '{key}' in [global]"),
-                        );
-                        continue;
-                    }
-                    let mut scalars = Vec::with_capacity(items.len());
-                    let mut valid = true;
-                    for item in items {
-                        match toml_scalar_string(item, true) {
-                            Some(s) => {
-                                let exp =
-                                    self.vars.expand(&s, Some(file_str), line, &mut self.errors);
-                                scalars.push(exp);
-                            }
-                            None => {
-                                self.errors.record_error(
-                                    Some(file_str),
-                                    line,
-                                    Some(raw_line),
-                                    format!("array element must be scalar for key '{key}'"),
-                                );
-                                valid = false;
-                                break;
-                            }
+                let mut scalars = Vec::with_capacity(items.len());
+                for item in items {
+                    match toml_scalar_string(item, true) {
+                        Some(s) => {
+                            let exp = self.vars.expand(&s, Some(file_str), line, &mut self.errors);
+                            scalars.push(exp);
                         }
-                    }
-                    if !valid {
-                        continue;
-                    }
-                    if matches!(
-                        key.as_str(),
-                        "source" | "source_optional" | "exec" | "exec_once"
-                    ) {
-                        for elem in scalars {
-                            self.apply_conf_option(
-                                file, file_str, line, raw_line, &key, &elem, depth,
+                        None => {
+                            self.errors.record_error(
+                                Some(file_str),
+                                line,
+                                Some(raw_line),
+                                format!("array element must be scalar for key '{key}'"),
                             );
+                            return;
                         }
-                    } else {
-                        let joined = scalars.join(",");
-                        self.apply_conf_option(
-                            file, file_str, line, raw_line, &key, &joined, depth,
-                        );
                     }
                 }
-                other => {
-                    let is_color = lookup_global_option(&key)
-                        .is_some_and(|spec| spec.value_kind == GlobalValueKind::Color);
-                    let scalar = match (&other, is_color) {
-                        (toml::Value::Integer(n), true) => {
-                            u32::try_from(*n).ok().map(|u| format!("0x{u:08x}"))
-                        }
-                        _ => None,
+                if matches!(key, "source" | "source_optional" | "exec" | "exec_once") {
+                    for elem in scalars {
+                        self.apply_conf_option(file, file_str, line, raw_line, key, &elem, depth);
                     }
-                    .or_else(|| toml_scalar_string(other, true));
-                    let Some(scalar) = scalar else {
-                        unreachable!("tables and arrays handled above");
-                    };
-                    if key == "var" {
-                        self.apply_var_assignment(file_str, line, raw_line, &scalar);
-                    } else {
-                        let expanded =
-                            self.vars
-                                .expand(&scalar, Some(file_str), line, &mut self.errors);
-                        self.apply_conf_option(
-                            file, file_str, line, raw_line, &key, &expanded, depth,
-                        );
+                } else {
+                    let joined = scalars.join(",");
+                    self.apply_conf_option(file, file_str, line, raw_line, key, &joined, depth);
+                }
+            }
+            other => {
+                let is_color = lookup_global_option(key)
+                    .is_some_and(|spec| spec.value_kind == GlobalValueKind::Color);
+                let scalar = match (&other, is_color) {
+                    (toml::Value::Integer(n), true) => {
+                        u32::try_from(*n).ok().map(|u| format!("0x{u:08x}"))
                     }
+                    _ => None,
+                }
+                .or_else(|| toml_scalar_string(other, true));
+                let Some(scalar) = scalar else {
+                    unreachable!("tables and arrays handled above");
+                };
+                if key == "var" {
+                    self.apply_var_assignment(file_str, line, raw_line, &scalar);
+                } else {
+                    let expanded =
+                        self.vars
+                            .expand(&scalar, Some(file_str), line, &mut self.errors);
+                    self.apply_conf_option(file, file_str, line, raw_line, key, &expanded, depth);
                 }
             }
         }
@@ -1079,12 +1111,23 @@ impl<'a> TomlLocator<'a> {
     }
 
     fn section_start_line(&self, prefix: &str) -> usize {
+        if let Some((_, _, _, line)) = self
+            .keys
+            .iter()
+            .find(|(sec, idx, k, _)| sec.is_empty() && *idx == 0 && k == prefix)
+        {
+            return *line;
+        }
         self.sections
             .iter()
             .filter(|(sec, _, _)| sec == prefix || sec.starts_with(&format!("{prefix}.")))
             .map(|(_, _, line)| *line)
             .min()
             .unwrap_or(1)
+    }
+
+    fn find_root_key(&self, key: &str) -> (usize, &str) {
+        self.find_section_or_key("", 0, key)
     }
 
     fn find_section_header(&self, section: &str, occ: usize) -> (usize, &str) {
@@ -1441,6 +1484,118 @@ layout_name = \"tile\"
                 .unapplied_options
                 .iter()
                 .any(|item| item.key.contains("scroller"))
+        );
+    }
+
+    #[test]
+    fn toml_root_keys_before_global_apply_and_preserve_override_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_only = dir.path().join("root.toml");
+        fs::write(
+            &root_only,
+            "\
+gap_outer_horizontal = 40
+
+[global]
+gap_inner_horizontal = 16
+",
+        )
+        .unwrap();
+        let loaded = MangoConfig::load(Some(&root_only)).unwrap();
+        assert!(!loaded.errors.has_errors());
+        assert_eq!(loaded.layout.gap_outer_horizontal, 40);
+        assert_eq!(loaded.layout.gap_inner_horizontal, 16);
+
+        let override_toml = dir.path().join("override.toml");
+        let child_toml = dir.path().join("child.toml");
+        fs::write(
+            &child_toml,
+            "\
+[global]
+gap_outer_horizontal = 32
+gap_inner_horizontal = 14
+",
+        )
+        .unwrap();
+        fs::write(
+            &override_toml,
+            "\
+gap_outer_horizontal = 40
+gap_outer_vertical = 18
+
+[global]
+gap_outer_horizontal = 22
+source = \"./child.toml\"
+gap_outer_vertical = 36
+",
+        )
+        .unwrap();
+        let over = MangoConfig::load(Some(&override_toml)).unwrap();
+        assert!(!over.errors.has_errors());
+        // Line order: root outer_h=40 -> [global] outer_h=22 -> child outer_h=32;
+        // outer_v=18 -> [global] outer_v=36 (line after child include stays 36).
+        assert_eq!(over.layout.gap_outer_horizontal, 32);
+        assert_eq!(over.layout.gap_inner_horizontal, 14);
+        assert_eq!(over.layout.gap_outer_vertical, 36);
+    }
+
+    #[test]
+    fn extensionless_config_with_leading_comments_detects_toml_and_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let extless = dir.path().join("mango-config");
+        let content = "\
+# leading comment
+   # indented comment
+
+[global]
+gap_outer_horizontal = 40
+gap_inner_horizontal = 12
+";
+        fs::write(&extless, content).unwrap();
+        assert_eq!(detect_format(&extless, content), ConfigSourceKind::Toml);
+
+        let loaded = MangoConfig::load(Some(&extless)).unwrap();
+        assert!(!loaded.errors.has_errors());
+        assert_eq!(loaded.layout.gap_outer_horizontal, 40);
+        assert_eq!(loaded.layout.gap_inner_horizontal, 12);
+
+        let crlf_content = "# crlf comment\r\n[global]\r\ngap_outer_horizontal = 44\r\n";
+        assert_eq!(
+            detect_format(Path::new("noext"), crlf_content),
+            ConfigSourceKind::Toml
+        );
+        let conf_content = "# comment\ngap_outer_horizontal=40\n";
+        assert_eq!(
+            detect_format(Path::new("noext"), conf_content),
+            ConfigSourceKind::Conf
+        );
+    }
+
+    #[test]
+    fn conf_include_override_order_and_tag_zero_match_upstream_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child.conf");
+        let main_conf = dir.path().join("main.conf");
+        fs::write(&child, "gap_outer_horizontal=34\ngap_inner_horizontal=18\n").unwrap();
+        fs::write(
+            &main_conf,
+            "\
+gap_outer_horizontal=40
+source=./child.conf
+gap_inner_horizontal=8
+tag_rule=id:0,layout_name:tile
+",
+        )
+        .unwrap();
+        let loaded = MangoConfig::load(Some(&main_conf)).unwrap();
+        assert!(!loaded.errors.has_errors());
+        assert_eq!(loaded.layout.gap_outer_horizontal, 34);
+        assert_eq!(loaded.layout.gap_inner_horizontal, 8);
+        assert!(
+            loaded
+                .unapplied_options
+                .iter()
+                .any(|item| item.key.contains("tag_rule.id(0|10..=31)"))
         );
     }
 }

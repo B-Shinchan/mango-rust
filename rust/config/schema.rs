@@ -991,13 +991,13 @@ pub(crate) fn parse_tag_rule_pairs(
                     rule.id_wildcard = true;
                     rule.id = None;
                 } else if let Some(id) =
-                    parse_ranged_i32("tag_rule.id", val, 1, 31, file, line, raw_line, errors)
+                    parse_ranged_i32("tag_rule.id", val, 0, 31, file, line, raw_line, errors)
                 {
                     rule.id_wildcard = false;
                     rule.id = Some(id as u32);
-                    if id > crate::tags::TAG_COUNT as i32 {
+                    if id == 0 || id > crate::tags::TAG_COUNT as i32 {
                         deferred_notes.push(DeferredNote {
-                            key: "tag_rule.id>9",
+                            key: "tag_rule.id(0|10..=31)",
                             line,
                             reason: "active compositor runtime currently exposes tags 1..=9",
                         });

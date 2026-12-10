@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use smithay::{
     backend::allocator::dmabuf::Dmabuf,
@@ -28,10 +28,156 @@ use crate::{
 
 pub(crate) type DmabufValidator = Box<dyn FnMut(&Dmabuf) -> bool>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct OutputState {
+    pub(crate) view: TagSet,
+    pub(crate) layouts: [Layout; TAG_COUNT],
+    pub(crate) master_counts: [usize; TAG_COUNT],
+    pub(crate) master_factors: [f32; TAG_COUNT],
+    pub(crate) focus_by_tag: [Option<Window>; TAG_COUNT],
+}
+
+impl OutputState {
+    fn from_config(config: &MangoConfig, monitor: Option<MonitorMatch<'_>>) -> Self {
+        Self {
+            view: TagSet::FIRST,
+            layouts: std::array::from_fn(|index| {
+                config.resolve_tag_settings(index + 1, monitor).layout
+            }),
+            master_counts: std::array::from_fn(|index| {
+                config.resolve_tag_settings(index + 1, monitor).master_count
+            }),
+            master_factors: std::array::from_fn(|index| {
+                config
+                    .resolve_tag_settings(index + 1, monitor)
+                    .master_factor
+            }),
+            focus_by_tag: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+/// Per-output tag, layout, master, and focus state isolated across outputs.
+pub(crate) struct OutputRegistry {
+    outputs: BTreeMap<String, OutputState>,
+    default_state: OutputState,
+    active_output: Option<String>,
+}
+
+impl OutputRegistry {
+    pub(crate) fn new(config: &MangoConfig) -> Self {
+        Self {
+            outputs: BTreeMap::new(),
+            default_state: OutputState::from_config(config, None),
+            active_output: None,
+        }
+    }
+
+    pub(crate) fn register_output(&mut self, config: &MangoConfig, output: &Output) {
+        let props = output.physical_properties();
+        let name = output.name();
+        let mon = MonitorMatch {
+            name: &name,
+            make: (!props.make.is_empty()).then_some(props.make.as_str()),
+            model: (!props.model.is_empty()).then_some(props.model.as_str()),
+            serial: None,
+        };
+        let state = OutputState::from_config(config, Some(mon));
+        self.outputs.entry(name.clone()).or_insert(state);
+        if self.active_output.is_none() {
+            self.active_output = Some(name);
+        }
+    }
+
+    pub(crate) fn remove_output(
+        &mut self,
+        removed_name: &str,
+        space_fallback: Option<String>,
+    ) -> Option<String> {
+        self.outputs.remove(removed_name);
+        let fallback = space_fallback.or_else(|| self.outputs.keys().next().cloned());
+        if self.active_output.as_deref() == Some(removed_name) {
+            self.active_output = fallback.clone();
+        }
+        fallback
+    }
+
+    pub(crate) fn active_name(&self) -> Option<String> {
+        self.active_output.clone()
+    }
+
+    pub(crate) fn set_active(&mut self, name: String) {
+        self.active_output = Some(name);
+    }
+
+    pub(crate) fn state_for(&self, name: Option<&str>) -> &OutputState {
+        name.and_then(|key| self.outputs.get(key))
+            .unwrap_or(&self.default_state)
+    }
+
+    pub(crate) fn state_for_mut(&mut self, name: Option<&str>) -> &mut OutputState {
+        if let Some(key) = name
+            && self.outputs.contains_key(key)
+        {
+            return self.outputs.get_mut(key).expect("key checked above");
+        }
+        &mut self.default_state
+    }
+
+    pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut OutputState> {
+        self.outputs.get_mut(name)
+    }
+
+    pub(crate) fn set_layout(&mut self, output_name: Option<&str>, layout: Layout) {
+        let state = self.state_for_mut(output_name);
+        let idx = state.view.first();
+        state.layouts[idx] = layout;
+    }
+
+    pub(crate) fn set_view(&mut self, output_name: Option<&str>, tags: TagSet) -> bool {
+        let state = self.state_for_mut(output_name);
+        if state.view == tags {
+            return false;
+        }
+        state.view = tags;
+        true
+    }
+
+    pub(crate) fn forget_focus(&mut self, window: &Window) {
+        for focus in &mut self.default_state.focus_by_tag {
+            if focus.as_ref() == Some(window) {
+                *focus = None;
+            }
+        }
+        for state in self.outputs.values_mut() {
+            for focus in &mut state.focus_by_tag {
+                if focus.as_ref() == Some(window) {
+                    *focus = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn layout_for(&self, output_name: &str, index: usize) -> Layout {
+        self.state_for(Some(output_name)).layouts[index]
+    }
+
+    pub(crate) fn view_for(&self, output_name: &str) -> TagSet {
+        self.state_for(Some(output_name)).view
+    }
+
+    #[cfg(test)]
+    pub(crate) fn master_settings_for(&self, output_name: &str, index: usize) -> (usize, f32) {
+        let state = self.state_for(Some(output_name));
+        (state.master_counts[index], state.master_factors[index])
+    }
+}
+
 pub(crate) struct ClientWindow {
     pub(crate) id: u64,
     pub(crate) window: Window,
     pub(crate) tags: TagSet,
+    pub(crate) output_name: Option<String>,
     pub(crate) geometry: Rectangle<i32, Logical>,
     mapped: bool,
 }
@@ -56,11 +202,7 @@ pub(crate) struct Desktop {
     pub(crate) config: MangoConfig,
     windows: Vec<ClientWindow>,
     next_window_id: u64,
-    layouts: [Layout; TAG_COUNT],
-    master_counts: [usize; TAG_COUNT],
-    master_factors: [f32; TAG_COUNT],
-    focus_by_tag: [Option<Window>; TAG_COUNT],
-    view: TagSet,
+    output_states: OutputRegistry,
 }
 
 impl Desktop {
@@ -78,12 +220,7 @@ impl Desktop {
         seat.add_keyboard(Default::default(), 250, 25)?;
         seat.add_pointer();
 
-        let layouts =
-            std::array::from_fn(|index| config.resolve_tag_settings(index + 1, None).layout);
-        let master_counts =
-            std::array::from_fn(|index| config.resolve_tag_settings(index + 1, None).master_count);
-        let master_factors =
-            std::array::from_fn(|index| config.resolve_tag_settings(index + 1, None).master_factor);
+        let output_states = OutputRegistry::new(&config);
 
         Ok(Self {
             space: Space::default(),
@@ -108,28 +245,31 @@ impl Desktop {
             config,
             windows: Vec::new(),
             next_window_id: 1,
-            layouts,
-            master_counts,
-            master_factors,
-            focus_by_tag: std::array::from_fn(|_| None),
-            view: TagSet::FIRST,
+            output_states,
         })
     }
 
+    /// Registers a newly mapped output with isolated per-output tag/layout/master state.
     pub(crate) fn apply_tag_rules_for_output(&mut self, output: &Output) {
-        let props = output.physical_properties();
-        let name = output.name();
-        let mon = MonitorMatch {
-            name: &name,
-            make: (!props.make.is_empty()).then_some(props.make.as_str()),
-            model: (!props.model.is_empty()).then_some(props.model.as_str()),
-            serial: None,
-        };
-        for index in 0..TAG_COUNT {
-            let resolved = self.config.resolve_tag_settings(index + 1, Some(mon));
-            self.layouts[index] = resolved.layout;
-            self.master_counts[index] = resolved.master_count;
-            self.master_factors[index] = resolved.master_factor;
+        self.output_states.register_output(&self.config, output);
+        self.relayout();
+    }
+
+    /// Removes per-output state cleanly when an output disconnects and migrates orphaned clients.
+    pub(crate) fn remove_output(&mut self, output: &Output) {
+        let removed_name = output.name();
+        let space_fallback = self
+            .space
+            .outputs()
+            .find(|other| other.name() != removed_name)
+            .map(Output::name);
+        let fallback = self
+            .output_states
+            .remove_output(&removed_name, space_fallback);
+        for entry in &mut self.windows {
+            if entry.output_name.as_deref() == Some(removed_name.as_str()) {
+                entry.output_name = fallback.clone();
+            }
         }
         self.relayout();
     }
@@ -158,10 +298,13 @@ impl Desktop {
     }
 
     pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
+        let view = self.view();
+        let output_name = self.active_output_name();
         self.windows.push(ClientWindow {
             id: self.next_window_id,
             window: Window::new_wayland_window(surface),
-            tags: self.view,
+            tags: view,
+            output_name,
             geometry: Rectangle::default(),
             mapped: false,
         });
@@ -191,16 +334,22 @@ impl Desktop {
             toplevel.reset_initial_configure_sent();
             let window = entry.window.clone();
             self.space.unmap_elem(&window);
-            self.forget_focus(&window);
+            self.output_states.forget_focus(&window);
             self.relayout();
         } else if !toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
         } else if !entry.mapped && buffered {
+            let active_name = self.active_output_name();
+            let view = self.view();
             let mut entry = self.windows.remove(index);
             entry.mapped = true;
-            entry.tags = self.view;
-            self.focus_by_tag[self.view.first()] = Some(entry.window.clone());
+            entry.output_name = active_name.clone();
+            entry.tags = view;
+            let window = entry.window.clone();
             self.windows.insert(0, entry);
+            self.output_states
+                .state_for_mut(active_name.as_deref())
+                .focus_by_tag[view.first()] = Some(window);
             self.relayout();
         }
     }
@@ -216,22 +365,38 @@ impl Desktop {
         };
         let entry = self.windows.remove(index);
         self.space.unmap_elem(&entry.window);
-        self.forget_focus(&entry.window);
+        self.output_states.forget_focus(&entry.window);
         self.relayout();
     }
 
-    fn forget_focus(&mut self, window: &Window) {
-        for focus in &mut self.focus_by_tag {
-            if focus.as_ref() == Some(window) {
-                *focus = None;
-            }
-        }
+    fn active_output_name(&self) -> Option<String> {
+        self.output_states
+            .active_name()
+            .or_else(|| self.space.outputs().next().map(Output::name))
     }
 
-    fn visible(&self) -> impl Iterator<Item = &Window> {
+    fn state_for_name(&self, name: Option<&str>) -> &OutputState {
+        self.output_states.state_for(name)
+    }
+
+    fn active_state(&self) -> &OutputState {
+        let name = self.active_output_name();
+        self.state_for_name(name.as_deref())
+    }
+
+    fn active_state_mut(&mut self) -> &mut OutputState {
+        let name = self.active_output_name();
+        self.output_states.state_for_mut(name.as_deref())
+    }
+
+    fn visible_for(&self, output_name: &str, view: TagSet) -> impl Iterator<Item = &Window> {
         self.windows
             .iter()
-            .filter(|entry| entry.mapped && self.view.intersects(entry.tags))
+            .filter(move |entry| {
+                entry.mapped
+                    && entry.output_name.as_deref() == Some(output_name)
+                    && view.intersects(entry.tags)
+            })
             .map(|entry| &entry.window)
     }
 
@@ -240,76 +405,120 @@ impl Desktop {
     }
 
     pub(crate) fn focused(&self) -> Option<&Window> {
-        self.focus_by_tag[self.view.first()].as_ref()
+        let state = self.active_state();
+        state.focus_by_tag[state.view.first()].as_ref()
+    }
+
+    pub(crate) fn focused_for(&self, output_name: &str) -> Option<&Window> {
+        let state = self.state_for_name(Some(output_name));
+        state.focus_by_tag[state.view.first()].as_ref()
     }
 
     pub(crate) fn view(&self) -> TagSet {
-        self.view
+        self.active_state().view
     }
 
-    pub(crate) fn layout(&self, index: usize) -> Layout {
-        self.layouts[index]
+    pub(crate) fn view_for(&self, output_name: &str) -> TagSet {
+        self.output_states.view_for(output_name)
+    }
+
+    pub(crate) fn layout_for(&self, output_name: &str, index: usize) -> Layout {
+        self.output_states.layout_for(output_name, index)
     }
 
     pub(crate) fn relayout(&mut self) {
-        let Some(bounds) = self
+        let mapped_outputs: Vec<(String, Rectangle<i32, Logical>)> = self
             .space
             .outputs()
-            .next()
-            .and_then(|output| self.space.output_geometry(output))
-        else {
+            .filter_map(|output| {
+                self.space
+                    .output_geometry(output)
+                    .map(|bounds| (output.name(), bounds))
+            })
+            .collect();
+        let Some(first_output) = mapped_outputs.first().map(|(name, _)| name.clone()) else {
             return;
         };
-        let visible: Vec<_> = self.visible().cloned().collect();
-        let hidden: Vec<_> = self
-            .windows
-            .iter()
-            .filter(|entry| !self.view.intersects(entry.tags))
-            .map(|entry| entry.window.clone())
-            .collect();
-        for window in hidden {
-            if self.space.element_location(&window).is_some() {
-                window.set_activated(false);
-                if let Some(toplevel) = window.toplevel() {
-                    toplevel.send_pending_configure();
-                }
-                self.space.unmap_elem(&window);
+
+        for entry in &mut self.windows {
+            if entry.output_name.is_none() {
+                entry.output_name = Some(first_output.clone());
             }
-        }
-        let tag_index = self.view.first();
-        let layout = self.layouts[tag_index];
-        let mut layout_config = self.config.layout;
-        layout_config.default_master_count = self.master_counts[tag_index];
-        layout_config.default_master_factor = self.master_factors[tag_index];
-        for (entry, tile) in self
-            .windows
-            .iter_mut()
-            .filter(|entry| entry.mapped && self.view.intersects(entry.tags))
-            .zip(layout.arrange_with_config(bounds.size, visible.len(), &layout_config))
-        {
-            if let Some(toplevel) = entry.window.toplevel() {
-                toplevel.with_pending_state(|state| {
-                    state.size = Some(tile.size);
-                    state.states.set(xdg_toplevel::State::TiledLeft);
-                    state.states.set(xdg_toplevel::State::TiledRight);
-                    state.states.set(xdg_toplevel::State::TiledTop);
-                    state.states.set(xdg_toplevel::State::TiledBottom);
-                });
-            }
-            entry.geometry = Rectangle::new(tile.loc + bounds.loc, tile.size);
-            self.space
-                .map_element(entry.window.clone(), entry.geometry.loc, false);
         }
 
-        let focus = self.focus_by_tag[self.view.first()]
-            .as_ref()
-            .filter(|window| visible.contains(window))
-            .cloned()
-            .or_else(|| visible.first().cloned());
-        self.focus(focus);
+        let active_name = self.active_output_name().unwrap_or(first_output);
+        let mut active_focus: Option<Window> = None;
+
+        for (out_name, bounds) in mapped_outputs {
+            let state = self.state_for_name(Some(&out_name)).clone();
+            let hidden: Vec<_> = self
+                .windows
+                .iter()
+                .filter(|entry| {
+                    entry.output_name.as_deref() == Some(out_name.as_str())
+                        && (!entry.mapped || !state.view.intersects(entry.tags))
+                })
+                .map(|entry| entry.window.clone())
+                .collect();
+            for window in hidden {
+                if self.space.element_location(&window).is_some() {
+                    window.set_activated(false);
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.send_pending_configure();
+                    }
+                    self.space.unmap_elem(&window);
+                }
+            }
+
+            let visible: Vec<_> = self.visible_for(&out_name, state.view).cloned().collect();
+            let tag_index = state.view.first();
+            let layout = state.layouts[tag_index];
+            let mut layout_config = self.config.layout;
+            layout_config.default_master_count = state.master_counts[tag_index];
+            layout_config.default_master_factor = state.master_factors[tag_index];
+
+            for (entry, tile) in self
+                .windows
+                .iter_mut()
+                .filter(|entry| {
+                    entry.mapped
+                        && entry.output_name.as_deref() == Some(out_name.as_str())
+                        && state.view.intersects(entry.tags)
+                })
+                .zip(layout.arrange_with_config(bounds.size, visible.len(), &layout_config))
+            {
+                if let Some(toplevel) = entry.window.toplevel() {
+                    toplevel.with_pending_state(|pending| {
+                        pending.size = Some(tile.size);
+                        pending.states.set(xdg_toplevel::State::TiledLeft);
+                        pending.states.set(xdg_toplevel::State::TiledRight);
+                        pending.states.set(xdg_toplevel::State::TiledTop);
+                        pending.states.set(xdg_toplevel::State::TiledBottom);
+                    });
+                }
+                entry.geometry = Rectangle::new(tile.loc + bounds.loc, tile.size);
+                self.space
+                    .map_element(entry.window.clone(), entry.geometry.loc, false);
+            }
+
+            let out_focus = state.focus_by_tag[tag_index]
+                .as_ref()
+                .filter(|window| visible.contains(window))
+                .cloned()
+                .or_else(|| visible.first().cloned());
+
+            if let Some(out_state) = self.output_states.get_mut(&out_name) {
+                out_state.focus_by_tag[tag_index] = out_focus.clone();
+            }
+            if out_name == active_name {
+                active_focus = out_focus;
+            }
+        }
+
+        self.apply_seat_focus(active_focus);
     }
 
-    pub(crate) fn focus(&mut self, focus: Option<Window>) {
+    fn apply_seat_focus(&mut self, focus: Option<Window>) {
         if let Some(window) = &focus {
             self.space.raise_element(window, false);
         }
@@ -326,12 +535,34 @@ impl Desktop {
                 .map(|toplevel| toplevel.wl_surface().clone());
             keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
         }
-        self.focus_by_tag[self.view.first()] = focus;
+    }
+
+    pub(crate) fn focus(&mut self, focus: Option<Window>) {
+        if let Some(window) = &focus
+            && let Some(owner) = self
+                .windows
+                .iter()
+                .find(|entry| &entry.window == window)
+                .and_then(|entry| entry.output_name.clone())
+        {
+            self.output_states.set_active(owner);
+        }
+        let state = self.active_state_mut();
+        let tag_idx = state.view.first();
+        state.focus_by_tag[tag_idx] = focus.clone();
+        self.apply_seat_focus(focus);
     }
 
     pub(crate) fn cycle_focus(&mut self, backwards: bool) {
-        let windows: Vec<_> = self.visible().cloned().collect();
-        let current = self.focus_by_tag[self.view.first()]
+        let Some(active_name) = self.active_output_name() else {
+            return;
+        };
+        let state = self.state_for_name(Some(&active_name));
+        let windows: Vec<_> = self
+            .visible_for(&active_name, state.view)
+            .cloned()
+            .collect();
+        let current = state.focus_by_tag[state.view.first()]
             .as_ref()
             .and_then(|focus| windows.iter().position(|window| window == focus));
         let next = if backwards {
@@ -350,7 +581,8 @@ impl Desktop {
     }
 
     pub(crate) fn close_focused(&self) {
-        if let Some(toplevel) = self.focus_by_tag[self.view.first()]
+        let state = self.active_state();
+        if let Some(toplevel) = state.focus_by_tag[state.view.first()]
             .as_ref()
             .and_then(Window::toplevel)
         {
@@ -359,32 +591,36 @@ impl Desktop {
     }
 
     pub(crate) fn set_view(&mut self, tags: TagSet) {
-        if self.view != tags {
-            self.view = tags;
+        let name = self.active_output_name();
+        if self.output_states.set_view(name.as_deref(), tags) {
             self.relayout();
         }
     }
 
     pub(crate) fn toggle_view(&mut self, tag: TagSet) {
-        self.set_view(self.view.toggle(tag));
+        let toggled = self.view().toggle(tag);
+        self.set_view(toggled);
     }
 
     pub(crate) fn retag_focused(&mut self, tag: TagSet, toggle: bool) {
-        let Some(window) = self.focus_by_tag[self.view.first()].clone() else {
+        let state = self.active_state();
+        let Some(window) = state.focus_by_tag[state.view.first()].clone() else {
             return;
         };
         if let Some(entry) = self.windows.iter_mut().find(|entry| entry.window == window) {
             entry.tags = if toggle { entry.tags.toggle(tag) } else { tag };
             if !toggle {
-                self.view = tag;
-                self.focus_by_tag[tag.first()] = Some(window);
+                let state = self.active_state_mut();
+                state.view = tag;
+                state.focus_by_tag[tag.first()] = Some(window);
             }
             self.relayout();
         }
     }
 
     pub(crate) fn set_layout(&mut self, layout: Layout) {
-        self.layouts[self.view.first()] = layout;
+        let name = self.active_output_name();
+        self.output_states.set_layout(name.as_deref(), layout);
         self.relayout();
     }
 
@@ -396,5 +632,98 @@ impl Desktop {
         window
             .surface_under(point - location.to_f64(), WindowSurfaceType::ALL)
             .map(|(surface, offset)| (surface, (offset + location).to_f64()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use smithay::{
+        output::{Mode, Output, PhysicalProperties, Subpixel},
+        utils::Transform,
+    };
+
+    use super::*;
+
+    fn synthetic_output(name: &str, x: i32) -> Output {
+        let output = Output::new(
+            name.to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "MangoTest".into(),
+                model: name.into(),
+            },
+        );
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            None,
+            Some((x, 0).into()),
+        );
+        output.set_preferred(mode);
+        output
+    }
+
+    #[test]
+    fn adding_output_preserves_other_outputs_current_layout_and_master_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("mango.conf");
+        fs::write(
+            &cfg_path,
+            "\
+default_master_count=1
+default_master_factor=0.55
+tag_rule=monitor_name:^HDMI-A-2$,id:1,layout_name:monocle,master_count:2,master_factor:0.7
+",
+        )
+        .unwrap();
+
+        let cfg = MangoConfig::load(Some(&cfg_path)).unwrap();
+        assert!(!cfg.errors.has_errors());
+
+        let mut registry = OutputRegistry::new(&cfg);
+
+        let first = synthetic_output("HDMI-A-1", 0);
+        registry.register_output(&cfg, &first);
+
+        assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Tile);
+        assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (1, 0.55));
+
+        // Mutate the first output's layout, master state, and tag view at runtime.
+        registry.set_layout(Some("HDMI-A-1"), Layout::Grid);
+        registry.set_view(Some("HDMI-A-1"), TagSet::single(1));
+        {
+            let first_state = registry.state_for_mut(Some("HDMI-A-1"));
+            first_state.master_counts[0] = 3;
+            first_state.master_factors[0] = 0.65;
+        }
+        assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Grid);
+        assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (3, 0.65));
+        assert_eq!(registry.view_for("HDMI-A-1"), TagSet::single(1));
+
+        // Adding a second output with monitor-specific rules must NOT overwrite HDMI-A-1.
+        let second = synthetic_output("HDMI-A-2", 1920);
+        registry.register_output(&cfg, &second);
+
+        assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Grid);
+        assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (3, 0.65));
+        assert_eq!(registry.view_for("HDMI-A-1"), TagSet::single(1));
+
+        assert_eq!(registry.layout_for("HDMI-A-2", 0), Layout::Monocle);
+        assert_eq!(registry.master_settings_for("HDMI-A-2", 0), (2, 0.7));
+        assert_eq!(registry.view_for("HDMI-A-2"), TagSet::FIRST);
+
+        // Disconnecting HDMI-A-2 preserves HDMI-A-1's runtime layout and master settings.
+        let fallback = registry.remove_output("HDMI-A-2", Some("HDMI-A-1".into()));
+        assert_eq!(fallback.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Grid);
+        assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (3, 0.65));
+        assert_eq!(registry.view_for("HDMI-A-1"), TagSet::single(1));
     }
 }

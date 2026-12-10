@@ -401,6 +401,7 @@ impl NativeState {
             self.desktop
                 .display
                 .remove_global::<Desktop>(surface.global_id);
+            self.desktop.remove_output(&surface.output);
             unmapped = true;
         }
         self.gpu_manager
@@ -473,6 +474,7 @@ impl NativeState {
                     self.desktop
                         .display
                         .remove_global::<Desktop>(surface.global_id);
+                    self.desktop.remove_output(&surface.output);
                     layout_changed = true;
                 }
             }

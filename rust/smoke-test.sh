@@ -274,6 +274,53 @@ default_master_count=1
 tag_rule=id:1,layout_name:tile
 tag_rule=id:2,layout_name:right_tile
 EOF
+        "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
+        env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
+    elif [ "$mode" = "toml_root" ]; then
+        cfg_file="$cfg_dir/root.toml"
+        cat >"$cfg_file" <<'EOF'
+gap_outer_horizontal = 40
+
+[global]
+gap_inner_horizontal = 20
+gap_inner_vertical = 12
+gap_outer_vertical = 30
+default_master_factor = 0.6
+default_master_count = 1
+
+[[rule.tag_rule]]
+id = 1
+layout_name = "tile"
+
+[[rule.tag_rule]]
+id = 2
+layout_name = "right_tile"
+EOF
+        "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
+        env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
+    elif [ "$mode" = "extensionless_commented_toml" ]; then
+        cfg_file="$cfg_dir/custom-config"
+        cat >"$cfg_file" <<'EOF'
+# Leading comment before TOML section
+# Second comment line
+
+[global]
+gap_outer_horizontal = 40
+gap_inner_horizontal = 20
+gap_inner_vertical = 12
+gap_outer_vertical = 30
+default_master_factor = 0.6
+default_master_count = 1
+
+[[rule.tag_rule]]
+id = 1
+layout_name = "tile"
+
+[[rule.tag_rule]]
+id = 2
+layout_name = "right_tile"
+EOF
+        "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
         env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
     else
         cat >"$cfg_dir/xdg/mango/config.toml" <<'EOF'
@@ -293,6 +340,7 @@ layout_name = "tile"
 id = 2
 layout_name = "right_tile"
 EOF
+        env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" XDG_CONFIG_HOME="$cfg_dir/xdg" "$compositor_bin" -p 2>"$cfg_dir/check.log"
         env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" XDG_CONFIG_HOME="$cfg_dir/xdg" "$compositor_bin" >"$comp_log" 2>&1 &
     fi
     local sub_pid=$!
@@ -357,3 +405,5 @@ PY
 
 verify_configured_geometry conf
 verify_configured_geometry toml
+verify_configured_geometry toml_root
+verify_configured_geometry extensionless_commented_toml

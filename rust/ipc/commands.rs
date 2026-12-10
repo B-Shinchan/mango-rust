@@ -129,9 +129,10 @@ impl Query {
                 let tag = TagSet::single(number - 1);
                 json!({
                     "monitor": name, "tag_index": number,
-                    "is_active": desktop.view().intersects(tag),
-                    "is_urgent": false, "client_count": client_count(desktop, tag),
-                    "focused_client": focused_client(desktop)
+                    "is_active": desktop.view_for(name).intersects(tag),
+                    "is_urgent": false, "client_count": client_count_for(desktop, name, tag),
+                    "focused_client": desktop.focused_for(name)
+                        .and_then(|window| desktop.mapped_windows().find(|e| &e.window == window))
                         .is_some_and(|entry| entry.tags.intersects(tag)),
                 })
             }
@@ -139,13 +140,16 @@ impl Query {
                 if named_output(desktop, name).is_none() {
                     return error("monitor not found");
                 }
-                json!({ "monitor": name, "tags": tags(desktop), "active_tags": active_tags(desktop) })
+                json!({ "monitor": name, "tags": tags_for(desktop, name), "active_tags": active_tags_for(desktop, name) })
             }
             Self::AllTags => {
                 let monitors = desktop
                     .space
                     .outputs()
-                    .map(|output| json!({ "monitor": output.name(), "tags": tags(desktop) }))
+                    .map(|output| {
+                        let out_name = output.name();
+                        json!({ "monitor": out_name, "tags": tags_for(desktop, &out_name) })
+                    })
                     .collect::<Vec<_>>();
                 json!({ "all_tags": monitors })
             }
@@ -219,10 +223,12 @@ fn named_output<'a>(desktop: &'a Desktop, name: &str) -> Option<&'a Output> {
     desktop.space.outputs().find(|output| output.name() == name)
 }
 
-fn client_count(desktop: &Desktop, tags: TagSet) -> usize {
+fn client_count_for(desktop: &Desktop, output_name: &str, tags: TagSet) -> usize {
     desktop
         .mapped_windows()
-        .filter(|entry| entry.tags.intersects(tags))
+        .filter(|entry| {
+            entry.output_name.as_deref() == Some(output_name) && entry.tags.intersects(tags)
+        })
         .count()
 }
 
@@ -233,35 +239,45 @@ fn focused_client(desktop: &Desktop) -> Option<&ClientWindow> {
         .find(|entry| &entry.window == focused)
 }
 
-fn tags(desktop: &Desktop) -> Vec<Value> {
+fn tags_for(desktop: &Desktop, output_name: &str) -> Vec<Value> {
+    let view = desktop.view_for(output_name);
     (0..TAG_COUNT)
         .map(|index| {
             let tag = TagSet::single(index);
             json!({
                 "index": index + 1,
-                "is_active": desktop.view().intersects(tag),
+                "is_active": view.intersects(tag),
                 "is_urgent": false,
-                "layout": desktop.layout(index).ipc_fields().1,
-                "client_count": client_count(desktop, tag),
+                "layout": desktop.layout_for(output_name, index).ipc_fields().1,
+                "client_count": client_count_for(desktop, output_name, tag),
             })
         })
         .collect()
 }
 
-fn active_tags(desktop: &Desktop) -> Vec<usize> {
-    desktop.view().numbers().collect()
+fn active_tags_for(desktop: &Desktop, output_name: &str) -> Vec<usize> {
+    desktop.view_for(output_name).numbers().collect()
 }
 
 fn monitor(desktop: &Desktop, output: &Output) -> Value {
+    let name = output.name();
     let geometry = desktop.space.output_geometry(output).unwrap_or_default();
-    let (layout_index, layout_symbol, _) = desktop.layout(desktop.view().first()).ipc_fields();
-    let active_client = focused_client(desktop).map_or_else(
-        || json!({ "id": null, "title": null, "appid": null }),
-        |entry| {
-            let (title, appid) = window_names(entry);
-            json!({ "id": entry.id, "title": title, "appid": appid })
-        },
-    );
+    let view = desktop.view_for(&name);
+    let (layout_index, layout_symbol, _) = desktop.layout_for(&name, view.first()).ipc_fields();
+    let active_client = desktop
+        .focused_for(&name)
+        .and_then(|window| {
+            desktop
+                .mapped_windows()
+                .find(|entry| &entry.window == window)
+        })
+        .map_or_else(
+            || json!({ "id": null, "title": null, "appid": null }),
+            |entry| {
+                let (title, appid) = window_names(entry);
+                json!({ "id": entry.id, "title": title, "appid": appid })
+            },
+        );
     let transform = match output.current_transform() {
         Transform::Normal => "normal",
         Transform::_90 => "90",
@@ -273,13 +289,13 @@ fn monitor(desktop: &Desktop, output: &Output) -> Value {
         Transform::Flipped270 => "flipped-270",
     };
     json!({
-        "name": output.name(), "active": true, "is_hdr": false, "is_vrr": false,
+        "name": name, "active": true, "is_hdr": false, "is_vrr": false,
         "x": geometry.loc.x, "y": geometry.loc.y,
         "width": geometry.size.w, "height": geometry.size.h,
         "scale": output.current_scale().fractional_scale(), "transform": transform,
         "layout_index": layout_index, "layout_symbol": layout_symbol,
         "last_open_surface": "", "tag_num": TAG_COUNT, "hide_clients": 0,
-        "tags": tags(desktop), "active_tags": active_tags(desktop),
+        "tags": tags_for(desktop, &output.name()), "active_tags": active_tags_for(desktop, &output.name()),
         "active_client": active_client, "keymode": "default",
     })
 }
@@ -314,12 +330,20 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
         .and_then(|client| client.get_credentials(&desktop.display).ok())
         .map_or(0, |credentials| credentials.pid);
     let geometry = entry.geometry;
+    let monitor_name = entry
+        .output_name
+        .clone()
+        .or_else(|| desktop.space.outputs().next().map(Output::name));
+    let is_visible = monitor_name
+        .as_deref()
+        .map_or_else(|| desktop.view(), |name| desktop.view_for(name))
+        .intersects(entry.tags);
     json!({
         "id": entry.id, "pid": pid, "title": title, "appid": appid,
-        "monitor": desktop.space.outputs().next().map(Output::name),
+        "monitor": monitor_name,
         "tags": entry.tags.numbers().collect::<Vec<_>>(),
         "is_xwayland": false,
-        "is_visible": desktop.view().intersects(entry.tags),
+        "is_visible": is_visible,
         "is_focused": desktop.focused() == Some(&entry.window),
         "x": geometry.loc.x, "y": geometry.loc.y,
         "width": geometry.size.w, "height": geometry.size.h,
