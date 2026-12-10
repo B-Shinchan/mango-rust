@@ -4,7 +4,7 @@ use smithay::{
         renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     },
     delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat,
-    delegate_shm, delegate_xdg_shell,
+    delegate_shm, delegate_viewporter, delegate_xdg_shell,
     desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords},
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     reexports::wayland_server::{
@@ -225,3 +225,4 @@ delegate_xdg_shell!(Desktop);
 delegate_seat!(Desktop);
 delegate_data_device!(Desktop);
 delegate_output!(Desktop);
+delegate_viewporter!(Desktop);

@@ -17,6 +17,7 @@ use smithay::{
         selection::data_device::DataDeviceState,
         shell::xdg::{ToplevelSurface, WmCapabilitySet, XdgShellState},
         shm::ShmState,
+        viewporter::ViewporterState,
     },
 };
 
@@ -268,6 +269,7 @@ pub(crate) struct Desktop {
     pub(crate) layers: LayerShell,
     pub(crate) shm: ShmState,
     pub(crate) _output_manager: OutputManagerState,
+    _viewporter: ViewporterState,
     pub(crate) data_device: DataDeviceState,
     pub(crate) dmabuf_state: DmabufState,
     pub(crate) dmabuf_global: Option<DmabufGlobal>,
@@ -309,6 +311,7 @@ impl Desktop {
             layers: LayerShell::new(&display),
             shm: ShmState::new::<Self>(&display, Vec::new()),
             _output_manager: OutputManagerState::new_with_xdg_output::<Self>(&display),
+            _viewporter: ViewporterState::new::<Self>(&display),
             data_device: DataDeviceState::new::<Self>(&display),
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
