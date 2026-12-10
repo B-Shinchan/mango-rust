@@ -12,6 +12,7 @@ pub(crate) enum Layout {
     Grid,
     Monocle,
     Deck,
+    CenterTile,
     RightTile,
     VerticalTile,
     VerticalGrid,
@@ -21,11 +22,12 @@ pub(crate) enum Layout {
 }
 
 impl Layout {
-    pub(crate) const SUPPORTED: [Self; 10] = [
+    pub(crate) const SUPPORTED: [Self; 11] = [
         Self::Tile,
         Self::Grid,
         Self::Monocle,
         Self::Deck,
+        Self::CenterTile,
         Self::RightTile,
         Self::VerticalTile,
         Self::VerticalGrid,
@@ -41,6 +43,7 @@ impl Layout {
             Self::Grid => (2, "G", "grid"),
             Self::Monocle => (3, "M", "monocle"),
             Self::Deck => (4, "K", "deck"),
+            Self::CenterTile => (5, "CT", "center_tile"),
             Self::RightTile => (6, "RT", "right_tile"),
             Self::VerticalTile => (8, "VT", "vertical_tile"),
             Self::VerticalGrid => (9, "VG", "vertical_grid"),
@@ -86,6 +89,7 @@ impl Layout {
             Self::Deck | Self::VerticalDeck => deck(area, count),
             Self::Grid | Self::VerticalGrid => grid::grid(size, area, count),
             Self::Fair | Self::VerticalFair => grid::fair(size, area, count),
+            Self::CenterTile => center_tile(area, size.w, count),
             Self::Tile | Self::RightTile | Self::VerticalTile => {
                 if count == 1 {
                     vec![area]
@@ -129,17 +133,71 @@ fn tile(
     };
 
     let rows = count - tiles.len();
+    let stack = Rectangle::new(
+        (stack_x, area.loc.y).into(),
+        (stack_width, area.size.h).into(),
+    );
+    tiles.extend(stack_rows(stack, rows));
+    tiles
+}
+
+fn stack_rows(
+    area: Rectangle<i32, Logical>,
+    rows: usize,
+) -> impl Iterator<Item = Rectangle<i32, Logical>> {
     let gap = inner_gap(area.size.h, rows);
     let mut top = area.loc.y;
     let mut remaining = i64::from(area.size.h) - i64::from(gap) * (rows as i64 - 1);
-    for row in 0..rows {
+    (0..rows).map(move |row| {
         let row_height = (remaining / (rows - row) as i64) as i32;
-        tiles.push(Rectangle::new(
-            (stack_x, top).into(),
-            (stack_width, row_height.max(1)).into(),
-        ));
+        let rect = Rectangle::new(
+            (area.loc.x, top).into(),
+            (area.size.w, row_height.max(1)).into(),
+        );
         top += row_height + gap;
         remaining -= i64::from(row_height);
+        rect
+    })
+}
+
+fn center_tile(
+    area: Rectangle<i32, Logical>,
+    output_width: i32,
+    count: usize,
+) -> Vec<Rectangle<i32, Logical>> {
+    if area.size.w < 3 {
+        return tile(area, output_width, count);
+    }
+
+    let gap = inner_gap(area.size.w, 3);
+    // Upstream uses the default f32 master factor in a double-width calculation.
+    let master_width = (f64::from(area.size.w - gap) * f64::from(0.55_f32)) as i32;
+    let master_width = master_width.clamp(1, area.size.w - 2 * gap - 2);
+    let side_width = (area.size.w - master_width) / 2 - gap;
+    let master_x = area.loc.x + side_width + gap;
+    let master = Rectangle::new(
+        (master_x, area.loc.y).into(),
+        (master_width, area.size.h).into(),
+    );
+    let left = Rectangle::new(area.loc, (side_width, area.size.h).into());
+    let right = Rectangle::new(
+        (master_x + master_width + gap, area.loc.y).into(),
+        left.size,
+    );
+
+    // The first stack window goes on the right for an even total window count.
+    let (first, second) = if count.is_multiple_of(2) {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let stack_count = count - 1;
+    let mut second = stack_rows(second, stack_count / 2);
+    let mut tiles = Vec::with_capacity(count);
+    tiles.push(master);
+    for rect in stack_rows(first, stack_count.div_ceil(2)) {
+        tiles.push(rect);
+        tiles.extend(second.next());
     }
     tiles
 }
@@ -230,6 +288,28 @@ mod tests {
         );
         assert_eq!(geometry(Layout::VerticalDeck, 1), [(10, 10, 1260, 780)]);
         assert_eq!(Layout::Deck.arrange((1281, 800).into(), 2)[0].size.w, 694);
+    }
+
+    #[test]
+    fn center_tile_keeps_the_master_centered_and_alternates_stacks() {
+        assert_eq!(geometry(Layout::CenterTile, 1), [(295, 10, 690, 780)]);
+        assert_eq!(
+            geometry(Layout::CenterTile, 2),
+            [(295, 10, 690, 780), (990, 10, 280, 780)]
+        );
+        assert_eq!(
+            geometry(Layout::CenterTile, 3),
+            [(295, 10, 690, 780), (10, 10, 280, 780), (990, 10, 280, 780)]
+        );
+        assert_eq!(
+            geometry(Layout::CenterTile, 4),
+            [
+                (295, 10, 690, 780),
+                (990, 10, 280, 387),
+                (10, 10, 280, 780),
+                (990, 402, 280, 388)
+            ]
+        );
     }
 
     #[test]
