@@ -28,6 +28,9 @@ use smithay::{
 
 use crate::{desktop::Desktop, ipc, protocols::ClientState};
 
+const REFRESH_HZ: u64 = 60;
+const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / REFRESH_HZ);
+
 #[derive(Default)]
 pub(crate) struct Ready {
     clients: Vec<UnixStream>,
@@ -45,7 +48,7 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
 
     let mode = Mode {
         size: backend.window_size(),
-        refresh: 60_000,
+        refresh: (REFRESH_HZ * 1000) as i32,
     };
     let output = Output::new(
         "MANGO-NESTED-1".into(),
@@ -100,12 +103,16 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
     println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     println!("MANGO_INSTANCE_SIGNATURE={}", ipc.path().display());
     io::stdout().flush()?;
-    backend.window().request_redraw();
 
     let start = Instant::now();
     let mut ready = Ready::default();
+    let mut redraw_pending = true;
+    let mut next_frame = start;
     loop {
-        event_loop.dispatch(None, &mut ready)?;
+        // X11 hosts can acknowledge swaps without providing a frame clock.
+        // Coalesce client commits into at most one presentation per refresh.
+        let timeout = redraw_pending.then(|| next_frame.saturating_duration_since(Instant::now()));
+        event_loop.dispatch(timeout, &mut ready)?;
         for stream in ready.clients.drain(..) {
             if let Err(error) = desktop
                 .display
@@ -116,7 +123,7 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
         }
         if std::mem::take(&mut ready.wayland) {
             display.dispatch_clients(&mut desktop)?;
-            backend.window().request_redraw();
+            redraw_pending = true;
         }
         for event in ready.host.drain(..) {
             match event {
@@ -126,29 +133,31 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
                 }
                 WinitEvent::Input(event) => {
                     desktop.input(event);
-                    backend.window().request_redraw();
+                    redraw_pending = true;
                 }
                 WinitEvent::Resized { size, .. } if size.w > 0 && size.h > 0 => {
                     output.change_current_state(Some(Mode { size, ..mode }), None, None, None);
                     desktop.relayout();
-                    backend.window().request_redraw();
+                    redraw_pending = true;
                 }
-                WinitEvent::Redraw => {
-                    draw(
-                        &mut backend,
-                        &mut desktop,
-                        &output,
-                        &mut damage,
-                        start.elapsed(),
-                    )?;
-                }
+                WinitEvent::Redraw => redraw_pending = true,
                 _ => {}
             }
         }
-        if ipc.process(&mut ready.ipc, &mut desktop, &handle) {
-            backend.window().request_redraw();
-        }
+        redraw_pending |= ipc.process(&mut ready.ipc, &mut desktop, &handle);
         ipc.publish(&desktop, &handle);
+        let now = Instant::now();
+        if redraw_pending && now >= next_frame {
+            draw(
+                &mut backend,
+                &mut desktop,
+                &output,
+                &mut damage,
+                now.duration_since(start),
+            )?;
+            next_frame = now + FRAME_INTERVAL;
+            redraw_pending = false;
+        }
         display.flush_clients()?;
     }
 }
@@ -167,9 +176,11 @@ fn draw(
     desktop.space.refresh();
     desktop.popups.cleanup();
 
-    {
+    let damaged = {
         let buffer_age = backend.buffer_age().unwrap_or(0);
-        let (renderer, mut framebuffer) = backend.bind()?;
+        let (renderer, mut framebuffer) = backend
+            .bind()
+            .map_err(|error| io::Error::other(format!("binding nested frame: {error}")))?;
         render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
             output,
             renderer,
@@ -180,9 +191,15 @@ fn draw(
             &[],
             damage,
             [0.08, 0.09, 0.11, 1.0],
-        )?;
+        )?
+        .damage
+        .is_some()
+    };
+    if damaged {
+        backend
+            .submit(Some(&[Rectangle::from_size(size)]))
+            .map_err(|error| io::Error::other(format!("presenting nested frame: {error}")))?;
     }
-    backend.submit(Some(&[Rectangle::from_size(size)]))?;
 
     for window in desktop.space.elements() {
         window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
