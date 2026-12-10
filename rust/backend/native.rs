@@ -67,7 +67,8 @@ use crate::{backend, desktop::Desktop, ipc, protocols::ClientState};
 
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
 const CLEAR_COLOR: [f32; 4] = [0.08, 0.09, 0.11, 1.0];
-const CURSOR_SIZE: i32 = 16;
+const CURSOR_SIZE: i32 = 64;
+const CURSOR_ARROW_HEIGHT: i32 = 16;
 
 type BackendApi = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
 type NativeRenderer<'a> = MultiRenderer<'a, 'a, BackendApi, BackendApi>;
@@ -108,12 +109,12 @@ struct GpuBackend {
 
 struct NativeState {
     desktop: Desktop,
-    session: LibSeatSession,
-    libinput: Libinput,
+    backends: HashMap<DrmNode, GpuBackend>,
     gpu_manager: Rc<RefCell<GpuManager<BackendApi>>>,
+    libinput: Libinput,
+    session: LibSeatSession,
     primary_node: DrmNode,
     dmabuf_initialized: bool,
-    backends: HashMap<DrmNode, GpuBackend>,
     cursor_buffer: MemoryRenderBuffer,
     paused: bool,
     running: bool,
@@ -210,6 +211,28 @@ pub(crate) fn next_output_origin(existing: &[Rectangle<i32, Logical>]) -> Point<
     Point::from((x, 0))
 }
 
+fn render_cursor_pixels(pixels: &mut [u8]) {
+    pixels.fill(0);
+    for y in 0..CURSOR_ARROW_HEIGHT {
+        let max_x = if y < 11 {
+            y + 1
+        } else {
+            (CURSOR_ARROW_HEIGHT - y + 5).max(1)
+        }
+        .min(CURSOR_ARROW_HEIGHT);
+        for x in 0..max_x {
+            let offset = ((y * CURSOR_SIZE + x) * 4) as usize;
+            let border = x == 0 || y == 0 || x + 1 == max_x || y == CURSOR_ARROW_HEIGHT - 1;
+            let color = if border {
+                [20, 20, 20, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+            pixels[offset..offset + 4].copy_from_slice(&color);
+        }
+    }
+}
+
 fn default_cursor_buffer() -> MemoryRenderBuffer {
     let mut buffer = MemoryRenderBuffer::new(
         Fourcc::Argb8888,
@@ -220,25 +243,7 @@ fn default_cursor_buffer() -> MemoryRenderBuffer {
     );
     let mut render = buffer.render();
     let _ = render.draw(|pixels| {
-        pixels.fill(0);
-        for y in 0..CURSOR_SIZE {
-            let max_x = if y < 11 {
-                y + 1
-            } else {
-                (CURSOR_SIZE - y + 5).max(1)
-            }
-            .min(CURSOR_SIZE);
-            for x in 0..max_x {
-                let offset = ((y * CURSOR_SIZE + x) * 4) as usize;
-                let border = x == 0 || y == 0 || x + 1 == max_x || y == CURSOR_SIZE - 1;
-                let color = if border {
-                    [20, 20, 20, 255]
-                } else {
-                    [255, 255, 255, 255]
-                };
-                pixels[offset..offset + 4].copy_from_slice(&color);
-            }
-        }
+        render_cursor_pixels(pixels);
         Result::<_, ()>::Ok(vec![Rectangle::from_size(
             (CURSOR_SIZE, CURSOR_SIZE).into(),
         )])
@@ -607,6 +612,15 @@ impl NativeState {
         Ok(())
     }
 
+    fn send_frame_callbacks(&self, output: &Output) {
+        let elapsed = self.clock.elapsed();
+        for window in self.desktop.space.elements() {
+            window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
+        }
+    }
+
     fn handle_drm_event(
         &mut self,
         node: DrmNode,
@@ -615,17 +629,21 @@ impl NativeState {
     ) {
         match event {
             DrmEvent::VBlank(crtc_handle) => {
-                let Some(backend) = self.backends.get_mut(&node) else {
-                    return;
+                let (output, needs_redraw) = {
+                    let Some(backend) = self.backends.get_mut(&node) else {
+                        return;
+                    };
+                    let Some(surface) = backend.surfaces.get_mut(&crtc_handle) else {
+                        return;
+                    };
+                    surface.pending_frame = false;
+                    if let Err(err) = surface.drm_output.frame_submitted() {
+                        warn!("frame_submitted failed on {:?}: {err}", surface.connector);
+                    }
+                    (surface.output.clone(), surface.needs_redraw)
                 };
-                let Some(surface) = backend.surfaces.get_mut(&crtc_handle) else {
-                    return;
-                };
-                surface.pending_frame = false;
-                if let Err(err) = surface.drm_output.frame_submitted() {
-                    warn!("frame_submitted failed on {:?}: {err}", surface.connector);
-                }
-                if surface.needs_redraw
+                self.send_frame_callbacks(&output);
+                if needs_redraw
                     && !self.paused
                     && let Err(err) = self.render_surface(node, crtc_handle, handle)
                 {
@@ -638,7 +656,7 @@ impl NativeState {
         }
     }
 
-    fn handle_session_event(&mut self, event: SessionEvent) {
+    fn handle_session_event(&mut self, event: SessionEvent, handle: &LoopHandle<'_, NativeState>) {
         match event {
             SessionEvent::PauseSession => {
                 info!("pausing DRM/libinput session");
@@ -656,6 +674,7 @@ impl NativeState {
             SessionEvent::ActivateSession => {
                 info!("activating DRM/libinput session");
                 self.paused = false;
+                let nodes: Vec<_> = self.backends.keys().copied().collect();
                 for backend in self.backends.values_mut() {
                     if let Err(err) = backend.drm_output_manager.activate(true) {
                         error!("failed activating DRM output manager: {err}");
@@ -664,6 +683,11 @@ impl NativeState {
                         surface.drm_output.reset_buffers();
                         surface.pending_frame = false;
                         surface.needs_redraw = true;
+                    }
+                }
+                for node in nodes {
+                    if let Err(err) = self.scan_connectors(node, handle) {
+                        warn!("failed rescanning connectors on {node} after resume: {err}");
                     }
                 }
                 if self.libinput.resume().is_err() {
@@ -808,6 +832,7 @@ impl NativeState {
             Color32F::from(CLEAR_COLOR),
             FrameFlags::DEFAULT,
         );
+        let mut send_frames_now = false;
         match frame_res {
             Ok(rendered) => {
                 if !rendered.is_empty {
@@ -829,12 +854,13 @@ impl NativeState {
                             surface.pending_frame = false;
                         }
                         Err(err) => {
+                            send_frames_now = true;
                             warn!("queue_frame failed on {node} {:?}: {err}", crtc_handle);
                         }
                     }
                 } else {
                     surface.needs_redraw = false;
-                    Self::schedule_retry(surface, node, crtc_handle, handle);
+                    send_frames_now = !surface.pending_frame;
                 }
             }
             Err(err) => {
@@ -842,11 +868,8 @@ impl NativeState {
             }
         }
 
-        let elapsed = self.clock.elapsed();
-        for window in self.desktop.space.elements() {
-            window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| {
-                Some(output.clone())
-            });
+        if send_frames_now {
+            self.send_frame_callbacks(&output);
         }
         Ok(())
     }
@@ -924,12 +947,12 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
 
     let mut state = NativeState {
         desktop,
-        session,
-        libinput,
+        backends: HashMap::new(),
         gpu_manager,
+        libinput,
+        session,
         primary_node,
         dmabuf_initialized: false,
-        backends: HashMap::new(),
         cursor_buffer: default_cursor_buffer(),
         paused: false,
         running: true,
@@ -943,6 +966,13 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
         scheduled_redraws: Vec::new(),
         ipc_events: ipc::Events::default(),
     };
+
+    if !state.session.is_active() {
+        let _ = event_loop.dispatch(Some(Duration::from_millis(150)), &mut state);
+        for event in std::mem::take(&mut state.session_events) {
+            state.handle_session_event(event, &handle);
+        }
+    }
 
     for (device_id, path) in initial_devices {
         if let Err(err) = state.device_added(device_id, &path, &handle) {
@@ -976,7 +1006,7 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
         let session_events = std::mem::take(&mut state.session_events);
         for event in session_events {
             let activated = matches!(event, SessionEvent::ActivateSession);
-            state.handle_session_event(event);
+            state.handle_session_event(event, &handle);
             if activated {
                 redraw_all = true;
             }
@@ -1052,6 +1082,10 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
             state.render_all(&handle);
         }
     }
+
+    info!("shutting down native DRM/libinput session cleanly");
+    state.libinput.suspend();
+    state.backends.clear();
 
     Ok(())
 }
@@ -1164,5 +1198,17 @@ mod tests {
             refresh: 0,
         };
         assert_eq!(mode_frame_duration(invalid), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn default_cursor_pixels_fill_64x64_plane_with_arrow_origin() {
+        let mut pixels = vec![0u8; (CURSOR_SIZE * CURSOR_SIZE * 4) as usize];
+        render_cursor_pixels(&mut pixels);
+
+        assert_eq!(&pixels[0..4], &[20, 20, 20, 255]);
+        let inner = ((4 * CURSOR_SIZE + 2) * 4) as usize;
+        assert_eq!(&pixels[inner..inner + 4], &[255, 255, 255, 255]);
+        let padding = ((CURSOR_SIZE - 1) * CURSOR_SIZE * 4) as usize;
+        assert_eq!(&pixels[padding..padding + 4], &[0, 0, 0, 0]);
     }
 }
