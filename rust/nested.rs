@@ -3,7 +3,6 @@ use std::{
     ffi::OsString,
     io::{self, Write},
     os::{fd::AsFd, unix::net::UnixStream},
-    process::Command,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,6 +33,12 @@ pub(crate) struct Ready {
     wayland: bool,
     host: Vec<WinitEvent>,
     pub(crate) ipc: ipc::Events,
+}
+
+impl ipc::HasIpcEvents for Ready {
+    fn ipc_events_mut(&mut self) -> &mut ipc::Events {
+        &mut self.ipc
+    }
 }
 
 pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
@@ -82,21 +87,7 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
     handle.insert_source(host, |event, _, ready| ready.host.push(event))?;
     let mut ipc = ipc::Server::bind(&handle)?;
 
-    if let Some((program, args)) = command.split_first() {
-        let mut child = Command::new(program)
-            .args(args)
-            .env("WAYLAND_DISPLAY", &socket_name)
-            .env("MANGO_INSTANCE_SIGNATURE", ipc.path())
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
-            .spawn()
-            .map_err(|error| {
-                io::Error::new(error.kind(), format!("starting {program:?}: {error}"))
-            })?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    crate::backend::spawn_client(command, &socket_name, ipc.path())?;
     println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     println!("MANGO_INSTANCE_SIGNATURE={}", ipc.path().display());
     io::stdout().flush()?;

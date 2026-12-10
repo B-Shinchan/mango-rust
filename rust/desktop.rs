@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
 use smithay::{
+    backend::allocator::dmabuf::Dmabuf,
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
-    input::{Seat, SeatState, keyboard::Keycode},
+    input::{Seat, SeatState, keyboard::Keycode, pointer::CursorImageStatus},
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
@@ -10,6 +11,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
         compositor::CompositorState,
+        dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState},
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
         shell::xdg::{ToplevelSurface, WmCapabilitySet, XdgShellState},
@@ -21,6 +23,8 @@ use crate::{
     layout::Layout,
     tags::{TAG_COUNT, TagSet},
 };
+
+pub(crate) type DmabufValidator = Box<dyn FnMut(&Dmabuf) -> bool>;
 
 pub(crate) struct ClientWindow {
     pub(crate) id: u64,
@@ -40,7 +44,12 @@ pub(crate) struct Desktop {
     pub(crate) shm: ShmState,
     pub(crate) _output_manager: OutputManagerState,
     pub(crate) data_device: DataDeviceState,
+    pub(crate) dmabuf_state: DmabufState,
+    pub(crate) dmabuf_global: Option<DmabufGlobal>,
+    pub(crate) dmabuf_validator: Option<DmabufValidator>,
     pub(crate) popups: PopupManager,
+    pub(crate) cursor_status: CursorImageStatus,
+    pub(crate) pending_vt: Option<i32>,
     pub(crate) shortcuts: HashSet<Keycode>,
     windows: Vec<ClientWindow>,
     next_window_id: u64,
@@ -66,7 +75,12 @@ impl Desktop {
             shm: ShmState::new::<Self>(&display, Vec::new()),
             _output_manager: OutputManagerState::new_with_xdg_output::<Self>(&display),
             data_device: DataDeviceState::new::<Self>(&display),
+            dmabuf_state: DmabufState::new(),
+            dmabuf_global: None,
+            dmabuf_validator: None,
             popups: PopupManager::default(),
+            cursor_status: CursorImageStatus::default_named(),
+            pending_vt: None,
             display,
             seat,
             seat_state,
@@ -77,6 +91,29 @@ impl Desktop {
             focus_by_tag: std::array::from_fn(|_| None),
             view: TagSet::FIRST,
         })
+    }
+
+    pub(crate) fn init_dmabuf(&mut self, feedback: &DmabufFeedback, validator: DmabufValidator) {
+        if let Some(old) = self.dmabuf_global.take() {
+            self.dmabuf_state
+                .disable_global::<Self>(&self.display, &old);
+        }
+        self.dmabuf_validator = Some(validator);
+        self.dmabuf_global = Some(
+            self.dmabuf_state
+                .create_global_with_default_feedback::<Self>(&self.display, feedback),
+        );
+    }
+
+    pub(crate) fn take_pending_vt(&mut self) -> Option<i32> {
+        self.pending_vt.take()
+    }
+
+    pub(crate) fn pointer_location(&self) -> Point<f64, Logical> {
+        self.seat
+            .get_pointer()
+            .map(|pointer| pointer.current_location())
+            .unwrap_or_default()
     }
 
     pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
