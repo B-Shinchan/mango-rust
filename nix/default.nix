@@ -117,6 +117,7 @@ rustPlatform.buildRustPackage {
   '';
 
   postFixup = ''
+    patchelf --add-rpath "${lib.makeLibraryPath [ wayland ]}" "$out/bin/mangonag"
     for bin in mango mango-rust; do
       if [ -x "$out/bin/$bin" ]; then
         patchelf --add-rpath "${lib.makeLibraryPath runtimeLibs}" "$out/bin/$bin"

@@ -48,6 +48,8 @@ The server implements version, pointer, monitor, tag, layout, layer-surface, and
 
 The compositor advertises `zwlr_layer_shell_v1` for native Wayland panels and launchers. A mapped panel with an exclusive zone reserves space on its output. `mmsg get all-layers` lists mapped surfaces by output, layer, and namespace.
 
+Run `mangonag --message 'Mango is running' --type info --timeout 2500` inside a Mango session to display a notification.
+
 ## Port status
 
 While the native DRM/KMS/libseat/libinput backend compiles and passes unit tests, live hardware DRM scanout, physical input, hotplug, and VT switching remain unverified until tested on an independent active TTY (separate from an active compositor session). Window and layer rules, XWayland, animation and rendering effects, and `mangonag` are tracked in [docs/port-inventory.md](docs/port-inventory.md).

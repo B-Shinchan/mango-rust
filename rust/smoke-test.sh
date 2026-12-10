@@ -62,6 +62,24 @@ for global in wl_compositor wl_shm wl_seat wl_output xdg_wm_base zwlr_layer_shel
     grep -F "'$global'" "$runtime_dir/globals"
 done
 
+mangonag_bin="$(dirname -- "$compositor_bin")/mangonag"
+if [ -x "$mangonag_bin" ]; then
+    "$mangonag_bin" --message 'Mango Rust smoke test' --timeout 2500 &
+    mangonag_pid=$!
+    extra_pids+=("$mangonag_pid")
+    panel_seen=no
+    for _ in {1..45}; do
+        if "$mmsg_bin" get all-layers | grep -qE '"name"[[:space:]]*:[[:space:]]*"mangonag"'; then
+            panel_seen=yes
+            break
+        fi
+        kill -0 "$mangonag_pid"
+        sleep 0.05
+    done
+    [ "$panel_seen" = yes ]
+    wait "$mangonag_pid"
+fi
+
 client_bin="weston-simple-shm"
 if ! command -v "$client_bin" >/dev/null 2>&1; then
     for candidate in weston-presentation-shm weston-flower; do
