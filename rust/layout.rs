@@ -1,6 +1,7 @@
 use smithay::utils::{Logical, Rectangle, Size};
 
-pub(crate) const TAG_COUNT: usize = 9;
+const OUTER_GAP: i32 = 10;
+const INNER_GAP: i32 = 5;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Layout {
@@ -19,34 +20,45 @@ impl Layout {
             return Vec::new();
         }
 
-        let outer = 8.min((size.w.min(size.h) - 1) / 2);
-        let width = size.w - 2 * outer;
-        let height = size.h - 2 * outer;
-        let area = Rectangle::new((outer, outer).into(), (width, height).into());
+        let outer_x = OUTER_GAP.min((size.w - 1) / 2);
+        let outer_y = OUTER_GAP.min((size.h - 1) / 2);
+        let width = size.w - 2 * outer_x;
+        let height = size.h - 2 * outer_y;
+        let area = Rectangle::new((outer_x, outer_y).into(), (width, height).into());
         if self == Self::Monocle || count == 1 {
             return vec![area; count];
         }
 
         let mut tiles = Vec::with_capacity(count);
         let (stack_x, stack_width) = if width > 1 {
-            let gap = 8.min(width - 2);
-            let available = width - gap;
-            let main = ((i64::from(available) * 55 / 100) as i32).clamp(1, available - 1);
+            let gap = INNER_GAP.min(width - 2);
+            // Mango applies the master factor before subtracting the exterior gaps.
+            let split = ((i64::from(size.w) + i64::from(gap)) * 55 / 100) as i32;
+            let main = (split - gap).clamp(1, width - gap - 1);
             tiles.push(Rectangle::new(area.loc, (main, height).into()));
-            (outer + main + gap, available - main)
+            (outer_x + main + gap, width - main - gap)
         } else {
-            (outer, width)
+            (outer_x, width)
         };
 
         let rows = count - tiles.len();
+        let gap = if rows > 1 {
+            (i64::from(height) - rows as i64)
+                .div_euclid(rows as i64 - 1)
+                .clamp(0, i64::from(INNER_GAP)) as i32
+        } else {
+            0
+        };
+        let mut top = outer_y;
+        let mut remaining = i64::from(height) - i64::from(gap) * (rows as i64 - 1);
         for row in 0..rows {
-            // Divide at the boundaries so rounding never leaves unused pixels.
-            let start = (i64::from(height) * row as i64 / rows as i64) as i32;
-            let end = (i64::from(height) * (row + 1) as i64 / rows as i64) as i32;
+            let row_height = (remaining / (rows - row) as i64) as i32;
             tiles.push(Rectangle::new(
-                (stack_x, outer + start).into(),
-                (stack_width, (end - start).max(1)).into(),
+                (stack_x, top).into(),
+                (stack_width, row_height.max(1)).into(),
             ));
+            top += row_height + gap;
+            remaining -= i64::from(row_height);
         }
         tiles
     }
@@ -58,14 +70,15 @@ mod tests {
 
     #[test]
     fn tile_places_one_main_window_and_splits_the_stack() {
-        let tiles = Layout::Tile.arrange((1280, 801).into(), 3);
+        // Expected geometry for Mango 0.19.13 with default gaps and one master.
+        let tiles = Layout::Tile.arrange((1280, 800).into(), 3);
 
-        assert_eq!(tiles[0].loc, (8, 8).into());
-        assert_eq!(tiles[0].size, (690, 785).into());
-        assert_eq!(tiles[1].loc, (706, 8).into());
-        assert_eq!(tiles[1].size, (566, 392).into());
-        assert_eq!(tiles[2].loc, (706, 400).into());
-        assert_eq!(tiles[2].size, (566, 393).into());
+        assert_eq!(tiles[0].loc, (10, 10).into());
+        assert_eq!(tiles[0].size, (701, 780).into());
+        assert_eq!(tiles[1].loc, (716, 10).into());
+        assert_eq!(tiles[1].size, (554, 387).into());
+        assert_eq!(tiles[2].loc, (716, 402).into());
+        assert_eq!(tiles[2].size, (554, 388).into());
     }
 
     #[test]

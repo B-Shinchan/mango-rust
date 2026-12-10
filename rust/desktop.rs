@@ -17,11 +17,14 @@ use smithay::{
     },
 };
 
-use crate::layout::{Layout, TAG_COUNT};
+use crate::{
+    layout::Layout,
+    tags::{TAG_COUNT, TagSet},
+};
 
 struct ClientWindow {
     window: Window,
-    tag: usize,
+    tags: TagSet,
     mapped: bool,
 }
 
@@ -40,7 +43,7 @@ pub(crate) struct Desktop {
     windows: Vec<ClientWindow>,
     layouts: [Layout; TAG_COUNT],
     focus_by_tag: [Option<Window>; TAG_COUNT],
-    tag: usize,
+    view: TagSet,
 }
 
 impl Desktop {
@@ -68,20 +71,20 @@ impl Desktop {
             windows: Vec::new(),
             layouts: [Layout::default(); TAG_COUNT],
             focus_by_tag: std::array::from_fn(|_| None),
-            tag: 0,
+            view: TagSet::FIRST,
         })
     }
 
     pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
         self.windows.push(ClientWindow {
             window: Window::new_wayland_window(surface),
-            tag: self.tag,
+            tags: self.view,
             mapped: false,
         });
     }
 
     pub(crate) fn update_window(&mut self, root: &WlSurface, root_commit: bool, buffered: bool) {
-        let Some(entry) = self.windows.iter_mut().find(|entry| {
+        let Some(index) = self.windows.iter().position(|entry| {
             entry
                 .window
                 .toplevel()
@@ -90,6 +93,7 @@ impl Desktop {
             return;
         };
 
+        let entry = &mut self.windows[index];
         entry.window.on_commit();
         if !root_commit {
             return;
@@ -100,16 +104,19 @@ impl Desktop {
         if entry.mapped && !buffered {
             entry.mapped = false;
             toplevel.reset_initial_configure_sent();
-            self.space.unmap_elem(&entry.window);
+            let window = entry.window.clone();
+            self.space.unmap_elem(&window);
+            self.forget_focus(&window);
             self.relayout();
         } else if !toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
         } else if !entry.mapped && buffered {
+            let mut entry = self.windows.remove(index);
             entry.mapped = true;
-            if entry.tag == self.tag {
-                self.focus_by_tag[self.tag] = Some(entry.window.clone());
-                self.relayout();
-            }
+            entry.tags = self.view;
+            self.focus_by_tag[self.view.first()] = Some(entry.window.clone());
+            self.windows.insert(0, entry);
+            self.relayout();
         }
     }
 
@@ -124,16 +131,22 @@ impl Desktop {
         };
         let entry = self.windows.remove(index);
         self.space.unmap_elem(&entry.window);
-        if self.focus_by_tag[entry.tag].as_ref() == Some(&entry.window) {
-            self.focus_by_tag[entry.tag] = None;
-        }
+        self.forget_focus(&entry.window);
         self.relayout();
+    }
+
+    fn forget_focus(&mut self, window: &Window) {
+        for focus in &mut self.focus_by_tag {
+            if focus.as_ref() == Some(window) {
+                *focus = None;
+            }
+        }
     }
 
     fn visible(&self) -> impl Iterator<Item = &Window> {
         self.windows
             .iter()
-            .filter(|entry| entry.mapped && entry.tag == self.tag)
+            .filter(|entry| entry.mapped && self.view.intersects(entry.tags))
             .map(|entry| &entry.window)
     }
 
@@ -150,7 +163,7 @@ impl Desktop {
         let hidden: Vec<_> = self
             .windows
             .iter()
-            .filter(|entry| entry.tag != self.tag)
+            .filter(|entry| !self.view.intersects(entry.tags))
             .map(|entry| entry.window.clone())
             .collect();
         for window in hidden {
@@ -162,7 +175,7 @@ impl Desktop {
                 self.space.unmap_elem(&window);
             }
         }
-        let layout = self.layouts[self.tag];
+        let layout = self.layouts[self.view.first()];
         for (window, tile) in visible
             .iter()
             .zip(layout.arrange(bounds.size, visible.len()))
@@ -180,11 +193,11 @@ impl Desktop {
                 .map_element(window.clone(), tile.loc + bounds.loc, false);
         }
 
-        let focus = self.focus_by_tag[self.tag]
+        let focus = self.focus_by_tag[self.view.first()]
             .as_ref()
             .filter(|window| visible.contains(window))
             .cloned()
-            .or_else(|| visible.last().cloned());
+            .or_else(|| visible.first().cloned());
         self.focus(focus);
     }
 
@@ -205,12 +218,12 @@ impl Desktop {
                 .map(|toplevel| toplevel.wl_surface().clone());
             keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
         }
-        self.focus_by_tag[self.tag] = focus;
+        self.focus_by_tag[self.view.first()] = focus;
     }
 
     pub(crate) fn cycle_focus(&mut self) {
         let windows: Vec<_> = self.visible().cloned().collect();
-        let current = self.focus_by_tag[self.tag]
+        let current = self.focus_by_tag[self.view.first()]
             .as_ref()
             .and_then(|focus| windows.iter().position(|window| window == focus));
         if let Some(first) = windows.first() {
@@ -222,7 +235,7 @@ impl Desktop {
     }
 
     pub(crate) fn close_focused(&self) {
-        if let Some(toplevel) = self.focus_by_tag[self.tag]
+        if let Some(toplevel) = self.focus_by_tag[self.view.first()]
             .as_ref()
             .and_then(Window::toplevel)
         {
@@ -230,29 +243,33 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn show_tag(&mut self, tag: usize) {
-        if self.tag != tag {
-            self.tag = tag;
+    pub(crate) fn set_view(&mut self, tags: TagSet) {
+        if self.view != tags {
+            self.view = tags;
             self.relayout();
         }
     }
 
-    pub(crate) fn move_focused_to_tag(&mut self, tag: usize) {
-        if self.tag == tag {
-            return;
-        }
-        let Some(window) = self.focus_by_tag[self.tag].take() else {
+    pub(crate) fn toggle_view(&mut self, tag: TagSet) {
+        self.set_view(self.view.toggle(tag));
+    }
+
+    pub(crate) fn retag_focused(&mut self, tag: TagSet, toggle: bool) {
+        let Some(window) = self.focus_by_tag[self.view.first()].clone() else {
             return;
         };
         if let Some(entry) = self.windows.iter_mut().find(|entry| entry.window == window) {
-            entry.tag = tag;
-            self.focus_by_tag[tag] = Some(window);
+            entry.tags = if toggle { entry.tags.toggle(tag) } else { tag };
+            if !toggle {
+                self.view = tag;
+                self.focus_by_tag[tag.first()] = Some(window);
+            }
             self.relayout();
         }
     }
 
     pub(crate) fn set_layout(&mut self, layout: Layout) {
-        self.layouts[self.tag] = layout;
+        self.layouts[self.view.first()] = layout;
         self.relayout();
     }
 

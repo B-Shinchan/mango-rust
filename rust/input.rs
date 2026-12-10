@@ -10,31 +10,32 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
-use crate::{desktop::Desktop, layout::Layout};
+use crate::{desktop::Desktop, layout::Layout, tags::TagSet};
 
 enum Shortcut {
-    ShowTag(usize),
-    MoveToTag(usize),
+    ShowTag(TagSet),
+    ToggleView(TagSet),
+    Retag(TagSet, bool),
     FocusNext,
     Close,
     Layout(Layout),
 }
 
-fn shortcut(key: Keysym, shift: bool) -> Option<Shortcut> {
+fn shortcut(key: Keysym, ctrl: bool, shift: bool) -> Option<Shortcut> {
     let raw = key.raw();
     if (keysyms::KEY_1..=keysyms::KEY_9).contains(&raw) {
-        let tag = (raw - keysyms::KEY_1) as usize;
-        return Some(if shift {
-            Shortcut::MoveToTag(tag)
-        } else {
-            Shortcut::ShowTag(tag)
+        let tag = TagSet::single((raw - keysyms::KEY_1) as usize);
+        return Some(match (ctrl, shift) {
+            (ctrl, true) => Shortcut::Retag(tag, ctrl),
+            (true, false) => Shortcut::ToggleView(tag),
+            (false, false) => Shortcut::ShowTag(tag),
         });
     }
-    match (raw, shift) {
-        (keysyms::KEY_j, false) => Some(Shortcut::FocusNext),
-        (keysyms::KEY_q, true) => Some(Shortcut::Close),
-        (keysyms::KEY_t, false) => Some(Shortcut::Layout(Layout::Tile)),
-        (keysyms::KEY_m, false) => Some(Shortcut::Layout(Layout::Monocle)),
+    match (raw, ctrl, shift) {
+        (keysyms::KEY_j, false, false) => Some(Shortcut::FocusNext),
+        (keysyms::KEY_q, false, true) => Some(Shortcut::Close),
+        (keysyms::KEY_t, false, false) => Some(Shortcut::Layout(Layout::Tile)),
+        (keysyms::KEY_m, false, false) => Some(Shortcut::Layout(Layout::Monocle)),
         _ => None,
     }
 }
@@ -56,11 +57,10 @@ impl Desktop {
                 }
                 if state == KeyState::Pressed
                     && mods.alt
-                    && !mods.ctrl
                     && !mods.logo
                     && let Some(action) = key
                         .raw_latin_sym_or_raw_current_sym()
-                        .and_then(|sym| shortcut(sym, mods.shift))
+                        .and_then(|sym| shortcut(sym, mods.ctrl, mods.shift))
                 {
                     desktop.shortcuts.insert(code);
                     return FilterResult::Intercept(Some(action));
@@ -69,12 +69,26 @@ impl Desktop {
             },
         );
         match action.flatten() {
-            Some(Shortcut::ShowTag(tag)) => self.show_tag(tag),
-            Some(Shortcut::MoveToTag(tag)) => self.move_focused_to_tag(tag),
+            Some(Shortcut::ShowTag(tag)) => self.set_view(tag),
+            Some(Shortcut::ToggleView(tag)) => self.toggle_view(tag),
+            Some(Shortcut::Retag(tag, toggle)) => self.retag_focused(tag, toggle),
             Some(Shortcut::FocusNext) => self.cycle_focus(),
             Some(Shortcut::Close) => self.close_focused(),
             Some(Shortcut::Layout(layout)) => self.set_layout(layout),
-            None => {}
+            None => return,
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            let location = pointer.current_location();
+            pointer.motion(
+                self,
+                self.surface_under(location),
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
         }
     }
 

@@ -3,6 +3,7 @@ mod input;
 mod layout;
 mod nested;
 mod protocols;
+mod tags;
 
 use std::{error::Error, ffi::OsString, io, process::ExitCode};
 
