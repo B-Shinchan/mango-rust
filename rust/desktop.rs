@@ -39,7 +39,7 @@ use smithay::{
 
 use crate::{
     backend::OutputSerial,
-    common::types::Direction,
+    common::types::{Direction, MAX_TAGS},
     config::{LayoutConfig, MangoConfig, MonitorMatch},
     keyboard_focus::KeyboardFocus,
     layer_shell::{LayerPass, LayerShell},
@@ -49,7 +49,7 @@ use crate::{
         scroll::{ScrollOrientation, ScrollerState, StackDirection, TagScrollerDefaults},
     },
     output_navigation::{MonitorTarget, direction_rank, opposite},
-    tags::{TAG_COUNT, TagSet},
+    tags::TagSet,
     window_state::{
         AxisChange, DragOperation, Presentation, Scratchpad, WindowDrag,
         constrain_floating_location, requested_size,
@@ -69,14 +69,14 @@ pub(crate) type DmabufValidator = Box<dyn FnMut(&Dmabuf) -> bool>;
 #[derive(Clone, Debug)]
 pub(crate) struct OutputState {
     pub(crate) view: TagSet,
-    pub(crate) layouts: [Layout; TAG_COUNT],
-    pub(crate) master_counts: [usize; TAG_COUNT],
-    pub(crate) master_factors: [f32; TAG_COUNT],
-    pub(crate) scroller_defaults: [TagScrollerDefaults; TAG_COUNT],
-    pub(crate) focus_by_tag: [Option<Window>; TAG_COUNT],
-    pub(crate) prev_focus_by_tag: [Option<Window>; TAG_COUNT],
-    pub(crate) dwindle_trees: [Option<DwindleTree>; TAG_COUNT],
-    pub(crate) scroller_states: [Option<ScrollerState>; TAG_COUNT],
+    pub(crate) layouts: [Layout; MAX_TAGS],
+    pub(crate) master_counts: [usize; MAX_TAGS],
+    pub(crate) master_factors: [f32; MAX_TAGS],
+    pub(crate) scroller_defaults: [TagScrollerDefaults; MAX_TAGS],
+    pub(crate) focus_by_tag: [Option<Window>; MAX_TAGS],
+    pub(crate) prev_focus_by_tag: [Option<Window>; MAX_TAGS],
+    pub(crate) dwindle_trees: [Option<DwindleTree>; MAX_TAGS],
+    pub(crate) scroller_states: [Option<ScrollerState>; MAX_TAGS],
 }
 
 impl OutputState {
@@ -250,7 +250,7 @@ impl OutputRegistry {
         cfg: &LayoutConfig,
     ) {
         let state = self.state_for_mut(output_name);
-        for idx in 0..TAG_COUNT {
+        for idx in 0..MAX_TAGS {
             if !tags.intersects(TagSet::single(idx)) {
                 if let Some(tree) = &mut state.dwindle_trees[idx] {
                     tree.remove(client_id, cfg);
@@ -1470,6 +1470,9 @@ impl Desktop {
     }
 
     pub(crate) fn set_view(&mut self, tags: TagSet) {
+        if !tags.within(self.config.layout.tag_count) {
+            return;
+        }
         let name = self.active_output_name();
         if self.output_states.set_view(name.as_deref(), tags) {
             self.relayout();
@@ -1482,6 +1485,9 @@ impl Desktop {
     }
 
     pub(crate) fn retag_focused(&mut self, tag: TagSet, toggle: bool) {
+        if !tag.within(self.config.layout.tag_count) {
+            return;
+        }
         let state = self.active_state();
         let Some(window) = state.focus_by_tag[state.view.first()].clone() else {
             return;

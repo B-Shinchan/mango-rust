@@ -11,7 +11,7 @@ use crate::{
     desktop::{ClientWindow, Desktop},
     layout::{Layout, dwindle::SplitDirectionMode, scroll::StackDirection},
     output_navigation::{MonitorTarget, cardinal_direction},
-    tags::{TAG_COUNT, TagSet},
+    tags::TagSet,
     window_state::{AxisChange, Presentation},
 };
 
@@ -171,7 +171,9 @@ impl Query {
                 json!({ "monitors": monitors })
             }
             Self::Tag(name, number) => {
-                if named_output(desktop, name).is_none() || !(1..=TAG_COUNT).contains(number) {
+                if named_output(desktop, name).is_none()
+                    || !(1..=desktop.config.layout.tag_count).contains(number)
+                {
                     return error("invalid monitor or tag index");
                 }
                 let tag = TagSet::single(number - 1);
@@ -301,6 +303,11 @@ impl Action {
 
     pub(super) fn apply(self, desktop: &mut Desktop) -> Value {
         match self {
+            Self::View(tags, _) | Self::Retag(tags, _)
+                if !tags.within(desktop.config.layout.tag_count) =>
+            {
+                return error("tag is outside the configured range");
+            }
             Self::View(tags, false) => desktop.set_view(tags),
             Self::View(tags, true) => desktop.toggle_view(tags),
             Self::Retag(tags, toggle) => desktop.retag_focused(tags, toggle),
@@ -357,7 +364,7 @@ fn focused_client(desktop: &Desktop) -> Option<&ClientWindow> {
 
 fn tags_for(desktop: &Desktop, output_name: &str) -> Vec<Value> {
     let view = desktop.view_for(output_name);
-    (0..TAG_COUNT)
+    (0..desktop.config.layout.tag_count)
         .map(|index| {
             let tag = TagSet::single(index);
             json!({
@@ -410,7 +417,7 @@ fn monitor(desktop: &Desktop, output: &Output) -> Value {
         "width": geometry.size.w, "height": geometry.size.h,
         "scale": output.current_scale().fractional_scale(), "transform": transform,
         "layout_index": layout_index, "layout_symbol": layout_symbol,
-        "last_open_surface": "", "tag_num": TAG_COUNT, "hide_clients": 0,
+        "last_open_surface": "", "tag_num": desktop.config.layout.tag_count, "hide_clients": 0,
         "tags": tags_for(desktop, &output.name()), "active_tags": active_tags_for(desktop, &output.name()),
         "active_client": active_client, "keymode": "default",
     })

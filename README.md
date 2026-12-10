@@ -1,10 +1,10 @@
 # Mango Rust
 
-Mango Rust is an early port of the [Mango Wayland compositor](https://mangowm.github.io/docs/wm/). It runs as a window inside an existing Linux graphical session. The port uses Rust and [Smithay](https://github.com/Smithay/smithay), with system libraries for graphics and keyboard support.
+Mango Rust is an early port of the [Mango Wayland compositor](https://mangowm.github.io/docs/wm/). It can run nested inside an existing Linux graphical session and has a native DRM/KMS backend. The port uses Rust and [Smithay](https://github.com/Smithay/smithay), with system libraries for graphics and keyboard support.
 
-The compositor supports native Wayland application windows, keyboard and pointer input, per-output state isolation, nine tags, and all fourteen per-tag layouts (`tile`, `scroller`, `grid`, `monocle`, `deck`, `center_tile`, `right_tile`, `vertical_scroller`, `vertical_tile`, `vertical_grid`, `vertical_deck`, `dwindle`, `fair`, and `vertical_fair`). It also loads `.conf` and `.toml` configuration files (`-c FILE`, `-p` validation, `XDG_CONFIG_HOME`, `HOME`, `/etc/mango`) for layout/gap/`scroller_*`/`dwindle_*`/`tag_rule` settings.
+The compositor supports native Wayland application windows, keyboard and pointer input, per-output state isolation, up to 31 numbered tags (nine by default), and all fourteen per-tag layouts (`tile`, `scroller`, `grid`, `monocle`, `deck`, `center_tile`, `right_tile`, `vertical_scroller`, `vertical_tile`, `vertical_grid`, `vertical_deck`, `dwindle`, `fair`, and `vertical_fair`). It also loads `.conf` and `.toml` configuration files (`-c FILE`, `-p` validation, `XDG_CONFIG_HOME`, `HOME`, `/etc/mango`) for layout/gap/`scroller_*`/`dwindle_*`/`tag_rule` settings.
 
-These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, per-(output, tag) persistent `dwindle` split trees, and per-(output, tag) `scroller` / `vertical_scroller` strip and stack state. Tab bars, floating/fullscreen, configurable bindings, and visual effects are still in progress. A view and a window can each span multiple tags; a combined view uses the active tag's layout.
+These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, per-(output, tag) persistent `dwindle` split trees, and per-(output, tag) `scroller` / `vertical_scroller` strip and stack state. Floating, fullscreen, and maximize are available. Tab bars, configurable bindings, and visual effects are still in progress. A view and a window can each span multiple tags; a combined view uses the active tag's layout.
 
 ## Build and try it
 

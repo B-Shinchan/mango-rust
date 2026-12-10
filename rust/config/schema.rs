@@ -1,6 +1,7 @@
 //! Schema, classification, and validation for Mango `0.19.13` configuration options.
 
 use crate::{
+    common::types::MAX_TAGS,
     common::util::{parse_bool_int, parse_color},
     config::{
         LayoutConfig, TagRuleConfig,
@@ -279,7 +280,7 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     // Window / workspace management
     opt!("circle_layout", DEFER_WM, GlobalValueKind::StringList),
     opt!("new_is_master", DEFER_WM, GlobalValueKind::BoolInt),
-    opt!("tag_num", DEFER_WM),
+    opt!("tag_num", OptionHandling::Applied),
     opt!("tag_gather", DEFER_WM, GlobalValueKind::BoolInt),
     opt!(
         "center_master_overspread",
@@ -770,6 +771,20 @@ fn apply_layout_option(
 ) {
     let trimmed = value.trim();
     match key {
+        "tag_num" => {
+            if let Some(count) = parse_ranged_i32(
+                key,
+                trimmed,
+                1,
+                MAX_TAGS as i32,
+                file,
+                line,
+                raw_line,
+                errors,
+            ) {
+                layout.tag_count = count as usize;
+            }
+        }
         "gap_inner_horizontal" => {
             if let Some(v) = parse_ranged_i32(key, trimmed, 0, 1000, file, line, raw_line, errors) {
                 layout.gap_inner_horizontal = v;
@@ -1119,16 +1134,23 @@ pub(crate) fn parse_tag_rule_pairs(
                 if val == "*" {
                     rule.id_wildcard = true;
                     rule.id = None;
-                } else if let Some(id) =
-                    parse_ranged_i32("tag_rule.id", val, 0, 31, file, line, raw_line, errors)
-                {
+                } else if let Some(id) = parse_ranged_i32(
+                    "tag_rule.id",
+                    val,
+                    0,
+                    MAX_TAGS as i32,
+                    file,
+                    line,
+                    raw_line,
+                    errors,
+                ) {
                     rule.id_wildcard = false;
                     rule.id = Some(id as u32);
-                    if id == 0 || id > crate::tags::TAG_COUNT as i32 {
+                    if id == 0 {
                         deferred_notes.push(DeferredNote {
-                            key: "tag_rule.id(0|10..=31)",
+                            key: "tag_rule.id(0)",
                             line,
-                            reason: "active compositor runtime currently exposes tags 1..=9",
+                            reason: "scratchpad tag layout rules are not implemented yet",
                         });
                     }
                 } else {

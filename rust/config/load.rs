@@ -1602,8 +1602,31 @@ tag_rule=id:0,layout_name:tile
             loaded
                 .unapplied_options
                 .iter()
-                .any(|item| item.key.contains("tag_rule.id(0|10..=31)"))
+                .any(|item| item.key == "tag_rule.id(0)")
         );
+    }
+
+    #[test]
+    fn conf_and_toml_enable_layout_rules_for_the_highest_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("tags.conf");
+        let toml = dir.path().join("tags.toml");
+        fs::write(&conf, "tag_num=31\ntag_rule=id:31,layout_name:monocle\n").unwrap();
+        fs::write(
+            &toml,
+            "[global]\ntag_num=31\n[[rule.tag_rule]]\nid=31\nlayout_name=\"monocle\"\n",
+        )
+        .unwrap();
+
+        for path in [conf, toml] {
+            let loaded = MangoConfig::load(Some(&path)).unwrap();
+            assert!(!loaded.errors.has_errors());
+            assert_eq!(loaded.layout.tag_count, 31);
+            assert_eq!(
+                loaded.resolve_tag_settings(31, None).layout,
+                Layout::Monocle
+            );
+        }
     }
 
     #[test]

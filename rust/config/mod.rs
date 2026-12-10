@@ -14,7 +14,7 @@ use std::{
 
 use fancy_regex::Regex;
 
-use crate::{layout::Layout, tags::TAG_COUNT};
+use crate::layout::Layout;
 use error_store::ConfigErrorStore;
 use load::ConfigLoadError;
 use variable_expand::ConfigVarTable;
@@ -29,6 +29,7 @@ pub enum ConfigSourceKind {
 /// Runtime layout and gap parameters matching Mango `0.19.13` (`config.*` defaults).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutConfig {
+    pub tag_count: usize,
     pub gap_inner_horizontal: i32,
     pub gap_inner_vertical: i32,
     pub gap_outer_horizontal: i32,
@@ -59,6 +60,7 @@ pub struct LayoutConfig {
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
+            tag_count: 9,
             gap_inner_horizontal: 5,
             gap_inner_vertical: 5,
             gap_outer_horizontal: 10,
@@ -199,7 +201,7 @@ impl MangoConfig {
             scroller_default_proportion_single: self.layout.scroller_default_proportion_single,
             scroller_ignore_proportion_single: self.layout.scroller_ignore_proportion_single,
         };
-        if !(1..=TAG_COUNT).contains(&tag_number) {
+        if !(1..=self.layout.tag_count).contains(&tag_number) {
             return resolved;
         }
 
