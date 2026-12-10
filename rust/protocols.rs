@@ -11,7 +11,9 @@ use smithay::{
     reexports::wayland_server::{
         Client, Resource,
         backend::ClientData,
-        protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
+        protocol::{
+            wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface,
+        },
     },
     utils::Serial,
     wayland::{
@@ -36,7 +38,7 @@ use smithay::{
     },
 };
 
-use crate::desktop::Desktop;
+use crate::{desktop::Desktop, window_state::Presentation};
 
 #[derive(Default)]
 pub(crate) struct ClientState {
@@ -112,6 +114,25 @@ impl XdgShellHandler for Desktop {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.remove_window(surface.wl_surface());
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        let output = output
+            .as_ref()
+            .and_then(smithay::output::Output::from_resource);
+        self.request_presentation(&surface, Presentation::Fullscreen, true, output);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.request_presentation(&surface, Presentation::Fullscreen, false, None);
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.request_presentation(&surface, Presentation::Maximized, true, None);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.request_presentation(&surface, Presentation::Maximized, false, None);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {

@@ -63,7 +63,10 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::{backend, config::MangoConfig, desktop::Desktop, ipc, protocols::ClientState};
+use crate::{
+    backend, config::MangoConfig, desktop::Desktop, ipc, layer_shell::LayerPass,
+    protocols::ClientState,
+};
 
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
 const CLEAR_COLOR: [f32; 4] = [0.08, 0.09, 0.11, 1.0];
@@ -783,24 +786,40 @@ impl NativeState {
             let origin = bounds.loc;
             let wrap_layer =
                 |element| NativeRenderElements::Space(SpaceRenderElements::Surface(element));
+            let fullscreen = desktop.fullscreen_window(output);
+            let front = if fullscreen.is_some() {
+                LayerPass::Overlay
+            } else {
+                LayerPass::Above
+            };
             elements.extend(
                 desktop
                     .layers
-                    .render_elements(renderer, output, origin, true)
+                    .render_elements(renderer, output, origin, front)
                     .into_iter()
                     .map(wrap_layer),
             );
-            if let Ok(space_elems) = space_render_elements(renderer, [&desktop.space], output, 1.0)
-            {
-                elements.extend(space_elems.into_iter().map(NativeRenderElements::Space));
+            if let Some(window) = fullscreen {
+                elements.extend(
+                    desktop
+                        .fullscreen_elements(renderer, output, window, origin)
+                        .into_iter()
+                        .map(wrap_layer),
+                );
+            } else {
+                if let Ok(space_elems) =
+                    space_render_elements(renderer, [&desktop.space], output, 1.0)
+                {
+                    elements.extend(space_elems.into_iter().map(NativeRenderElements::Space));
+                }
+                elements.extend(
+                    desktop
+                        .layers
+                        .render_elements(renderer, output, origin, LayerPass::Below)
+                        .into_iter()
+                        .map(wrap_layer),
+                );
             }
-            elements.extend(
-                desktop
-                    .layers
-                    .render_elements(renderer, output, origin, false)
-                    .into_iter()
-                    .map(wrap_layer),
-            );
         }
         elements
     }
@@ -850,10 +869,15 @@ impl NativeState {
             .get_mut(&crtc_handle)
             .expect("surface exists");
 
+        let clear_color = if self.desktop.fullscreen_window(&output).is_some() {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            CLEAR_COLOR
+        };
         let frame_res = surface.drm_output.render_frame(
             &mut renderer,
             &elements,
-            Color32F::from(CLEAR_COLOR),
+            Color32F::from(clear_color),
             FrameFlags::DEFAULT,
         );
         let mut send_frames_now = false;

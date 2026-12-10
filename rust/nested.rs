@@ -22,7 +22,9 @@ use smithay::{
     wayland::socket::ListeningSocketSource,
 };
 
-use crate::{config::MangoConfig, desktop::Desktop, ipc, protocols::ClientState};
+use crate::{
+    config::MangoConfig, desktop::Desktop, ipc, layer_shell::LayerPass, protocols::ClientState,
+};
 
 const REFRESH_HZ: u64 = 60;
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / REFRESH_HZ);
@@ -175,32 +177,49 @@ fn draw(
             .output_geometry(output)
             .unwrap_or_default()
             .loc;
+        let fullscreen = desktop.fullscreen_window(output);
+        let front = if fullscreen.is_some() {
+            LayerPass::Overlay
+        } else {
+            LayerPass::Above
+        };
         let mut elements: Vec<_> = desktop
             .layers
-            .render_elements(renderer, output, origin, true)
+            .render_elements(renderer, output, origin, front)
             .into_iter()
             .map(SpaceRenderElements::Surface)
             .collect();
-        elements.extend(space_render_elements(
-            renderer,
-            [&desktop.space],
-            output,
-            1.0,
-        )?);
-        elements.extend(
-            desktop
-                .layers
-                .render_elements(renderer, output, origin, false)
-                .into_iter()
-                .map(SpaceRenderElements::Surface),
-        );
+        let clear_color = if let Some(window) = fullscreen {
+            elements.extend(
+                desktop
+                    .fullscreen_elements(renderer, output, window, origin)
+                    .into_iter()
+                    .map(SpaceRenderElements::Surface),
+            );
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            elements.extend(space_render_elements(
+                renderer,
+                [&desktop.space],
+                output,
+                1.0,
+            )?);
+            elements.extend(
+                desktop
+                    .layers
+                    .render_elements(renderer, output, origin, LayerPass::Below)
+                    .into_iter()
+                    .map(SpaceRenderElements::Surface),
+            );
+            [0.08, 0.09, 0.11, 1.0]
+        };
         damage
             .render_output(
                 renderer,
                 &mut framebuffer,
                 buffer_age,
                 &elements,
-                [0.08, 0.09, 0.11, 1.0],
+                clear_color,
             )?
             .damage
             .is_some()

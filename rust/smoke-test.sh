@@ -136,6 +136,24 @@ assert client["tags"] == [1] and client["is_visible"]
 assert call("get", "client", str(client["id"]))["is_focused"]
 assert call("get", "tag", monitor, "1")["client_count"] == 1
 
+geometry_keys = ("x", "y", "width", "height")
+geometry = lambda window: tuple(window[key] for key in geometry_keys)
+original = geometry(client)
+output_rect = geometry(state[0])
+assert call("dispatch", "togglefullscreen") == {"success": True}
+full = call("get", "focusing-client")
+assert full["id"] == client["id"] and full["is_fullscreen"]
+assert not full["is_maximized"] and geometry(full) == output_rect
+assert call("dispatch", "togglemaximizescreen") == {"success": True}
+maximized = call("get", "focusing-client")
+assert maximized["is_maximized"] and not maximized["is_fullscreen"]
+x, y, width, height = output_rect
+assert geometry(maximized) == (x + 10, y + 10, width - 20, height - 20)
+assert call("dispatch", "togglemaximizescreen") == {"success": True}
+restored = call("get", "focusing-client")
+assert not restored["is_fullscreen"] and not restored["is_maximized"]
+assert geometry(restored) == original
+
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
     sock.connect(os.environ["MANGO_INSTANCE_SIGNATURE"])
     sock.sendall(b"get ver")

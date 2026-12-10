@@ -35,6 +35,13 @@ type Geometry = Rectangle<i32, Logical>;
 const FRONT_TO_BACK: [Layer; 4] = [Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayerPass {
+    Above,
+    Below,
+    Overlay,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mapping {
     New,
     InitialCommit,
@@ -225,10 +232,11 @@ impl LayerShell {
         })
     }
 
-    pub(crate) fn exclusive_focus(&self, output: &Output) -> Option<WlSurface> {
+    pub(crate) fn exclusive_focus(&self, output: &Output, overlay_only: bool) -> Option<WlSurface> {
         self.front_to_back(output)
             .find(|panel| {
                 panel.state.layer != Layer::Background
+                    && (!overlay_only || panel.state.layer == Layer::Overlay)
                     && panel.state.keyboard_interactivity == KeyboardInteractivity::Exclusive
             })
             .map(|panel| panel.surface.wl_surface().clone())
@@ -238,14 +246,21 @@ impl LayerShell {
         &self,
         output: &Output,
         point: Point<f64, Logical>,
-        above_windows: bool,
+        pass: LayerPass,
     ) -> Option<(WlSurface, Point<f64, Logical>, Option<WlSurface>)> {
         self.front_to_back(output).find_map(|panel| {
-            let kinds = match (above_windows, panel.is_upper()) {
-                (true, true) => WindowSurfaceType::ALL,
-                (true, false) => WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE,
-                (false, false) => WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
-                (false, true) => return None,
+            let kinds = match (pass, panel.is_upper()) {
+                (LayerPass::Above, true) => WindowSurfaceType::ALL,
+                (LayerPass::Above, false) => {
+                    WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE
+                }
+                (LayerPass::Below, false) => {
+                    WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE
+                }
+                (LayerPass::Overlay, _) if panel.state.layer == Layer::Overlay => {
+                    WindowSurfaceType::ALL
+                }
+                _ => return None,
             };
             let origin = panel.geometry.loc.to_f64();
             let (surface, offset) = panel.surface.surface_under(point - origin, kinds)?;
@@ -257,9 +272,16 @@ impl LayerShell {
         })
     }
 
-    pub(crate) fn can_keep_focus(&self, surface: &WlSurface) -> bool {
+    pub(crate) fn can_keep_focus(
+        &self,
+        output: &Output,
+        surface: &WlSurface,
+        overlay_only: bool,
+    ) -> bool {
         self.panels.iter().any(|panel| {
-            panel.mapped()
+            &panel.output == output
+                && panel.mapped()
+                && (!overlay_only || panel.state.layer == Layer::Overlay)
                 && panel.surface.wl_surface() == surface
                 && panel.surface.can_receive_keyboard_focus()
         })
@@ -280,7 +302,7 @@ impl LayerShell {
         renderer: &mut R,
         output: &Output,
         output_origin: Point<i32, Logical>,
-        above_windows: bool,
+        pass: LayerPass,
     ) -> Vec<WaylandSurfaceRenderElement<R>>
     where
         R::TextureId: Clone + 'static,
@@ -288,6 +310,10 @@ impl LayerShell {
         let scale = Scale::from(output.current_scale().fractional_scale());
         let mut elements = Vec::new();
         for panel in self.front_to_back(output) {
+            if pass == LayerPass::Overlay && panel.state.layer != Layer::Overlay {
+                continue;
+            }
+            let above_windows = pass != LayerPass::Below;
             let surface = panel.surface.wl_surface();
             let origin = panel.geometry.loc - output_origin;
             // Menus from the bottom and background layers also appear above windows.

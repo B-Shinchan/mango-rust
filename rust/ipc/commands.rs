@@ -10,6 +10,7 @@ use crate::{
     desktop::{ClientWindow, Desktop},
     layout::{Layout, dwindle::SplitDirectionMode, scroll::StackDirection},
     tags::{TAG_COUNT, TagSet},
+    window_state::Presentation,
 };
 
 pub(super) enum Request {
@@ -46,6 +47,7 @@ pub(super) enum Action {
     DwindleSplitDir(SplitDirectionMode),
     DwindleToggleCurrentSplit,
     Close,
+    TogglePresentation(Presentation),
 }
 
 impl Request {
@@ -248,6 +250,8 @@ impl Action {
             ["dwindle_split_vertical"] => Self::DwindleSplitDir(SplitDirectionMode::Vertical),
             ["dwindle_toggle_current_split"] => Self::DwindleToggleCurrentSplit,
             ["killclient"] => Self::Close,
+            ["togglefullscreen"] => Self::TogglePresentation(Presentation::Fullscreen),
+            ["togglemaximizescreen"] => Self::TogglePresentation(Presentation::Maximized),
             _ => return Err("unknown function"),
         })
     }
@@ -266,6 +270,7 @@ impl Action {
             Self::DwindleSplitDir(mode) => desktop.dwindle_set_split_direction(mode),
             Self::DwindleToggleCurrentSplit => desktop.dwindle_toggle_current_split(),
             Self::Close => desktop.close_focused(),
+            Self::TogglePresentation(mode) => desktop.toggle_presentation(mode),
         }
         json!({ "success": true })
     }
@@ -401,6 +406,8 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
         "is_xwayland": false,
         "is_visible": is_visible,
         "is_focused": desktop.focused() == Some(&entry.window),
+        "is_fullscreen": entry.presentation == Presentation::Fullscreen,
+        "is_maximized": entry.presentation == Presentation::Maximized,
         "x": geometry.loc.x, "y": geometry.loc.y,
         "width": geometry.size.w, "height": geometry.size.h,
     })

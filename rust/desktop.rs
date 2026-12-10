@@ -1,13 +1,19 @@
 use std::collections::{BTreeMap, HashSet};
 
 use smithay::{
-    backend::allocator::dmabuf::Dmabuf,
+    backend::{
+        allocator::dmabuf::Dmabuf,
+        renderer::{
+            ImportAll, Renderer, Texture,
+            element::{AsRenderElements, surface::WaylandSurfaceRenderElement},
+        },
+    },
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState, keyboard::Keycode, pointer::CursorImageStatus},
     output::Output,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
-        wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
+        wayland_server::{DisplayHandle, Resource, protocol::wl_surface::WlSurface},
     },
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
@@ -16,7 +22,7 @@ use smithay::{
         output::OutputManagerState,
         relative_pointer::RelativePointerManagerState,
         selection::data_device::DataDeviceState,
-        shell::xdg::{ToplevelSurface, WmCapabilitySet, XdgShellState},
+        shell::xdg::{ToplevelSurface, XdgShellState},
         shm::ShmState,
         viewporter::ViewporterState,
     },
@@ -24,13 +30,14 @@ use smithay::{
 
 use crate::{
     config::{LayoutConfig, MangoConfig, MonitorMatch},
-    layer_shell::LayerShell,
+    layer_shell::{LayerPass, LayerShell},
     layout::{
         Layout, compute_effective_area,
         dwindle::{DwindleTree, SplitDirectionMode},
         scroll::{ScrollOrientation, ScrollerState, StackDirection, TagScrollerDefaults},
     },
     tags::{TAG_COUNT, TagSet},
+    window_state::Presentation,
 };
 
 fn scroller_orientation(layout: Layout) -> Option<ScrollOrientation> {
@@ -257,6 +264,8 @@ pub(crate) struct ClientWindow {
     pub(crate) tags: TagSet,
     pub(crate) output_name: Option<String>,
     pub(crate) geometry: Rectangle<i32, Logical>,
+    pub(crate) presentation: Presentation,
+    tiled_geometry: Rectangle<i32, Logical>,
     mapped: bool,
 }
 
@@ -308,7 +317,10 @@ impl Desktop {
             compositor: CompositorState::new::<Self>(&display),
             xdg_shell: XdgShellState::new_with_capabilities::<Self>(
                 &display,
-                WmCapabilitySet::default(),
+                [
+                    xdg_toplevel::WmCapabilities::Fullscreen,
+                    xdg_toplevel::WmCapabilities::Maximize,
+                ],
             ),
             layers: LayerShell::new(&display),
             shm: ShmState::new::<Self>(&display, Vec::new()),
@@ -391,6 +403,8 @@ impl Desktop {
             tags: view,
             output_name,
             geometry: Rectangle::default(),
+            tiled_geometry: Rectangle::default(),
+            presentation: Presentation::Tiled,
             mapped: false,
         });
         self.next_window_id += 1;
@@ -416,6 +430,12 @@ impl Desktop {
         };
         if entry.mapped && !buffered {
             entry.mapped = false;
+            entry.presentation = Presentation::Tiled;
+            entry.tiled_geometry = Rectangle::default();
+            toplevel.with_pending_state(|pending| {
+                Presentation::Tiled.apply(pending);
+                pending.size = None;
+            });
             toplevel.reset_initial_configure_sent();
             let window = entry.window.clone();
             let client_id = entry.id;
@@ -427,19 +447,122 @@ impl Desktop {
         } else if !toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
         } else if !entry.mapped && buffered {
-            let active_name = self.active_output_name();
-            let view = self.view();
+            let owner = if entry.presentation == Presentation::Fullscreen {
+                entry.output_name.clone()
+            } else {
+                self.active_output_name()
+            };
+            let view = self.state_for_name(owner.as_deref()).view;
             let mut entry = self.windows.remove(index);
             entry.mapped = true;
-            entry.output_name = active_name.clone();
+            entry.output_name.clone_from(&owner);
             entry.tags = view;
             let window = entry.window.clone();
             self.windows.insert(0, entry);
             self.output_states
-                .state_for_mut(active_name.as_deref())
+                .state_for_mut(owner.as_deref())
                 .set_focus(view.first(), Some(window));
             self.relayout();
+        } else if entry.presentation == Presentation::Fullscreen {
+            let location = fullscreen_location(&entry.window, entry.geometry);
+            self.space
+                .map_element(entry.window.clone(), location, false);
         }
+    }
+
+    pub(crate) fn request_presentation(
+        &mut self,
+        surface: &ToplevelSurface,
+        requested: Presentation,
+        enabled: bool,
+        preferred_output: Option<Output>,
+    ) {
+        let Some(index) = self
+            .windows
+            .iter()
+            .position(|entry| entry.window.toplevel() == Some(surface))
+        else {
+            return;
+        };
+        let old = self.windows[index].presentation;
+        let presentation = if enabled {
+            requested
+        } else if old == requested {
+            Presentation::Tiled
+        } else {
+            old
+        };
+        let output = preferred_output
+            .filter(|output| self.space.output_geometry(output).is_some())
+            .or_else(|| {
+                let current = self.windows[index].output_name.as_deref();
+                self.space
+                    .outputs()
+                    .find(|output| Some(output.name().as_str()) == current)
+                    .cloned()
+            })
+            .or_else(|| self.space.outputs().next().cloned());
+
+        if let Some(output) = &output {
+            let name = output.name();
+            if self.windows[index].output_name.as_ref() != Some(&name) {
+                let destination_tags = self.view_for(&name);
+                let entry = &mut self.windows[index];
+                self.output_states.forget_focus(&entry.window);
+                self.output_states
+                    .remove_client_layout_states(entry.id, &self.config.layout);
+                entry.output_name = Some(name);
+                entry.tags = destination_tags;
+                entry.tiled_geometry = Rectangle::default();
+            }
+        }
+        self.windows[index].presentation = presentation;
+        if enabled
+            && self.windows[index].mapped
+            && let Some(output) = &output
+        {
+            let name = output.name();
+            let state = self.output_states.state_for_mut(Some(&name));
+            if state.view.intersects(self.windows[index].tags) {
+                state.set_focus(state.view.first(), Some(self.windows[index].window.clone()));
+            }
+        }
+        surface.with_pending_state(|pending| {
+            presentation.apply(pending);
+            if presentation == Presentation::Fullscreen {
+                pending.fullscreen_output = output
+                    .as_ref()
+                    .zip(surface.wl_surface().client())
+                    .and_then(|(output, client)| output.client_outputs(&client).next());
+            }
+            if let Some(output) = &output
+                && let Some(full) = self.space.output_geometry(output)
+            {
+                let work_area = self.layers.arrange(output, full);
+                let layout = self.layout_for(&output.name(), self.view_for(&output.name()).first());
+                pending.size = presentation
+                    .geometry(full, work_area, layout, &self.config.layout)
+                    .map(|geometry| geometry.size);
+            }
+        });
+        let already_configured = surface.is_initial_configure_sent();
+        let pending_changed = surface.has_pending_changes();
+        self.relayout();
+        if already_configured && (!pending_changed || surface.has_pending_changes()) {
+            surface.send_configure();
+        }
+    }
+
+    pub(crate) fn toggle_presentation(&mut self, requested: Presentation) {
+        let Some(surface) = self.focused().and_then(Window::toplevel).cloned() else {
+            return;
+        };
+        let enabled = self
+            .windows
+            .iter()
+            .find(|entry| entry.window.toplevel() == Some(&surface))
+            .is_some_and(|entry| entry.presentation != requested);
+        self.request_presentation(&surface, requested, enabled, None);
     }
 
     pub(crate) fn remove_window(&mut self, surface: &WlSurface) {
@@ -490,6 +613,53 @@ impl Desktop {
             .map(|entry| &entry.window)
     }
 
+    fn preferred_visible_window(
+        &self,
+        output: &str,
+        focused: Option<&Window>,
+    ) -> Option<&ClientWindow> {
+        let view = self.view_for(output);
+        self.windows
+            .iter()
+            .rev()
+            .filter(|entry| {
+                entry.mapped
+                    && entry.output_name.as_deref() == Some(output)
+                    && view.intersects(entry.tags)
+            })
+            .max_by_key(|entry| (entry.presentation, focused == Some(&entry.window)))
+    }
+
+    pub(crate) fn fullscreen_window(&self, output: &Output) -> Option<&Window> {
+        let name = output.name();
+        self.preferred_visible_window(&name, self.focused_for(&name))
+            .filter(|entry| entry.presentation == Presentation::Fullscreen)
+            .map(|entry| &entry.window)
+    }
+
+    pub(crate) fn fullscreen_elements<R: Renderer + ImportAll>(
+        &self,
+        renderer: &mut R,
+        output: &Output,
+        window: &Window,
+        output_origin: Point<i32, Logical>,
+    ) -> Vec<WaylandSurfaceRenderElement<R>>
+    where
+        R::TextureId: Clone + Texture + 'static,
+    {
+        let Some(location) = self.space.element_location(window) else {
+            return Vec::new();
+        };
+        let scale = output.current_scale().fractional_scale();
+        let origin = location - window.geometry().loc - output_origin;
+        window.render_elements(
+            renderer,
+            origin.to_physical_precise_round(scale),
+            scale.into(),
+            1.0,
+        )
+    }
+
     pub(crate) fn mapped_windows(&self) -> impl Iterator<Item = &ClientWindow> {
         self.windows.iter().filter(|entry| entry.mapped)
     }
@@ -522,16 +692,16 @@ impl Desktop {
 
     fn arrange_windows(&mut self, keep_panel_focus: bool) {
         let layers = &mut self.layers;
-        let mapped_outputs: Vec<(String, Rectangle<i32, Logical>)> = self
+        let mapped_outputs: Vec<_> = self
             .space
             .outputs()
             .filter_map(|output| {
                 self.space
                     .output_geometry(output)
-                    .map(|bounds| (output.name(), layers.arrange(output, bounds)))
+                    .map(|bounds| (output.name(), bounds, layers.arrange(output, bounds)))
             })
             .collect();
-        let Some(first_output) = mapped_outputs.first().map(|(name, _)| name.clone()) else {
+        let Some(first_output) = mapped_outputs.first().map(|(name, _, _)| name.clone()) else {
             self.apply_seat_focus(None, false);
             return;
         };
@@ -546,7 +716,7 @@ impl Desktop {
         let cursor = self.pointer_location();
         let mut active_focus: Option<Window> = None;
 
-        for (out_name, bounds) in mapped_outputs {
+        for (out_name, output_bounds, bounds) in mapped_outputs {
             let (
                 view,
                 tag_index,
@@ -590,7 +760,7 @@ impl Desktop {
                 }
             }
 
-            let visible_entries: Vec<(u64, Window, Rectangle<i32, Logical>)> = self
+            let visible_entries: Vec<_> = self
                 .windows
                 .iter()
                 .filter(|entry| {
@@ -599,32 +769,50 @@ impl Desktop {
                         && view.intersects(entry.tags)
                 })
                 .map(|entry| {
-                    let local_rect =
-                        Rectangle::new(entry.geometry.loc - bounds.loc, entry.geometry.size);
-                    (entry.id, entry.window.clone(), local_rect)
+                    let local_rect = Rectangle::new(
+                        entry.tiled_geometry.loc - bounds.loc,
+                        entry.tiled_geometry.size,
+                    );
+                    (
+                        entry.id,
+                        entry.window.clone(),
+                        local_rect,
+                        entry.presentation,
+                    )
                 })
                 .collect();
-            let visible: Vec<_> = visible_entries.iter().map(|(_, w, _)| w.clone()).collect();
+            let visible: Vec<_> = visible_entries
+                .iter()
+                .map(|(_, window, _, _)| window.clone())
+                .collect();
 
             let mut layout_config = self.config.layout.clone();
             layout_config.default_master_count = mcount;
             layout_config.default_master_factor = mfact;
 
-            let vis_pairs: Vec<(u64, Rectangle<i32, Logical>)> = visible_entries
+            let has_stateful_layout =
+                layout == Layout::Dwindle || scroller_orientation(layout).is_some();
+            let tiled_entries: Vec<_> = visible_entries
                 .iter()
-                .map(|&(id, _, rect)| (id, rect))
+                .filter(|(_, _, _, presentation)| {
+                    has_stateful_layout || *presentation == Presentation::Tiled
+                })
+                .collect();
+            let vis_pairs: Vec<(u64, Rectangle<i32, Logical>)> = tiled_entries
+                .iter()
+                .map(|&&(id, _, rect, _)| (id, rect))
                 .collect();
             let focus_id = state_focus.as_ref().and_then(|win| {
-                visible_entries
+                tiled_entries
                     .iter()
-                    .find(|(_, w, _)| w == win)
-                    .map(|(id, _, _)| *id)
+                    .find(|(_, window, _, _)| window == win)
+                    .map(|(id, _, _, _)| *id)
             });
             let prev_id = state_prev_focus.as_ref().and_then(|win| {
                 visible_entries
                     .iter()
-                    .find(|(_, w, _)| w == win)
-                    .map(|(id, _, _)| *id)
+                    .find(|(_, window, _, _)| window == win)
+                    .map(|(id, _, _, _)| *id)
             });
 
             let assigned_rects: Vec<(u64, Rectangle<i32, Logical>)> = if layout == Layout::Dwindle {
@@ -675,10 +863,10 @@ impl Desktop {
             } else {
                 visible_entries
                     .iter()
-                    .map(|(id, _, _)| *id)
+                    .map(|(id, _, _, _)| *id)
                     .zip(layout.arrange_with_config(
                         bounds.size,
-                        visible_entries.len(),
+                        tiled_entries.len(),
                         &layout_config,
                     ))
                     .collect()
@@ -686,24 +874,39 @@ impl Desktop {
 
             for (id, tile) in assigned_rects {
                 if let Some(entry) = self.windows.iter_mut().find(|entry| entry.id == id) {
-                    if let Some(toplevel) = entry.window.toplevel() {
-                        toplevel.with_pending_state(|pending| {
-                            pending.size = Some(tile.size);
-                            pending.states.set(xdg_toplevel::State::TiledLeft);
-                            pending.states.set(xdg_toplevel::State::TiledRight);
-                            pending.states.set(xdg_toplevel::State::TiledTop);
-                            pending.states.set(xdg_toplevel::State::TiledBottom);
-                        });
-                    }
-                    entry.geometry = Rectangle::new(tile.loc + bounds.loc, tile.size);
-                    self.space
-                        .map_element(entry.window.clone(), entry.geometry.loc, false);
+                    entry.tiled_geometry = Rectangle::new(tile.loc + bounds.loc, tile.size);
                 }
             }
+            for entry in self
+                .windows
+                .iter_mut()
+                .filter(|entry| visible.contains(&entry.window))
+            {
+                entry.geometry = entry
+                    .presentation
+                    .geometry(output_bounds, bounds, layout, &layout_config)
+                    .unwrap_or(entry.tiled_geometry);
+                if let Some(toplevel) = entry.window.toplevel() {
+                    toplevel.with_pending_state(|pending| {
+                        pending.size = Some(entry.geometry.size);
+                        entry.presentation.apply(pending);
+                    });
+                }
+                let position = if entry.presentation == Presentation::Fullscreen {
+                    fullscreen_location(&entry.window, entry.geometry)
+                } else {
+                    entry.geometry.loc
+                };
+                self.space
+                    .map_element(entry.window.clone(), position, false);
+            }
 
-            let out_focus = state_focus
-                .filter(|window| visible.contains(window))
-                .or_else(|| visible.first().cloned());
+            let out_focus = self
+                .preferred_visible_window(&out_name, state_focus.as_ref())
+                .map(|entry| entry.window.clone());
+            if let Some(window) = &out_focus {
+                self.space.raise_element(window, false);
+            }
 
             if let Some(out_state) = self.output_states.get_mut(&out_name) {
                 out_state.set_focus(tag_index, out_focus.clone());
@@ -721,9 +924,15 @@ impl Desktop {
             return;
         };
         let panel_focus = if keep_panel_focus {
-            keyboard
-                .current_focus()
-                .filter(|surface| self.layers.can_keep_focus(surface))
+            keyboard.current_focus().filter(|surface| {
+                self.space.outputs().any(|output| {
+                    self.layers.can_keep_focus(
+                        output,
+                        surface,
+                        self.fullscreen_window(output).is_some(),
+                    )
+                })
+            })
         } else {
             None
         };
@@ -786,6 +995,17 @@ impl Desktop {
             .visible_for(&active_name, state.view)
             .cloned()
             .collect();
+        if windows.iter().any(|window| {
+            self.windows.iter().any(|entry| {
+                &entry.window == window && entry.presentation == Presentation::Fullscreen
+            })
+        }) {
+            windows.retain(|window| {
+                self.windows.iter().any(|entry| {
+                    &entry.window == window && entry.presentation == Presentation::Fullscreen
+                })
+            });
+        }
         if scroller_orientation(state.layouts[tag_idx]).is_some()
             && let Some(scroller) = &state.scroller_states[tag_idx]
         {
@@ -1042,14 +1262,17 @@ impl Desktop {
         self.space
             .outputs()
             .find(|output| Some(output.name()) == active)
-            .and_then(|output| self.layers.exclusive_focus(output))
+            .and_then(|output| {
+                self.layers
+                    .exclusive_focus(output, self.fullscreen_window(output).is_some())
+            })
     }
 
     fn pointer_target(&self, point: Point<f64, Logical>) -> Option<PointerTarget> {
         let output = self.space.output_under(point).next();
-        let panel = |above| {
+        let panel = |pass| {
             let output = output?;
-            let (surface, location, focus) = self.layers.panel_under(output, point, above)?;
+            let (surface, location, focus) = self.layers.panel_under(output, point, pass)?;
             Some(PointerTarget {
                 surface: (surface, location),
                 focus: focus.map_or(PointerFocus::Unchanged, |surface| {
@@ -1057,18 +1280,34 @@ impl Desktop {
                 }),
             })
         };
-        panel(true)
+        let window_target = |window: &Window, location: Point<i32, Logical>| {
+            let (surface, offset) =
+                window.surface_under(point - location.to_f64(), WindowSurfaceType::ALL)?;
+            Some(PointerTarget {
+                surface: (surface, (offset + location).to_f64()),
+                focus: PointerFocus::Window(window.clone()),
+            })
+        };
+        if let Some(window) = output.and_then(|output| self.fullscreen_window(output)) {
+            return panel(LayerPass::Overlay).or_else(|| {
+                let location = self.space.element_location(window)? - window.geometry().loc;
+                window_target(window, location)
+            });
+        }
+        panel(LayerPass::Above)
             .or_else(|| {
                 let (window, location) = self.space.element_under(point)?;
-                let (surface, offset) =
-                    window.surface_under(point - location.to_f64(), WindowSurfaceType::ALL)?;
-                Some(PointerTarget {
-                    surface: (surface, (offset + location).to_f64()),
-                    focus: PointerFocus::Window(window.clone()),
-                })
+                window_target(window, location)
             })
-            .or_else(|| panel(false))
+            .or_else(|| panel(LayerPass::Below))
     }
+}
+
+fn fullscreen_location(window: &Window, bounds: Rectangle<i32, Logical>) -> Point<i32, Logical> {
+    let size = window.geometry().size;
+    let x = (bounds.size.w - size.w.clamp(1, bounds.size.w.max(1))) / 2;
+    let y = (bounds.size.h - size.h.clamp(1, bounds.size.h.max(1))) / 2;
+    bounds.loc + Point::from((x, y))
 }
 
 struct PointerTarget {
