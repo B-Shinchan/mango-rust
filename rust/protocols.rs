@@ -41,6 +41,7 @@ use smithay::{
 
 use crate::{
     desktop::Desktop,
+    keyboard_focus::KeyboardFocus,
     window_state::{DragOperation, Presentation},
 };
 
@@ -57,6 +58,10 @@ impl CompositorHandler for Desktop {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        #[cfg(feature = "xwayland")]
+        if let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &data.compositor_state;
+        }
         &client
             .get_data::<ClientState>()
             .expect("client state")
@@ -209,7 +214,7 @@ impl Desktop {
 }
 
 impl SeatHandler for Desktop {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = KeyboardFocus;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -217,8 +222,10 @@ impl SeatHandler for Desktop {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
-        let client = focused.and_then(|surface| self.display.get_client(surface.id()).ok());
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocus>) {
+        let client = focused
+            .and_then(KeyboardFocus::surface)
+            .and_then(|surface| self.display.get_client(surface.id()).ok());
         set_data_device_focus(&self.display, seat, client);
     }
 

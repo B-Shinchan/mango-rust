@@ -417,6 +417,10 @@ fn monitor(desktop: &Desktop, output: &Output) -> Value {
 }
 
 fn window_names(entry: &ClientWindow) -> (String, String) {
+    #[cfg(feature = "xwayland")]
+    if let Some(surface) = entry.window.x11_surface() {
+        return (surface.title(), surface.class());
+    }
     let Some(toplevel) = entry.window.toplevel() else {
         return (String::new(), String::new());
     };
@@ -445,6 +449,12 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
         .and_then(|toplevel| toplevel.wl_surface().client())
         .and_then(|client| client.get_credentials(&desktop.display).ok())
         .map_or(0, |credentials| credentials.pid);
+    #[cfg(feature = "xwayland")]
+    let (pid, is_xwayland) = entry.window.x11_surface().map_or((pid, false), |surface| {
+        (surface.pid().unwrap_or_default() as i32, true)
+    });
+    #[cfg(not(feature = "xwayland"))]
+    let is_xwayland = false;
     let geometry = entry.geometry;
     let monitor_name = entry
         .output_name
@@ -459,7 +469,7 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
         "id": entry.id, "pid": pid, "title": title, "appid": appid,
         "monitor": monitor_name,
         "tags": if entry.minimized() { Vec::new() } else { entry.tags.numbers().collect::<Vec<_>>() },
-        "is_xwayland": false,
+        "is_xwayland": is_xwayland,
         "is_visible": is_visible,
         "is_focused": desktop.focused() == Some(&entry.window),
         "is_fullscreen": entry.presentation == Presentation::Fullscreen,

@@ -18,6 +18,8 @@ cargo run --locked -- -- foot
 
 Replace `foot` with an installed native Wayland application. Omit `-- foot` to start with an empty desktop. The program prints the nested `WAYLAND_DISPLAY` socket name, which you can set for additional clients started from another terminal. For example, if it prints `WAYLAND_DISPLAY=wayland-2`, run `WAYLAND_DISPLAY=wayland-2 foot`.
 
+With the default `xwayland` feature and the `Xwayland` executable installed, Mango also prints the display for X11 applications. Start an installed X11 application with `mango -- xterm`, or set `DISPLAY` to the value Mango prints when launching it from another terminal.
+
 | Shortcut | Action |
 | --- | --- |
 | Alt + 1–9 | Show a tag |

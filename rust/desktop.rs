@@ -1,3 +1,9 @@
+mod arrangement;
+#[cfg(test)]
+mod tests;
+#[cfg(feature = "xwayland")]
+mod x11_windows;
+
 use std::collections::{BTreeMap, HashSet};
 
 use smithay::{
@@ -34,9 +40,10 @@ use smithay::{
 use crate::{
     common::types::Direction,
     config::{LayoutConfig, MangoConfig, MonitorMatch},
+    keyboard_focus::KeyboardFocus,
     layer_shell::{LayerPass, LayerShell},
     layout::{
-        Layout, compute_effective_area,
+        Layout,
         dwindle::{DwindleTree, SplitDirectionMode},
         scroll::{ScrollOrientation, ScrollerState, StackDirection, TagScrollerDefaults},
     },
@@ -311,6 +318,14 @@ pub(crate) struct Desktop {
     next_window_id: u64,
     output_states: OutputRegistry,
     drag: Option<WindowDrag>,
+    #[cfg(feature = "xwayland")]
+    pub(crate) xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState,
+    #[cfg(feature = "xwayland")]
+    pub(crate) xwm: Option<smithay::xwayland::X11Wm>,
+    #[cfg(feature = "xwayland")]
+    pub(crate) x11_dirty: bool,
+    #[cfg(feature = "xwayland")]
+    x11_overrides: Vec<Window>,
 }
 
 impl Desktop {
@@ -353,6 +368,16 @@ impl Desktop {
             popups: PopupManager::default(),
             cursor_status: CursorImageStatus::default_named(),
             pending_vt: None,
+            #[cfg(feature = "xwayland")]
+            xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(
+                &display,
+            ),
+            #[cfg(feature = "xwayland")]
+            xwm: None,
+            #[cfg(feature = "xwayland")]
+            x11_dirty: false,
+            #[cfg(feature = "xwayland")]
+            x11_overrides: Vec::new(),
             display,
             seat,
             seat_state,
@@ -434,6 +459,10 @@ impl Desktop {
     }
 
     pub(crate) fn update_window(&mut self, root: &WlSurface, root_commit: bool, buffered: bool) {
+        #[cfg(feature = "xwayland")]
+        if self.update_x11_window(root, root_commit, buffered) {
+            return;
+        }
         let Some(index) = self.windows.iter().position(|entry| {
             entry
                 .window
@@ -595,15 +624,18 @@ impl Desktop {
     }
 
     pub(crate) fn toggle_presentation(&mut self, requested: Presentation) {
-        let Some(surface) = self.focused().and_then(Window::toplevel).cloned() else {
+        let Some(index) = self.focused_window_index() else {
             return;
         };
-        let enabled = self
-            .windows
-            .iter()
-            .find(|entry| entry.window.toplevel() == Some(&surface))
-            .is_some_and(|entry| entry.presentation != requested);
-        self.request_presentation(&surface, requested, enabled, None);
+        let entry = &self.windows[index];
+        let enabled = entry.presentation != requested;
+        if let Some(surface) = entry.window.toplevel().cloned() {
+            self.request_presentation(&surface, requested, enabled, None);
+        }
+        #[cfg(feature = "xwayland")]
+        if let Some(surface) = self.windows[index].window.x11_surface().cloned() {
+            self.present_x11_surface(&surface, requested, enabled);
+        }
     }
 
     pub(crate) fn remove_window(&mut self, surface: &WlSurface) {
@@ -615,6 +647,10 @@ impl Desktop {
         }) else {
             return;
         };
+        self.remove_managed_window(index);
+    }
+
+    fn remove_managed_window(&mut self, index: usize) {
         let entry = self.windows.remove(index);
         if self.drag.is_some_and(|drag| drag.id == entry.id) {
             self.drag = None;
@@ -910,6 +946,10 @@ impl Desktop {
                 .with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Suspended));
             toplevel.send_pending_configure();
         }
+        #[cfg(feature = "xwayland")]
+        if let Some(surface) = entry.window.x11_surface() {
+            let _ = surface.set_suspended(true);
+        }
         self.windows.push(entry);
         self.relayout();
     }
@@ -1001,6 +1041,10 @@ impl Desktop {
         if let Some(toplevel) = entry.window.toplevel() {
             toplevel
                 .with_pending_state(|pending| pending.states.unset(xdg_toplevel::State::Suspended));
+        }
+        #[cfg(feature = "xwayland")]
+        if let Some(surface) = entry.window.x11_surface() {
+            let _ = surface.set_suspended(false);
         }
         let state = self.output_states.state_for_mut(Some(name));
         state.set_focus(state.view.first(), Some(entry.window.clone()));
@@ -1104,276 +1148,25 @@ impl Desktop {
         self.arrange_windows(true);
     }
 
-    fn arrange_windows(&mut self, keep_panel_focus: bool) {
-        let layers = &mut self.layers;
-        let mapped_outputs: Vec<_> = self
-            .space
-            .outputs()
-            .filter_map(|output| {
-                self.space
-                    .output_geometry(output)
-                    .map(|bounds| (output.name(), bounds, layers.arrange(output, bounds)))
-            })
-            .collect();
-        let Some(first_output) = mapped_outputs.first().map(|(name, _, _)| name.clone()) else {
-            self.apply_seat_focus(None, false);
-            return;
-        };
-
-        for entry in &mut self.windows {
-            if entry.output_name.is_none() {
-                entry.output_name = Some(first_output.clone());
-            }
-        }
-
-        let active_name = self.active_output_name().unwrap_or(first_output);
-        let cursor = self.pointer_location();
-        let mut active_focus: Option<Window> = None;
-
-        for (out_name, output_bounds, bounds) in mapped_outputs {
-            let (
-                view,
-                tag_index,
-                layout,
-                mcount,
-                mfact,
-                scroll_defaults,
-                state_focus,
-                state_prev_focus,
-            ) = {
-                let state = self.state_for_name(Some(&out_name));
-                let idx = state.view.first();
-                (
-                    state.view,
-                    idx,
-                    state.layouts[idx],
-                    state.master_counts[idx],
-                    state.master_factors[idx],
-                    state.scroller_defaults[idx],
-                    state.focus_by_tag[idx].clone(),
-                    state.prev_focus_by_tag[idx].clone(),
-                )
-            };
-
-            let hidden: Vec<_> = self
-                .windows
-                .iter()
-                .filter(|entry| {
-                    entry.output_name.as_deref() == Some(out_name.as_str())
-                        && (!entry.mapped || entry.minimized() || !view.intersects(entry.tags))
-                })
-                .map(|entry| entry.window.clone())
-                .collect();
-            for window in hidden {
-                if self.space.element_location(&window).is_some() {
-                    window.set_activated(false);
-                    if let Some(toplevel) = window.toplevel() {
-                        toplevel.send_pending_configure();
-                    }
-                    self.space.unmap_elem(&window);
-                }
-            }
-
-            let visible_entries: Vec<_> = self
-                .windows
-                .iter()
-                .filter(|entry| {
-                    entry.mapped
-                        && !entry.minimized()
-                        && entry.output_name.as_deref() == Some(out_name.as_str())
-                        && view.intersects(entry.tags)
-                })
-                .map(|entry| {
-                    let local_rect = Rectangle::new(
-                        entry.tiled_geometry.loc - bounds.loc,
-                        entry.tiled_geometry.size,
-                    );
-                    (
-                        entry.id,
-                        entry.window.clone(),
-                        local_rect,
-                        entry.presentation,
-                        entry.floating,
-                    )
-                })
-                .collect();
-            let visible: Vec<_> = visible_entries
-                .iter()
-                .map(|(_, window, _, _, _)| window.clone())
-                .collect();
-
-            let mut layout_config = self.config.layout.clone();
-            layout_config.default_master_count = mcount;
-            layout_config.default_master_factor = mfact;
-
-            let has_stateful_layout =
-                layout == Layout::Dwindle || scroller_orientation(layout).is_some();
-            let tiled_entries: Vec<_> = visible_entries
-                .iter()
-                .filter(|(_, _, _, presentation, floating)| {
-                    !*floating && (has_stateful_layout || *presentation == Presentation::Tiled)
-                })
-                .collect();
-            let vis_pairs: Vec<(u64, Rectangle<i32, Logical>)> = tiled_entries
-                .iter()
-                .map(|&&(id, _, rect, _, _)| (id, rect))
-                .collect();
-            let focus_id = state_focus.as_ref().and_then(|win| {
-                tiled_entries
-                    .iter()
-                    .find(|(_, window, _, _, _)| window == win)
-                    .map(|(id, _, _, _, _)| *id)
-            });
-            let prev_id = state_prev_focus.as_ref().and_then(|win| {
-                visible_entries
-                    .iter()
-                    .find(|(_, window, _, _, _)| window == win)
-                    .map(|(id, _, _, _, _)| *id)
-            });
-
-            let assigned_rects: Vec<(u64, Rectangle<i32, Logical>)> = if layout == Layout::Dwindle {
-                let eff = compute_effective_area(
-                    bounds.size,
-                    tiled_entries.len(),
-                    &layout_config,
-                    false,
-                    false,
-                    false,
-                );
-                let local_cursor = Point::from((
-                    cursor.x - f64::from(bounds.loc.x),
-                    cursor.y - f64::from(bounds.loc.y),
-                ));
-                let tree = self
-                    .output_states
-                    .state_for_mut(Some(&out_name))
-                    .dwindle_trees[tag_index]
-                    .get_or_insert_with(DwindleTree::new);
-                tree.sync_and_arrange(
-                    eff.area,
-                    eff.inner_main,
-                    eff.inner_cross,
-                    &vis_pairs,
-                    focus_id,
-                    prev_id,
-                    local_cursor,
-                    &layout_config,
-                )
-            } else if let Some(axis) = scroller_orientation(layout) {
-                let local_bounds = Rectangle::new((0, 0).into(), bounds.size);
-                let scroller = self
-                    .output_states
-                    .state_for_mut(Some(&out_name))
-                    .scroller_states[tag_index]
-                    .get_or_insert_with(ScrollerState::new);
-                scroller.sync_and_arrange(
-                    axis,
-                    local_bounds,
-                    local_bounds,
-                    &vis_pairs,
-                    focus_id,
-                    prev_id,
-                    &layout_config,
-                    scroll_defaults,
-                )
-            } else {
-                tiled_entries
-                    .iter()
-                    .map(|(id, _, _, _, _)| *id)
-                    .zip(layout.arrange_with_config(
-                        bounds.size,
-                        tiled_entries.len(),
-                        &layout_config,
-                    ))
-                    .collect()
-            };
-
-            for (id, tile) in assigned_rects {
-                if let Some(entry) = self.windows.iter_mut().find(|entry| entry.id == id) {
-                    entry.tiled_geometry = Rectangle::new(tile.loc + bounds.loc, tile.size);
-                }
-            }
-            for entry in self
-                .windows
-                .iter_mut()
-                .filter(|entry| visible.contains(&entry.window))
-            {
-                entry.geometry = entry
-                    .presentation
-                    .geometry(output_bounds, bounds, layout, &layout_config)
-                    .unwrap_or_else(|| {
-                        entry.float_geometry.filter(|_| entry.floating).map_or(
-                            entry.tiled_geometry,
-                            |geometry| {
-                                if self.drag.is_some_and(|drag| {
-                                    drag.id == entry.id
-                                        && matches!(drag.operation, DragOperation::Move)
-                                }) {
-                                    geometry
-                                } else {
-                                    constrain_floating_location(geometry, bounds)
-                                }
-                            },
-                        )
-                    });
-                if entry.floating && entry.presentation == Presentation::Tiled {
-                    entry.float_geometry = Some(entry.geometry);
-                }
-                entry
-                    .window
-                    .override_z_index(match (entry.presentation, entry.floating) {
-                        (Presentation::Fullscreen, _) => 3,
-                        (Presentation::Maximized, _) => 1,
-                        (Presentation::Tiled, true) => 2,
-                        (Presentation::Tiled, false) => 0,
-                    });
-                if let Some(toplevel) = entry.window.toplevel() {
-                    toplevel.with_pending_state(|pending| {
-                        pending.size = Some(entry.geometry.size);
-                        entry.presentation.apply(pending, entry.floating);
-                    });
-                }
-                let position = if entry.presentation == Presentation::Fullscreen {
-                    fullscreen_location(&entry.window, entry.geometry)
-                } else {
-                    entry.geometry.loc
-                };
-                self.space
-                    .map_element(entry.window.clone(), position, false);
-            }
-
-            let out_focus = self
-                .preferred_visible_window(&out_name, state_focus.as_ref())
-                .map(|entry| entry.window.clone());
-            if let Some(window) = &out_focus {
-                self.space.raise_element(window, false);
-            }
-
-            if let Some(out_state) = self.output_states.get_mut(&out_name) {
-                out_state.set_focus(tag_index, out_focus.clone());
-            }
-            if out_name == active_name {
-                active_focus = out_focus;
-            }
-        }
-
-        self.apply_seat_focus(active_focus, keep_panel_focus);
-    }
-
     fn apply_seat_focus(&mut self, focus: Option<Window>, keep_panel_focus: bool) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
         let panel_focus = if keep_panel_focus {
-            keyboard.current_focus().filter(|surface| {
-                self.space.outputs().any(|output| {
-                    self.layers.can_keep_focus(
-                        output,
-                        surface,
-                        self.fullscreen_window(output).is_some(),
-                    )
+            keyboard
+                .current_focus()
+                .filter(|surface| {
+                    self.space.outputs().any(|output| {
+                        surface.surface().is_some_and(|surface| {
+                            self.layers.can_keep_focus(
+                                output,
+                                &surface,
+                                self.fullscreen_window(output).is_some(),
+                            )
+                        })
+                    })
                 })
-            })
+                .and_then(|focus| focus.surface())
         } else {
             None
         };
@@ -1387,6 +1180,12 @@ impl Desktop {
         let panel_focus = self.exclusive_panel_focus().or(panel_focus);
         if let Some(window) = focus.as_ref().filter(|_| panel_focus.is_none()) {
             self.space.raise_element(window, false);
+            #[cfg(feature = "xwayland")]
+            if let Some(wm) = self.xwm.as_mut()
+                && let Some(surface) = window.x11_surface()
+            {
+                let _ = wm.raise_window(surface);
+            }
         }
         for window in self.space.elements() {
             window.set_activated(panel_focus.is_none() && focus.as_ref() == Some(window));
@@ -1394,13 +1193,10 @@ impl Desktop {
                 toplevel.send_pending_configure();
             }
         }
-        let surface = panel_focus.or_else(|| {
-            focus
-                .as_ref()
-                .and_then(Window::toplevel)
-                .map(|toplevel| toplevel.wl_surface().clone())
-        });
-        keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+        let focus = panel_focus
+            .map(KeyboardFocus::Wayland)
+            .or_else(|| focus.as_ref().and_then(KeyboardFocus::from_window));
+        keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
     }
 
     pub(crate) fn focus(&mut self, focus: Option<Window>) {
@@ -1654,12 +1450,15 @@ impl Desktop {
     }
 
     pub(crate) fn close_focused(&self) {
-        let state = self.active_state();
-        if let Some(toplevel) = state.focus_by_tag[state.view.first()]
-            .as_ref()
-            .and_then(Window::toplevel)
-        {
+        let Some(window) = self.focused() else {
+            return;
+        };
+        if let Some(toplevel) = window.toplevel() {
             toplevel.send_close();
+        }
+        #[cfg(feature = "xwayland")]
+        if let Some(surface) = window.x11_surface() {
+            let _ = surface.close();
         }
     }
 
@@ -1939,244 +1738,4 @@ enum PointerFocus {
     Panel(WlSurface, String),
     Window(Window),
     Unchanged,
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use smithay::{
-        output::{Mode, Output, PhysicalProperties, Subpixel},
-        utils::Transform,
-    };
-
-    use super::*;
-
-    fn synthetic_output(name: &str, x: i32) -> Output {
-        let output = Output::new(
-            name.to_owned(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "MangoTest".into(),
-                model: name.into(),
-            },
-        );
-        let mode = Mode {
-            size: (1920, 1080).into(),
-            refresh: 60_000,
-        };
-        output.change_current_state(
-            Some(mode),
-            Some(Transform::Normal),
-            None,
-            Some((x, 0).into()),
-        );
-        output.set_preferred(mode);
-        output
-    }
-
-    #[test]
-    fn adding_output_preserves_other_outputs_current_layout_and_master_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("mango.conf");
-        fs::write(
-            &cfg_path,
-            "\
-default_master_count=1
-default_master_factor=0.55
-tag_rule=monitor_name:^HDMI-A-2$,id:1,layout_name:monocle,master_count:2,master_factor:0.7
-",
-        )
-        .unwrap();
-
-        let cfg = MangoConfig::load(Some(&cfg_path)).unwrap();
-        assert!(!cfg.errors.has_errors());
-
-        let mut registry = OutputRegistry::new(&cfg);
-
-        let first = synthetic_output("HDMI-A-1", 0);
-        registry.register_output(&cfg, &first);
-
-        assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Tile);
-        assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (1, 0.55));
-
-        // Mutate the first output's layout, master state, and tag view at runtime.
-        registry.set_layout(Some("HDMI-A-1"), Layout::Grid);
-        registry.set_view(Some("HDMI-A-1"), TagSet::single(1));
-        {
-            let first_state = registry.state_for_mut(Some("HDMI-A-1"));
-            first_state.master_counts[0] = 3;
-            first_state.master_factors[0] = 0.65;
-        }
-        assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Grid);
-        assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (3, 0.65));
-        assert_eq!(registry.view_for("HDMI-A-1"), TagSet::single(1));
-
-        // Adding a second output with monitor-specific rules must NOT overwrite HDMI-A-1.
-        let second = synthetic_output("HDMI-A-2", 1920);
-        registry.register_output(&cfg, &second);
-
-        assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Grid);
-        assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (3, 0.65));
-        assert_eq!(registry.view_for("HDMI-A-1"), TagSet::single(1));
-
-        assert_eq!(registry.layout_for("HDMI-A-2", 0), Layout::Monocle);
-        assert_eq!(registry.master_settings_for("HDMI-A-2", 0), (2, 0.7));
-        assert_eq!(registry.view_for("HDMI-A-2"), TagSet::FIRST);
-
-        // Disconnecting HDMI-A-2 preserves HDMI-A-1's runtime layout and master settings.
-        let fallback = registry.remove_output("HDMI-A-2", Some("HDMI-A-1".into()));
-        assert_eq!(fallback.as_deref(), Some("HDMI-A-1"));
-        assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Grid);
-        assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (3, 0.65));
-        assert_eq!(registry.view_for("HDMI-A-1"), TagSet::single(1));
-    }
-
-    #[test]
-    fn dwindle_trees_and_resizes_stay_isolated_per_output_and_tag() {
-        let cfg = MangoConfig::default();
-        let mut registry = OutputRegistry::new(&cfg);
-        let first = synthetic_output("HDMI-A-1", 0);
-        let second = synthetic_output("DP-1", 1920);
-        registry.register_output(&cfg, &first);
-        registry.register_output(&cfg, &second);
-
-        let area = Rectangle::new((10, 10).into(), (1900, 1060).into());
-        // Populate (HDMI-A-1, tag 1) and resize it to 0.7ish (+380px on 1900px split).
-        {
-            let tree = registry.state_for_mut(Some("HDMI-A-1")).dwindle_trees[0]
-                .get_or_insert_with(DwindleTree::new);
-            let r1 = tree.sync_and_arrange(
-                area,
-                10,
-                10,
-                &[(1, Rectangle::default())],
-                Some(1),
-                None,
-                Point::default(),
-                &cfg.layout,
-            );
-            let _ = tree.sync_and_arrange(
-                area,
-                10,
-                10,
-                &[(2, Rectangle::default()), (1, r1[0].1)],
-                Some(2),
-                Some(1),
-                Point::default(),
-                &cfg.layout,
-            );
-            assert!(tree.resize_step(1, 380, 0));
-        }
-
-        // Tag 2 on HDMI-A-1 and Tag 1 on DP-1 remain completely untouched and default 0.50 split.
-        assert!(
-            registry.state_for(Some("HDMI-A-1")).dwindle_trees[1].is_none(),
-            "tag 2 must keep its own dwindle slot"
-        );
-        {
-            let dp_tree = registry.state_for_mut(Some("DP-1")).dwindle_trees[0]
-                .get_or_insert_with(DwindleTree::new);
-            let r1 = dp_tree.sync_and_arrange(
-                area,
-                10,
-                10,
-                &[(10, Rectangle::default())],
-                Some(10),
-                None,
-                Point::default(),
-                &cfg.layout,
-            );
-            let r2 = dp_tree.sync_and_arrange(
-                area,
-                10,
-                10,
-                &[(11, Rectangle::default()), (10, r1[0].1)],
-                Some(11),
-                Some(10),
-                Point::default(),
-                &cfg.layout,
-            );
-            assert_eq!(r2.iter().find(|(id, _)| *id == 10).unwrap().1.size.w, 945);
-        }
-
-        // Verify HDMI-A-1 tag 1 retained its resized width (~1325px).
-        let h_tree = registry.state_for_mut(Some("HDMI-A-1")).dwindle_trees[0]
-            .as_mut()
-            .unwrap();
-        let h_rects = h_tree.assign(area, 10, 10);
-        assert_eq!(
-            h_rects.iter().find(|(id, _)| *id == 1).unwrap().1.size.w,
-            1325
-        );
-    }
-
-    #[test]
-    fn scroller_states_and_proportions_stay_isolated_per_output_and_tag() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("scroller-multi.conf");
-        fs::write(
-            &cfg_path,
-            "\
-scroller_default_proportion=0.8
-tag_rule=monitor_name:^HDMI-A-1$,id:1,layout_name:scroller,scroller_default_proportion:0.6,scroller_default_proportion_single:0.9,scroller_ignore_proportion_single:0
-tag_rule=monitor_name:^DP-1$,id:1,layout_name:vertical_scroller,scroller_default_proportion:0.5,scroller_ignore_proportion_single:1
-",
-        )
-        .unwrap();
-        let cfg = MangoConfig::load(Some(&cfg_path)).unwrap();
-        let mut registry = OutputRegistry::new(&cfg);
-        let h = synthetic_output("HDMI-A-1", 0);
-        let d = synthetic_output("DP-1", 1920);
-        registry.register_output(&cfg, &h);
-        registry.register_output(&cfg, &d);
-
-        let bounds = Rectangle::new((0, 0).into(), (1920, 1080).into());
-        {
-            let h_state = registry.state_for_mut(Some("HDMI-A-1"));
-            assert_eq!(h_state.layouts[0], Layout::Scroller);
-            let h_defaults = h_state.scroller_defaults[0];
-            assert!((h_defaults.default_proportion - 0.6).abs() < 1e-6);
-            assert!((h_defaults.default_proportion_single - 0.9).abs() < 1e-6);
-            assert!(!h_defaults.ignore_proportion_single);
-
-            let sc = h_state.scroller_states[0].get_or_insert_with(ScrollerState::new);
-            let r1 = sc.sync_and_arrange(
-                ScrollOrientation::Horizontal,
-                bounds,
-                bounds,
-                &[(1, Rectangle::default()), (2, Rectangle::default())],
-                Some(1),
-                None,
-                &cfg.layout,
-                h_defaults,
-            );
-            assert_eq!(r1[0].1.size.w, ((1920 - 40 - 5) as f32 * 0.6) as i32);
-            assert!(sc.set_proportion(1, 0.45, h_defaults.ignore_proportion_single));
-        }
-
-        // Tag 2 on HDMI-A-1 and Tag 1 on DP-1 remain isolated.
-        assert!(registry.state_for(Some("HDMI-A-1")).scroller_states[1].is_none());
-        {
-            let d_state = registry.state_for_mut(Some("DP-1"));
-            assert_eq!(d_state.layouts[0], Layout::VerticalScroller);
-            let d_defaults = d_state.scroller_defaults[0];
-            assert!((d_defaults.default_proportion - 0.5).abs() < 1e-6);
-            assert!(d_defaults.ignore_proportion_single);
-
-            let sc = d_state.scroller_states[0].get_or_insert_with(ScrollerState::new);
-            let r = sc.sync_and_arrange(
-                ScrollOrientation::Vertical,
-                bounds,
-                bounds,
-                &[(10, Rectangle::default())],
-                Some(10),
-                None,
-                &cfg.layout,
-                d_defaults,
-            );
-            assert_eq!(r[0].1.size.h, ((1080 - 40 - 5) as f32 * 0.5) as i32);
-        }
-    }
 }

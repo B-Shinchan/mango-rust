@@ -1039,9 +1039,13 @@ pub(crate) fn run(command: &[OsString], config: MangoConfig) -> Result<(), Box<d
         .into());
     }
 
-    backend::spawn_client(command, &socket_name, ipc.path())?;
+    let mut x11 = crate::x11::Runtime::start(&state.desktop, &handle);
+    backend::spawn_client(command, &socket_name, ipc.path(), x11.display())?;
     println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     println!("MANGO_INSTANCE_SIGNATURE={}", ipc.path().display());
+    if let Some(display) = x11.display() {
+        println!("DISPLAY={}", display.to_string_lossy());
+    }
     io::stdout().flush()?;
 
     state.render_all(&handle);
@@ -1050,7 +1054,7 @@ pub(crate) fn run(command: &[OsString], config: MangoConfig) -> Result<(), Box<d
         display.flush_clients()?;
         event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
 
-        let mut redraw_all = false;
+        let mut redraw_all = x11.dispatch(&mut state.desktop);
         let session_events = std::mem::take(&mut state.session_events);
         for event in session_events {
             let activated = matches!(event, SessionEvent::ActivateSession);

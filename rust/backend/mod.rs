@@ -68,16 +68,23 @@ pub(crate) fn spawn_client(
     command: &[OsString],
     wayland_display: &OsStr,
     ipc_path: &Path,
+    x11_display: Option<&OsStr>,
 ) -> io::Result<()> {
     let Some((program, args)) = command.split_first() else {
         return Ok(());
     };
-    let mut child = Command::new(program)
+    let mut launch = Command::new(program);
+    launch
         .args(args)
         .env("WAYLAND_DISPLAY", wayland_display)
         .env("MANGO_INSTANCE_SIGNATURE", ipc_path)
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_SOCKET");
+    if let Some(display) = x11_display {
+        launch.env("DISPLAY", display);
+    } else {
+        launch.env_remove("DISPLAY");
+    }
+    let mut child = launch
         .spawn()
         .map_err(|error| io::Error::new(error.kind(), format!("starting {program:?}: {error}")))?;
     std::thread::spawn(move || {

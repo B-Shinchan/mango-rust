@@ -29,7 +29,7 @@ jobs:
             libglib2.0-dev libinput-dev libpango1.0-dev libpixman-1-dev \
             libseat-dev libudev-dev libwayland-dev libx11-xcb-dev \
             libxcb-composite0-dev libxcb-res0-dev libxkbcommon-dev \
-            libxkbcommon-x11-0 pkg-config wayland-utils weston xauth xvfb xwayland
+            libxkbcommon-x11-0 pkg-config wayland-utils weston xauth xterm xvfb xwayland
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - name: Build and test
         run: |
@@ -38,7 +38,7 @@ jobs:
           cargo +stable check --locked --no-default-features
           cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Run nested compositor with software rendering
-        run: env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a bash rust/smoke-test.sh target/debug/mango-rust target/debug/mmsg
+        run: env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 MANGO_EXPECT_XWAYLAND=1 xvfb-run -a bash rust/smoke-test.sh target/debug/mango-rust target/debug/mmsg
       - name: Check formatting
         if: always()
         run: cargo +stable fmt --all -- --check

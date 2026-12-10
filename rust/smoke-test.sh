@@ -80,6 +80,40 @@ if [ -x "$mangonag_bin" ]; then
     wait "$mangonag_pid"
 fi
 
+if command -v xterm >/dev/null 2>&1; then
+    x11_display="$(sed -n 's/^DISPLAY=//p' "$runtime_dir/compositor.log")"
+    if [ -n "$x11_display" ]; then
+        DISPLAY="$x11_display" xterm -T 'Mango X11 smoke test' -e sleep 20 >"$runtime_dir/x11.log" 2>&1 &
+        xterm_pid=$!
+        extra_pids+=("$xterm_pid")
+        x11_mapped=no
+        for _ in {1..60}; do
+            if "$mmsg_bin" get all-clients | grep -qE '"is_xwayland"[[:space:]]*:[[:space:]]*true'; then
+                x11_mapped=yes
+                break
+            fi
+            if ! kill -0 "$xterm_pid"; then
+                cat "$runtime_dir/x11.log"
+                exit 1
+            fi
+            sleep 0.1
+        done
+        [ "$x11_mapped" = yes ]
+        kill "$xterm_pid"
+        wait "$xterm_pid" || true
+        for _ in {1..40}; do
+            if ! "$mmsg_bin" get all-clients | grep -qE '"is_xwayland"[[:space:]]*:[[:space:]]*true'; then
+                break
+            fi
+            sleep 0.1
+        done
+        ! "$mmsg_bin" get all-clients | grep -qE '"is_xwayland"[[:space:]]*:[[:space:]]*true'
+    elif [ "${MANGO_EXPECT_XWAYLAND:-0}" = 1 ]; then
+        cat "$runtime_dir/compositor.log"
+        exit 1
+    fi
+fi
+
 client_bin="weston-simple-shm"
 if ! command -v "$client_bin" >/dev/null 2>&1; then
     for candidate in weston-presentation-shm weston-flower; do
