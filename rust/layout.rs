@@ -2,11 +2,10 @@ mod grid;
 
 use smithay::utils::{Logical, Rectangle, Size};
 
-const OUTER_GAP: i32 = 10;
-const INNER_GAP: i32 = 5;
+use crate::config::LayoutConfig;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Layout {
+pub enum Layout {
     #[default]
     Tile,
     Grid,
@@ -36,66 +35,124 @@ impl Layout {
         Self::VerticalFair,
     ];
 
-    // Indices come from Mango's layout table and stay stable as layouts are ported.
+    /// Looks up a ported layout by Mango's snake_case identifier.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::SUPPORTED
+            .into_iter()
+            .find(|layout| layout.ipc_fields().2 == name)
+    }
+
     pub(crate) fn ipc_fields(self) -> (usize, &'static str, &'static str) {
+        // Indices and names come from Mango 0.19.13's `layouts[]` table.
         match self {
-            Self::Tile => (0, "T", "tile"),
+            Self::Tile => (1, "T", "tile"),
             Self::Grid => (2, "G", "grid"),
             Self::Monocle => (3, "M", "monocle"),
-            Self::Deck => (4, "K", "deck"),
+            Self::Deck => (4, "D", "deck"),
             Self::CenterTile => (5, "CT", "center_tile"),
             Self::RightTile => (6, "RT", "right_tile"),
             Self::VerticalTile => (8, "VT", "vertical_tile"),
             Self::VerticalGrid => (9, "VG", "vertical_grid"),
-            Self::VerticalDeck => (10, "VK", "vertical_deck"),
+            Self::VerticalDeck => (10, "VD", "vertical_deck"),
             Self::Fair => (12, "F", "fair"),
             Self::VerticalFair => (13, "VF", "vertical_fair"),
         }
     }
 
-    pub(crate) fn arrange(
+    pub fn arrange(self, size: Size<i32, Logical>, count: usize) -> Vec<Rectangle<i32, Logical>> {
+        self.arrange_with_config(size, count, &LayoutConfig::default())
+    }
+
+    pub fn arrange_with_config(
         self,
         size: Size<i32, Logical>,
         count: usize,
+        config: &LayoutConfig,
     ) -> Vec<Rectangle<i32, Logical>> {
         if count == 0 || size.w <= 0 || size.h <= 0 {
             return Vec::new();
         }
-
         let vertical = matches!(
             self,
             Self::VerticalTile | Self::VerticalGrid | Self::VerticalDeck | Self::VerticalFair
         );
-        let size = if vertical {
-            (size.h, size.w).into()
+        let arranged_size = if vertical {
+            Size::from((size.h, size.w))
         } else {
             size
         };
-        let outer_x = OUTER_GAP.min((size.w - 1) / 2);
-        let outer_y = OUTER_GAP.min((size.h - 1) / 2);
-        // In upstream vertical_tile, the unweighted row calculation uses the
-        // inner horizontal gap for the right margin.
-        let trailing_y = if self == Self::VerticalTile {
-            INNER_GAP.min(outer_y)
+
+        let zero_gaps = config.smart_gaps && count == 1;
+        let (mut outer_h, mut outer_v, inner_h, inner_v) = if zero_gaps {
+            (0, 0, 0, 0)
         } else {
-            outer_y
+            (
+                config.gap_outer_horizontal.max(0),
+                config.gap_outer_vertical.max(0),
+                config.gap_inner_horizontal.max(0),
+                config.gap_inner_vertical.max(0),
+            )
         };
+        if self == Self::Monocle && config.monocle_no_gap {
+            outer_h = 0;
+            outer_v = 0;
+        }
+
+        let (outer_x, outer_y, trailing_y, inner_main, inner_cross) = if vertical {
+            let ox = outer_v.min((arranged_size.w - 1) / 2);
+            let oy = outer_h.min((arranged_size.h - 1) / 2);
+            let ty = if self == Self::VerticalTile {
+                inner_h.min(oy)
+            } else {
+                oy
+            };
+            (ox, oy, ty, inner_v, inner_h)
+        } else {
+            let ox = outer_h.min((arranged_size.w - 1) / 2);
+            let oy = outer_v.min((arranged_size.h - 1) / 2);
+            (ox, oy, oy, inner_h, inner_v)
+        };
+
         let area = Rectangle::new(
             (outer_x, outer_y).into(),
-            (size.w - 2 * outer_x, size.h - outer_y - trailing_y).into(),
+            (
+                arranged_size.w - 2 * outer_x,
+                arranged_size.h - outer_y - trailing_y,
+            )
+                .into(),
         );
+        let mfact = config.default_master_factor.clamp(0.1, 0.9);
+        let nmaster = config.default_master_count.max(1);
+
         let mut tiles = match self {
             Self::Monocle => vec![area; count],
-            Self::Deck | Self::VerticalDeck => deck(area, count),
-            Self::Grid | Self::VerticalGrid => grid::grid(size, area, count),
-            Self::Fair | Self::VerticalFair => grid::fair(size, area, count),
-            Self::CenterTile => center_tile(area, size.w, count),
-            Self::Tile | Self::RightTile | Self::VerticalTile => {
-                if count == 1 {
-                    vec![area]
-                } else {
-                    tile(area, size.w, count)
-                }
+            Self::Tile | Self::RightTile | Self::VerticalTile => tile(
+                area,
+                arranged_size.w,
+                count,
+                inner_main,
+                inner_cross,
+                mfact,
+                nmaster,
+            ),
+            Self::CenterTile => center_tile(
+                area,
+                arranged_size.w,
+                count,
+                inner_main,
+                inner_cross,
+                mfact,
+                nmaster,
+            ),
+            Self::Deck | Self::VerticalDeck => {
+                deck(area, count, inner_main, inner_cross, mfact, nmaster)
+            }
+            Self::Grid | Self::VerticalGrid => {
+                grid::grid(arranged_size, area, count, inner_main, inner_cross)
+            }
+            Self::Fair | Self::VerticalFair => {
+                grid::fair(arranged_size, area, count, inner_main, inner_cross)
             }
         };
 
@@ -119,33 +176,43 @@ fn tile(
     area: Rectangle<i32, Logical>,
     output_width: i32,
     count: usize,
+    inner_main: i32,
+    inner_cross: i32,
+    mfact: f32,
+    nmaster: usize,
 ) -> Vec<Rectangle<i32, Logical>> {
+    let master_num = count.min(nmaster);
+    if count <= nmaster {
+        return stack_rows(area, master_num, inner_cross).collect();
+    }
+
     let mut tiles = Vec::with_capacity(count);
-    let (stack_x, stack_width) = if area.size.w > 1 {
-        let gap = INNER_GAP.min(area.size.w - 2);
+    let (main_area, stack_area) = if area.size.w > 1 {
+        let gap = inner_main.min(area.size.w - 2);
         // Mango applies the master factor before subtracting the exterior gaps.
-        let split = ((i64::from(output_width) + i64::from(gap)) * 55 / 100) as i32;
-        let main = (split - gap).clamp(1, area.size.w - gap - 1);
-        tiles.push(Rectangle::new(area.loc, (main, area.size.h).into()));
-        (area.loc.x + main + gap, area.size.w - main - gap)
+        let split = (f64::from(output_width + gap) * f64::from(mfact)) as i32;
+        let main_w = (split - gap).clamp(1, area.size.w - gap - 1);
+        let main = Rectangle::new(area.loc, (main_w, area.size.h).into());
+        let stack = Rectangle::new(
+            (area.loc.x + main_w + gap, area.loc.y).into(),
+            (area.size.w - main_w - gap, area.size.h).into(),
+        );
+        (main, stack)
     } else {
-        (area.loc.x, area.size.w)
+        (area, area)
     };
 
-    let rows = count - tiles.len();
-    let stack = Rectangle::new(
-        (stack_x, area.loc.y).into(),
-        (stack_width, area.size.h).into(),
-    );
-    tiles.extend(stack_rows(stack, rows));
+    tiles.extend(stack_rows(main_area, master_num, inner_cross));
+    tiles.extend(stack_rows(stack_area, count - master_num, inner_cross));
     tiles
 }
 
 fn stack_rows(
     area: Rectangle<i32, Logical>,
     rows: usize,
+    max_gap: i32,
 ) -> impl Iterator<Item = Rectangle<i32, Logical>> {
-    let gap = inner_gap(area.size.h, rows);
+    let gap = inner_gap(area.size.h, rows, max_gap);
     let mut top = area.loc.y;
     let mut remaining = i64::from(area.size.h) - i64::from(gap) * (rows as i64 - 1);
     (0..rows).map(move |row| {
@@ -164,22 +231,41 @@ fn center_tile(
     area: Rectangle<i32, Logical>,
     output_width: i32,
     count: usize,
+    inner_main: i32,
+    inner_cross: i32,
+    mfact: f32,
+    nmaster: usize,
 ) -> Vec<Rectangle<i32, Logical>> {
     if area.size.w < 3 {
-        return tile(area, output_width, count);
+        return tile(
+            area,
+            output_width,
+            count,
+            inner_main,
+            inner_cross,
+            mfact,
+            nmaster,
+        );
     }
 
-    let gap = inner_gap(area.size.w, 3);
-    // Upstream uses the default f32 master factor in a double-width calculation.
-    let master_width = (f64::from(area.size.w - gap) * f64::from(0.55_f32)) as i32;
-    let master_width = master_width.clamp(1, area.size.w - 2 * gap - 2);
+    let gap = inner_gap(area.size.w, 3, inner_main);
+    let master_width = (f64::from(area.size.w - gap) * f64::from(mfact)) as i32;
+    let master_width = master_width.clamp(1, (area.size.w - 2 * gap - 2).max(1));
     let side_width = (area.size.w - master_width) / 2 - gap;
     let master_x = area.loc.x + side_width + gap;
     let master = Rectangle::new(
         (master_x, area.loc.y).into(),
         (master_width, area.size.h).into(),
     );
-    let left = Rectangle::new(area.loc, (side_width, area.size.h).into());
+
+    let master_num = count.min(nmaster);
+    let mut tiles = Vec::with_capacity(count);
+    tiles.extend(stack_rows(master, master_num, inner_cross));
+    if count <= nmaster {
+        return tiles;
+    }
+
+    let left = Rectangle::new(area.loc, (side_width.max(1), area.size.h).into());
     let right = Rectangle::new(
         (master_x + master_width + gap, area.loc.y).into(),
         left.size,
@@ -191,46 +277,57 @@ fn center_tile(
     } else {
         (left, right)
     };
-    let stack_count = count - 1;
-    let mut second = stack_rows(second, stack_count / 2);
-    let mut tiles = Vec::with_capacity(count);
-    tiles.push(master);
-    for rect in stack_rows(first, stack_count.div_ceil(2)) {
+    let stack_count = count - master_num;
+    let mut second = stack_rows(second, stack_count / 2, inner_cross);
+    for rect in stack_rows(first, stack_count.div_ceil(2), inner_cross) {
         tiles.push(rect);
         tiles.extend(second.next());
     }
     tiles
 }
 
-fn inner_gap(length: i32, count: usize) -> i32 {
+pub(super) fn inner_gap(length: i32, count: usize, max_gap: i32) -> i32 {
     if count <= 1 {
         return 0;
     }
     let count = count as i64;
-    ((i64::from(length) - count) / (count - 1)).clamp(0, i64::from(INNER_GAP)) as i32
+    ((i64::from(length) - count) / (count - 1)).clamp(0, i64::from(max_gap.max(0))) as i32
 }
 
-fn deck(area: Rectangle<i32, Logical>, count: usize) -> Vec<Rectangle<i32, Logical>> {
-    if count == 1 || area.size.w == 1 {
+fn deck(
+    area: Rectangle<i32, Logical>,
+    count: usize,
+    inner_main: i32,
+    inner_cross: i32,
+    mfact: f32,
+    nmaster: usize,
+) -> Vec<Rectangle<i32, Logical>> {
+    if area.size.w == 1 {
         return vec![area; count];
     }
+    let master_num = count.min(nmaster);
+    if count <= nmaster {
+        return stack_rows(area, master_num, inner_cross).collect();
+    }
 
-    let gap = INNER_GAP.min(area.size.w - 2);
+    let gap = inner_main.min(area.size.w - 2);
     // Deck rounds the master size using the area inside the outer gaps.
-    let master_width = ((i64::from(area.size.w) * 55 + 50) / 100) as i32;
+    let master_width = (f64::from(area.size.w) * f64::from(mfact)).round() as i32;
     let master_width = master_width.clamp(1, area.size.w - gap - 1);
+    let master_area = Rectangle::new(area.loc, (master_width, area.size.h).into());
     let stack = Rectangle::new(
         (area.loc.x + master_width + gap, area.loc.y).into(),
         (area.size.w - master_width - gap, area.size.h).into(),
     );
-    let mut tiles = vec![stack; count];
-    tiles[0].loc = area.loc;
-    tiles[0].size.w = master_width;
+    let mut tiles: Vec<_> = stack_rows(master_area, master_num, inner_cross).collect();
+    tiles.extend(std::iter::repeat_n(stack, count - master_num));
     tiles
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::config::LayoutConfig;
+
     use super::Layout;
 
     #[test]
@@ -358,6 +455,38 @@ mod tests {
                 (10, 402, 627, 387),
                 (642, 402, 627, 387)
             ]
+        );
+    }
+
+    #[test]
+    fn custom_gaps_smart_gaps_and_master_settings_change_geometry() {
+        let cfg = LayoutConfig {
+            gap_inner_horizontal: 20,
+            gap_inner_vertical: 16,
+            gap_outer_horizontal: 40,
+            gap_outer_vertical: 30,
+            smart_gaps: true,
+            default_master_factor: 0.6,
+            default_master_count: 1,
+            monocle_no_gap: false,
+        };
+        // smart_gaps removes all gaps when a single tiled client is visible.
+        assert_eq!(
+            Layout::Tile.arrange_with_config((1280, 800).into(), 1, &cfg)[0],
+            smithay::utils::Rectangle::new((0, 0).into(), (1280, 800).into())
+        );
+
+        // Two windows apply outer_h=40, outer_v=30, inner_h=20, mfact=0.6:
+        // split = floor((1280 + 20) * 0.6) = 780, master_w = 780 - 20 = 760
+        // stack_x = 40 + 760 + 20 = 820, stack_w = 1200 - 760 - 20 = 420
+        let two = Layout::Tile.arrange_with_config((1280, 800).into(), 2, &cfg);
+        assert_eq!(
+            two[0],
+            smithay::utils::Rectangle::new((40, 30).into(), (760, 740).into())
+        );
+        assert_eq!(
+            two[1],
+            smithay::utils::Rectangle::new((820, 30).into(), (420, 740).into())
         );
     }
 

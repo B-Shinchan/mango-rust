@@ -2,6 +2,8 @@
 
 pub mod backend;
 pub mod cli;
+pub mod common;
+pub mod config;
 pub mod desktop;
 pub mod input;
 pub mod ipc;

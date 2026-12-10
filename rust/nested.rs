@@ -25,7 +25,7 @@ use smithay::{
     wayland::socket::ListeningSocketSource,
 };
 
-use crate::{desktop::Desktop, ipc, protocols::ClientState};
+use crate::{config::MangoConfig, desktop::Desktop, ipc, protocols::ClientState};
 
 const REFRESH_HZ: u64 = 60;
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / REFRESH_HZ);
@@ -44,10 +44,10 @@ impl ipc::HasIpcEvents for Ready {
     }
 }
 
-pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run(command: &[OsString], config: MangoConfig) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<Ready> = EventLoop::try_new()?;
     let mut display = Display::<Desktop>::new()?;
-    let mut desktop = Desktop::new(display.handle())?;
+    let mut desktop = Desktop::new_with_config(display.handle(), config)?;
     let (mut backend, host) = winit::init::<GlesRenderer>()?;
     backend.window().set_title("Mango Rust");
 
@@ -73,6 +73,7 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
     );
     output.set_preferred(mode);
     desktop.space.map_output(&output, (0, 0));
+    desktop.apply_tag_rules_for_output(&output);
     let mut damage = OutputDamageTracker::from_output(&output);
 
     let socket = ListeningSocketSource::new_auto()?;

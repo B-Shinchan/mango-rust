@@ -142,7 +142,9 @@ impl ConfigErrorStore {
             (e, 0) => format!("Config has {e} error(s). Please check your configuration."),
             (0, w) => format!("Config has {w} warning(s). Please check your configuration."),
             (e, w) => {
-                format!("Config has {e} error(s) and {w} warning(s). Please check your configuration.")
+                format!(
+                    "Config has {e} error(s) and {w} warning(s). Please check your configuration."
+                )
             }
         }
     }
@@ -164,7 +166,11 @@ mod tests {
         assert!(!store.has_errors());
         store.record_error(Some("a.conf"), 7, Some("bad=1"), "unknown keyword: bad");
         assert!(store.has_errors());
-        assert!(store.format_nag_summary().contains("1 error(s) and 1 warning(s)"));
+        assert!(
+            store
+                .format_nag_summary()
+                .contains("1 error(s) and 1 warning(s)")
+        );
         assert!(store.format_detailed_report().contains("at a.conf:7"));
     }
 }

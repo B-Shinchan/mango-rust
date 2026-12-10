@@ -1,17 +1,26 @@
 //! Command-line entry point shared by the `mango` and `mango-rust` binaries.
 
-use std::{error::Error, ffi::OsString, io, process::ExitCode};
+use std::{error::Error, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::backend::{self, BackendKind};
+use crate::{
+    backend::{self, BackendKind},
+    config::MangoConfig,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Options {
     Help,
     Version,
+    CheckConfig {
+        config_path: Option<PathBuf>,
+        debug: bool,
+    },
     Run {
         backend: Option<BackendKind>,
+        config_path: Option<PathBuf>,
         debug: bool,
         command: Vec<OsString>,
     },
@@ -20,13 +29,15 @@ enum Options {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: mango-rust [--help | --version | [-d|--debug] [--native | --nested] [-- PROGRAM [ARG ...]]]",
+        "usage: mango-rust [--help | --version | [-d|--debug] [-c|--config FILE] [-p|--check-config] [--native | --nested] [-- PROGRAM [ARG ...]]]",
     )
 }
 
 fn parse_options_from(args: impl IntoIterator<Item = OsString>) -> io::Result<Options> {
     let mut iter = args.into_iter().skip(1);
     let mut backend = None;
+    let mut config_path = None;
+    let mut check_config = false;
     let mut debug = false;
     let mut saw_flag = false;
     let mut command = Vec::new();
@@ -47,6 +58,28 @@ fn parse_options_from(args: impl IntoIterator<Item = OsString>) -> io::Result<Op
             }
             Some("-d" | "--debug") => {
                 debug = true;
+                saw_flag = true;
+            }
+            Some("-c" | "--config") => {
+                let Some(path) = iter.next() else {
+                    return Err(usage_error());
+                };
+                if path.is_empty() {
+                    return Err(usage_error());
+                }
+                config_path = Some(PathBuf::from(path));
+                saw_flag = true;
+            }
+            Some(long) if long.starts_with("--config=") => {
+                let path = &long["--config=".len()..];
+                if path.is_empty() {
+                    return Err(usage_error());
+                }
+                config_path = Some(PathBuf::from(path));
+                saw_flag = true;
+            }
+            Some("-p" | "--check-config") => {
+                check_config = true;
                 saw_flag = true;
             }
             Some("--native") => {
@@ -74,8 +107,16 @@ fn parse_options_from(args: impl IntoIterator<Item = OsString>) -> io::Result<Op
         }
     }
 
+    if check_config {
+        if backend.is_some() || !command.is_empty() {
+            return Err(usage_error());
+        }
+        return Ok(Options::CheckConfig { config_path, debug });
+    }
+
     Ok(Options::Run {
         backend,
+        config_path,
         debug,
         command,
     })
@@ -99,7 +140,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     match parse_options_from(std::env::args_os())? {
         Options::Help => {
             println!(
-                "Usage: mango-rust [--help | --version | [-d|--debug] [--native | --nested] [-- PROGRAM [ARG ...]]]"
+                "Usage: mango-rust [--help | --version | [-d|--debug] [-c|--config FILE] [-p|--check-config] [--native | --nested] [-- PROGRAM [ARG ...]]]"
             );
             println!(
                 "Run the Mango Wayland compositor (native DRM/KMS/libinput or nested Winit) and optionally start a client."
@@ -110,13 +151,54 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("mango-rust {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Options::CheckConfig { config_path, debug } => {
+            init_logging(debug);
+            let cfg = MangoConfig::load_for_check(config_path.as_deref())?;
+            if let Some(summary) = cfg.format_unapplied_summary() {
+                eprintln!("{summary}");
+            }
+            if cfg.errors.has_errors() {
+                eprint!("{}", cfg.errors.format_detailed_report());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    cfg.errors.format_nag_summary(),
+                )
+                .into());
+            }
+            if !cfg.errors.is_empty() {
+                eprint!("{}", cfg.errors.format_detailed_report());
+            }
+            Ok(())
+        }
         Options::Run {
             backend,
+            config_path,
             debug,
             command,
         } => {
             init_logging(debug);
-            backend::run(backend, &command)
+            let explicit = config_path.is_some();
+            let cfg = MangoConfig::load(config_path.as_deref())?;
+            if let Some(path) = &cfg.source_path {
+                info!("loaded config '{}' ({})", path.display(), cfg.layout);
+            } else {
+                info!(
+                    "no config file found; using upstream defaults ({})",
+                    cfg.layout
+                );
+            }
+            if !cfg.errors.is_empty() {
+                warn!("{}", cfg.errors.format_nag_summary());
+                eprint!("{}", cfg.errors.format_detailed_report());
+            }
+            if let Some(summary) = cfg.format_unapplied_summary() {
+                if explicit {
+                    warn!("{summary}");
+                } else {
+                    info!("{summary}");
+                }
+            }
+            backend::run(backend, &command, cfg)
         }
     }
 }
@@ -146,6 +228,7 @@ mod tests {
             parse_options_from(os_args(&["mango-rust"])).unwrap(),
             Options::Run {
                 backend: None,
+                config_path: None,
                 debug: false,
                 command: Vec::new(),
             }
@@ -154,6 +237,7 @@ mod tests {
             parse_options_from(os_args(&["mango-rust", "--", "foot", "--title", "hi"])).unwrap(),
             Options::Run {
                 backend: None,
+                config_path: None,
                 debug: false,
                 command: os_args(&["foot", "--title", "hi"]),
             }
@@ -161,21 +245,30 @@ mod tests {
     }
 
     #[test]
-    fn parses_backend_and_debug_flags() {
+    fn parses_backend_debug_and_config_flags() {
         assert_eq!(
             parse_options_from(os_args(&["mango", "-d", "--native", "--", "alacritty"])).unwrap(),
             Options::Run {
                 backend: Some(BackendKind::Native),
+                config_path: None,
                 debug: true,
                 command: os_args(&["alacritty"]),
             }
         );
         assert_eq!(
-            parse_options_from(os_args(&["mango", "--nested"])).unwrap(),
+            parse_options_from(os_args(&["mango", "-c", "/tmp/mango.conf", "--nested"])).unwrap(),
             Options::Run {
                 backend: Some(BackendKind::Nested),
+                config_path: Some(PathBuf::from("/tmp/mango.conf")),
                 debug: false,
                 command: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_options_from(os_args(&["mango", "--config=/tmp/mango.toml", "-p"])).unwrap(),
+            Options::CheckConfig {
+                config_path: Some(PathBuf::from("/tmp/mango.toml")),
+                debug: false,
             }
         );
     }
@@ -186,5 +279,7 @@ mod tests {
         assert!(parse_options_from(os_args(&["mango", "--"])).is_err());
         assert!(parse_options_from(os_args(&["mango", "--unknown"])).is_err());
         assert!(parse_options_from(os_args(&["mango", "-h", "--native"])).is_err());
+        assert!(parse_options_from(os_args(&["mango", "-c"])).is_err());
+        assert!(parse_options_from(os_args(&["mango", "-p", "--nested"])).is_err());
     }
 }

@@ -226,10 +226,7 @@ mod tests {
         let screen = BoxI32::new(0, 0, 1920, 1080);
         let off = BoxI32::new(1800, 1000, 300, 200);
         assert_eq!(off.clamp_within(screen), BoxI32::new(1620, 880, 300, 200));
-        assert_eq!(
-            screen.intersect(off),
-            BoxI32::new(1800, 1000, 120, 80)
-        );
+        assert_eq!(screen.intersect(off), BoxI32::new(1800, 1000, 120, 80));
         assert!(BoxI32::new(2000, 0, 100, 100).intersect(screen).is_empty());
     }
 }

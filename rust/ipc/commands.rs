@@ -188,12 +188,9 @@ impl Action {
                     _ => Self::Retag(tags, true),
                 }
             }
-            ["setlayout", name] => Self::Layout(
-                Layout::SUPPORTED
-                    .into_iter()
-                    .find(|layout| layout.ipc_fields().2 == *name)
-                    .ok_or("unsupported layout")?,
-            ),
+            ["setlayout", name] => {
+                Self::Layout(Layout::from_name(name).ok_or("unsupported layout")?)
+            }
             ["focusstack", direction] => Self::FocusStack(!direction.eq_ignore_ascii_case("next")),
             ["focusstack"] => Self::FocusStack(true),
             ["killclient"] => Self::Close,

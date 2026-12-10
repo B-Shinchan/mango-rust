@@ -3,13 +3,22 @@ set -euo pipefail
 
 compositor_bin="${1:?path to mango-rust required}"
 mmsg_bin="${2:?path to mmsg required}"
+host_wayland_display="${WAYLAND_DISPLAY:-}"
 runtime_dir="$(mktemp -d)"
 export XDG_RUNTIME_DIR="$runtime_dir"
+empty_xdg_config="$(mktemp -d)"
+export XDG_CONFIG_HOME="$empty_xdg_config"
 compositor_pid=""
 client_pid=""
+cfg_runtime_dirs=()
+extra_pids=()
 
 cleanup() {
     local status=$?
+    for pid in "${extra_pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
     if [ -n "$client_pid" ]; then
         kill "$client_pid" 2>/dev/null || true
         wait "$client_pid" 2>/dev/null || true
@@ -20,7 +29,14 @@ cleanup() {
     fi
     if [ "$status" -ne 0 ]; then
         cat "$runtime_dir/compositor.log" "$runtime_dir/client.log" 2>/dev/null || true
+        for dir in "${cfg_runtime_dirs[@]}"; do
+            cat "$dir/compositor.log" 2>/dev/null || true
+        done
     fi
+    for dir in "${cfg_runtime_dirs[@]}"; do
+        rm -rf "$dir" 2>/dev/null || true
+    done
+    rm -rf "$empty_xdg_config"
     rm -r "$runtime_dir"
 }
 trap cleanup EXIT
@@ -194,3 +210,150 @@ finally:
             process.terminate()
         process.wait(timeout=2)
 PY
+
+# Stop baseline nested compositor before testing configured .conf and .toml geometry.
+kill "$client_pid" 2>/dev/null || true
+wait "$client_pid" 2>/dev/null || true
+client_pid=""
+kill "$compositor_pid" 2>/dev/null || true
+wait "$compositor_pid" 2>/dev/null || true
+compositor_pid=""
+
+# Validate shipped examples & invalid-value reporting via -c / -p.
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -f "$repo_root/assets/config.conf" ] && [ -f "$repo_root/assets/config.toml" ]; then
+    "$compositor_bin" -c "$repo_root/assets/config.conf" -p 2>"$runtime_dir/check_conf.log"
+    grep -F "not applied" "$runtime_dir/check_conf.log" >/dev/null
+    "$compositor_bin" -c "$repo_root/assets/config.toml" -p 2>"$runtime_dir/check_toml.log"
+    grep -F "not applied" "$runtime_dir/check_toml.log" >/dev/null
+fi
+
+bad_conf="$runtime_dir/bad.conf"
+printf 'gap_inner_horizontal=bad_int\n' >"$bad_conf"
+if "$compositor_bin" -c "$bad_conf" -p 2>"$runtime_dir/bad_conf.log"; then
+    echo "expected invalid .conf to fail -p check" >&2
+    exit 1
+fi
+grep -F "$bad_conf:1" "$runtime_dir/bad_conf.log" >/dev/null
+grep -F "gap_inner_horizontal" "$runtime_dir/bad_conf.log" >/dev/null
+
+# Verify custom gap/master/tag_rule settings in BOTH .conf (-c) and .toml (XDG_CONFIG_HOME)
+# alter actual live Wayland client window geometry identically.
+client_bin="weston-simple-shm"
+if ! command -v "$client_bin" >/dev/null 2>&1; then
+    for candidate in weston-presentation-shm weston-flower; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            client_bin="$candidate"
+            break
+        fi
+    done
+fi
+
+verify_configured_geometry() {
+    local mode="$1"
+    local cfg_dir
+    cfg_dir="$(mktemp -d)"
+    cfg_runtime_dirs+=("$cfg_dir")
+    local comp_log="$cfg_dir/compositor.log"
+    local cfg_rt="$cfg_dir/rt"
+    mkdir -p "$cfg_rt" "$cfg_dir/xdg/mango"
+    local cfg_file="$cfg_dir/custom.conf"
+    local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
+    if [ -n "$host_wayland_display" ]; then
+        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+    fi
+
+    if [ "$mode" = "conf" ]; then
+        cat >"$cfg_file" <<'EOF'
+gap_inner_horizontal=20
+gap_inner_vertical=12
+gap_outer_horizontal=40
+gap_outer_vertical=30
+default_master_factor=0.6
+default_master_count=1
+tag_rule=id:1,layout_name:tile
+tag_rule=id:2,layout_name:right_tile
+EOF
+        env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
+    else
+        cat >"$cfg_dir/xdg/mango/config.toml" <<'EOF'
+[global]
+gap_inner_horizontal = 20
+gap_inner_vertical = 12
+gap_outer_horizontal = 40
+gap_outer_vertical = 30
+default_master_factor = 0.6
+default_master_count = 1
+
+[[rule.tag_rule]]
+id = 1
+layout_name = "tile"
+
+[[rule.tag_rule]]
+id = 2
+layout_name = "right_tile"
+EOF
+        env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" XDG_CONFIG_HOME="$cfg_dir/xdg" "$compositor_bin" >"$comp_log" 2>&1 &
+    fi
+    local sub_pid=$!
+    extra_pids+=("$sub_pid")
+
+    local sub_sock=""
+    for _ in {1..80}; do
+        sub_sock="$(sed -n 's/^WAYLAND_DISPLAY=//p' "$comp_log")"
+        if [ -n "$sub_sock" ] && [ -S "$cfg_rt/$sub_sock" ]; then
+            break
+        fi
+        kill -0 "$sub_pid"
+        sleep 0.1
+    done
+    [ -n "$sub_sock" ]
+    local sub_ipc
+    sub_ipc="$(sed -n 's/^MANGO_INSTANCE_SIGNATURE=//p' "$comp_log")"
+    [ -S "$sub_ipc" ]
+
+    env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$cfg_rt" WAYLAND_DISPLAY="$sub_sock" "$client_bin" >/dev/null 2>&1 &
+    local c1=$!
+    env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$cfg_rt" WAYLAND_DISPLAY="$sub_sock" "$client_bin" >/dev/null 2>&1 &
+    local c2=$!
+    extra_pids+=("$c1" "$c2")
+
+    timeout 15 python3 - "$mmsg_bin" "$sub_ipc" <<'PY'
+import json
+import os
+import subprocess
+import sys
+import time
+
+mmsg, ipc_path = sys.argv[1:]
+env = {**os.environ, "MANGO_INSTANCE_SIGNATURE": ipc_path}
+
+clients = []
+for _ in range(80):
+    data = json.loads(subprocess.check_output([mmsg, "get", "all-clients"], env=env, timeout=2))
+    clients = data["clients"]
+    if len(clients) == 2 and all(c["width"] > 0 and c["height"] > 0 for c in clients):
+        break
+    time.sleep(0.1)
+else:
+    raise AssertionError(f"Expected 2 mapped clients, got {clients}")
+
+mon = json.loads(subprocess.check_output([mmsg, "get", "all-monitors"], env=env, timeout=2))["monitors"][0]
+master, stack = sorted(clients, key=lambda c: c["x"])
+assert master["x"] == 40, f"expected outer_h=40, got {master}"
+assert master["y"] == 30, f"expected outer_v=30, got {master}"
+assert stack["x"] - (master["x"] + master["width"]) == 20, (master, stack)
+assert master["height"] == mon["height"] - 60, (master, mon)
+assert stack["y"] == 30 and stack["height"] == mon["height"] - 60, (stack, mon)
+expected_master_w = int((mon["width"] + 20) * 0.6) - 20
+assert master["width"] == expected_master_w, (master["width"], expected_master_w)
+tags = json.loads(subprocess.check_output([mmsg, "get", "tags", mon["name"]], env=env, timeout=2))["tags"]
+assert tags[0]["layout"] == "T" and tags[1]["layout"] == "RT", tags
+PY
+
+    kill "$c1" "$c2" "$sub_pid" 2>/dev/null || true
+    wait "$c1" "$c2" "$sub_pid" 2>/dev/null || true
+}
+
+verify_configured_geometry conf
+verify_configured_geometry toml

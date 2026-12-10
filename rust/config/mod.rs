@@ -1,0 +1,280 @@
+//! Mango configuration loading, option schema, validation, and runtime layout resolution.
+
+pub mod error_store;
+pub mod load;
+pub mod preset;
+pub mod schema;
+pub mod variable_expand;
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
+
+use fancy_regex::Regex;
+
+use crate::{layout::Layout, tags::TAG_COUNT};
+use error_store::ConfigErrorStore;
+use load::ConfigLoadError;
+use variable_expand::ConfigVarTable;
+
+/// Detected configuration file syntax format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigSourceKind {
+    Conf,
+    Toml,
+}
+
+/// Runtime layout and gap parameters matching Mango `0.19.13` (`config.*` defaults).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutConfig {
+    pub gap_inner_horizontal: i32,
+    pub gap_inner_vertical: i32,
+    pub gap_outer_horizontal: i32,
+    pub gap_outer_vertical: i32,
+    pub smart_gaps: bool,
+    pub default_master_factor: f32,
+    pub default_master_count: usize,
+    pub monocle_no_gap: bool,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            gap_inner_horizontal: 5,
+            gap_inner_vertical: 5,
+            gap_outer_horizontal: 10,
+            gap_outer_vertical: 10,
+            smart_gaps: false,
+            default_master_factor: 0.55,
+            default_master_count: 1,
+            monocle_no_gap: false,
+        }
+    }
+}
+
+/// Parsed per-tag rule matching Mango `0.19.13` `ConfigTagRule`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TagRuleConfig {
+    pub id: Option<u32>,
+    pub id_wildcard: bool,
+    pub layout_name: Option<String>,
+    pub master_count: Option<usize>,
+    pub master_factor: Option<f32>,
+    pub monitor_name: Option<String>,
+    pub monitor_make: Option<String>,
+    pub monitor_model: Option<String>,
+    pub monitor_serial: Option<String>,
+    pub no_render_border: Option<bool>,
+    pub open_as_floating: Option<bool>,
+    pub no_hide: Option<bool>,
+}
+
+/// Monitor identity used to match `tag_rule` entries against an active output.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MonitorMatch<'a> {
+    pub name: &'a str,
+    pub make: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub serial: Option<&'a str>,
+}
+
+/// Effective layout, master count, and master factor resolved for one tag slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedTagSettings {
+    pub layout: Layout,
+    pub master_count: usize,
+    pub master_factor: f32,
+}
+
+/// Parsed valid option/rule/binding that cannot yet be applied by the Rust runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnappliedOption {
+    pub key: String,
+    pub first_file: PathBuf,
+    pub first_line: usize,
+    pub reason: &'static str,
+    pub count: usize,
+}
+
+/// Complete loaded configuration snapshot for compositor startup and `-p` validation.
+#[derive(Clone, Debug)]
+pub struct MangoConfig {
+    pub source_path: Option<PathBuf>,
+    pub loaded_files: Vec<PathBuf>,
+    pub layout: LayoutConfig,
+    pub tag_rules: Vec<TagRuleConfig>,
+    pub vars: ConfigVarTable,
+    pub errors: ConfigErrorStore,
+    pub unapplied_options: Vec<UnappliedOption>,
+}
+
+impl Default for MangoConfig {
+    fn default() -> Self {
+        Self {
+            source_path: None,
+            loaded_files: Vec::new(),
+            layout: LayoutConfig::default(),
+            tag_rules: Vec::new(),
+            vars: ConfigVarTable::new(),
+            errors: ConfigErrorStore::new(),
+            unapplied_options: Vec::new(),
+        }
+    }
+}
+
+impl MangoConfig {
+    /// Resolves the default user or `/etc/mango` config file matching upstream lookup order.
+    #[must_use]
+    pub fn resolve_default_config_path() -> Option<PathBuf> {
+        load::resolve_default_config_path()
+    }
+
+    /// Loads configuration from `-c <explicit>` or default search paths.
+    ///
+    /// When no `-c` path is provided and no config file exists in user or `/etc/mango`
+    /// directories, falls back cleanly to built-in upstream defaults.
+    pub fn load(explicit_path: Option<&Path>) -> Result<Self, ConfigLoadError> {
+        load::load_config(explicit_path, false)
+    }
+
+    /// Loads configuration specifically for `-p` validation (requires at least one file to exist).
+    pub fn load_for_check(explicit_path: Option<&Path>) -> Result<Self, ConfigLoadError> {
+        load::load_config(explicit_path, true)
+    }
+
+    /// Resolves the initial `Layout`, master count, and master factor for 1-based `tag_number`.
+    #[must_use]
+    pub fn resolve_tag_settings(
+        &self,
+        tag_number: usize,
+        monitor: Option<MonitorMatch<'_>>,
+    ) -> ResolvedTagSettings {
+        let mut resolved = ResolvedTagSettings {
+            layout: Layout::default(),
+            master_count: self.layout.default_master_count,
+            master_factor: self.layout.default_master_factor,
+        };
+        if !(1..=TAG_COUNT).contains(&tag_number) {
+            return resolved;
+        }
+
+        for rule in &self.tag_rules {
+            if !rule.matches_tag(tag_number) || !rule.matches_monitor(monitor) {
+                continue;
+            }
+            if let Some(name) = rule.layout_name.as_deref()
+                && let Some(layout) = Layout::from_name(name)
+            {
+                resolved.layout = layout;
+            }
+            if let Some(count) = rule.master_count {
+                resolved.master_count = count;
+            }
+            if let Some(factor) = rule.master_factor {
+                resolved.master_factor = factor;
+            }
+        }
+        resolved
+    }
+
+    /// Formats a deterministic human-readable report of parsed options not applied at runtime yet.
+    #[must_use]
+    pub fn format_unapplied_summary(&self) -> Option<String> {
+        if self.unapplied_options.is_empty() {
+            return None;
+        }
+        let mut by_reason: BTreeMap<&'static str, Vec<&UnappliedOption>> = BTreeMap::new();
+        for item in &self.unapplied_options {
+            by_reason.entry(item.reason).or_default().push(item);
+        }
+
+        let total_keys: usize = self.unapplied_options.len();
+        let mut out = format!(
+            "{total_keys} parsed option key(s) have no runtime implementation yet and were not applied:"
+        );
+        for (reason, items) in by_reason {
+            let names: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    if item.count > 1 {
+                        format!(
+                            "{} ({}:{} x{})",
+                            item.key,
+                            item.first_file.display(),
+                            item.first_line,
+                            item.count
+                        )
+                    } else {
+                        format!(
+                            "{} ({}:{})",
+                            item.key,
+                            item.first_file.display(),
+                            item.first_line
+                        )
+                    }
+                })
+                .collect();
+            out.push_str(&format!("\n  - {reason}: {}", names.join(", ")));
+        }
+        Some(out)
+    }
+}
+
+impl fmt::Display for LayoutConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "gappih={} gappiv={} gappoh={} gappov={} smart_gaps={} mfact={:.2} nmaster={} monocle_no_gap={}",
+            self.gap_inner_horizontal,
+            self.gap_inner_vertical,
+            self.gap_outer_horizontal,
+            self.gap_outer_vertical,
+            self.smart_gaps,
+            self.default_master_factor,
+            self.default_master_count,
+            self.monocle_no_gap
+        )
+    }
+}
+
+impl TagRuleConfig {
+    fn matches_tag(&self, tag_number: usize) -> bool {
+        self.id_wildcard || self.id == Some(tag_number as u32)
+    }
+
+    fn matches_monitor(&self, monitor: Option<MonitorMatch<'_>>) -> bool {
+        let Some(mon) = monitor else {
+            return self.monitor_name.is_none()
+                && self.monitor_make.is_none()
+                && self.monitor_model.is_none()
+                && self.monitor_serial.is_none();
+        };
+        if let Some(pattern) = self.monitor_name.as_deref() {
+            let matched = Regex::new(pattern)
+                .ok()
+                .and_then(|re| re.is_match(mon.name).ok())
+                .unwrap_or_else(|| pattern == mon.name);
+            if !matched {
+                return false;
+            }
+        }
+        if let Some(expected) = self.monitor_make.as_deref()
+            && mon.make != Some(expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.monitor_model.as_deref()
+            && mon.model != Some(expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.monitor_serial.as_deref()
+            && mon.serial != Some(expected)
+        {
+            return false;
+        }
+        true
+    }
+}

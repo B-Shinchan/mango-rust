@@ -11,6 +11,7 @@ use std::{
     process::Command,
 };
 
+use crate::config::MangoConfig;
 /// Active compositor display and input backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -47,14 +48,18 @@ pub fn select_backend(
 }
 
 /// Starts the selected compositor backend and optionally launches `command`.
-pub fn run(explicit: Option<BackendKind>, command: &[OsString]) -> Result<(), Box<dyn Error>> {
+pub fn run(
+    explicit: Option<BackendKind>,
+    command: &[OsString],
+    config: MangoConfig,
+) -> Result<(), Box<dyn Error>> {
     let env_override = env::var("MANGO_BACKEND").ok();
     let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
     let kind = select_backend(explicit, env_override.as_deref(), has_wayland, has_x11)?;
     match kind {
-        BackendKind::Native => native::run(command),
-        BackendKind::Nested => crate::nested::run(command),
+        BackendKind::Native => native::run(command, config),
+        BackendKind::Nested => crate::nested::run(command, config),
     }
 }
 

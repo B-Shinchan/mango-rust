@@ -112,7 +112,9 @@ fn parse_hex_digits(hex: &str) -> Option<ColorRgba> {
 /// Parses boolean-like integers matching Mango (`true`/`false`/`yes`/`no`/`on`/`off`/integers).
 pub fn parse_bool_int(raw: &str) -> Option<i32> {
     let s = raw.trim();
-    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes") || s.eq_ignore_ascii_case("on")
+    if s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("yes")
+        || s.eq_ignore_ascii_case("on")
     {
         return Some(1);
     }

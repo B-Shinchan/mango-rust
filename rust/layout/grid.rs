@@ -12,10 +12,12 @@ pub(super) fn grid(
     size: Size<i32, Logical>,
     area: Rectangle<i32, Logical>,
     count: usize,
+    inner_main: i32,
+    inner_cross: i32,
 ) -> Vec<Rectangle<i32, Logical>> {
     if count == 1 {
-        let width = (area.size.w as f32 * 0.9) as i32;
-        let height = (area.size.h as f32 * 0.9) as i32;
+        let width = ((area.size.w as f32 * 0.9) as i32).max(1);
+        let height = ((area.size.h as f32 * 0.9) as i32).max(1);
         return vec![rect(
             size,
             Track {
@@ -29,9 +31,9 @@ pub(super) fn grid(
         )];
     }
     if count == 2 {
-        let gap = inner_gap(area.size.w, count);
+        let gap = inner_gap(area.size.w, count, inner_main);
         let width = (area.size.w - gap) as f32 * 0.5;
-        let height = (f64::from(area.size.h) * 0.65) as i32;
+        let height = ((f64::from(area.size.h) * 0.65) as i32).max(1);
         let row = Track {
             start: ((size.h - height) / 2 + area.loc.y) as f32,
             length: height as f32,
@@ -52,13 +54,13 @@ pub(super) fn grid(
 
     let column_count = square_columns(count);
     let row_count = count.div_ceil(column_count);
-    let columns = equal_tracks(area.loc.x, area.size.w, column_count);
-    let rows = equal_tracks(area.loc.y, area.size.h, row_count);
+    let columns = equal_tracks(area.loc.x, area.size.w, column_count, inner_main);
+    let rows = equal_tracks(area.loc.y, area.size.h, row_count, inner_cross);
     let remainder = count % column_count;
     let short_row = if remainder == 0 {
         Vec::new()
     } else {
-        let gap = inner_gap(area.size.w, column_count) as f32;
+        let gap = inner_gap(area.size.w, column_count, inner_main) as f32;
         let width = columns[0].length;
         // Upstream preserves the normal column width and centers the last row.
         let occupied = (0..remainder).fold(0.0, |sum, _| sum + width);
@@ -94,17 +96,19 @@ pub(super) fn fair(
     size: Size<i32, Logical>,
     area: Rectangle<i32, Logical>,
     count: usize,
+    inner_main: i32,
+    inner_cross: i32,
 ) -> Vec<Rectangle<i32, Logical>> {
     let column_count = square_columns(count);
     let short_count = count / column_count;
     let remainder = count % column_count;
     let short_columns = column_count - remainder;
-    let columns = equal_tracks(area.loc.x, area.size.w, column_count);
-    let short_rows = equal_tracks(area.loc.y, area.size.h, short_count);
+    let columns = equal_tracks(area.loc.x, area.size.w, column_count, inner_main);
+    let short_rows = equal_tracks(area.loc.y, area.size.h, short_count, inner_cross);
     let tall_rows = if remainder == 0 {
         Vec::new()
     } else {
-        equal_tracks(area.loc.y, area.size.h, short_count + 1)
+        equal_tracks(area.loc.y, area.size.h, short_count + 1, inner_cross)
     };
 
     // Distribute the extra windows to the final columns in column-major order.
@@ -125,8 +129,8 @@ fn square_columns(count: usize) -> usize {
     square_root + usize::from(square_root * square_root < count)
 }
 
-fn equal_tracks(origin: i32, length: i32, count: usize) -> Vec<Track> {
-    let gap = inner_gap(length, count);
+fn equal_tracks(origin: i32, length: i32, count: usize, max_gap: i32) -> Vec<Track> {
+    let gap = inner_gap(length, count, max_gap);
     let available = (i64::from(length) - (count - 1) as i64 * i64::from(gap)) as f32;
     let width = available * (1.0 / count as f32);
     let end = (origin + length) as f32;

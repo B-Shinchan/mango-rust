@@ -4,6 +4,7 @@ use smithay::{
     backend::allocator::dmabuf::Dmabuf,
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState, keyboard::Keycode, pointer::CursorImageStatus},
+    output::Output,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
@@ -20,6 +21,7 @@ use smithay::{
 };
 
 use crate::{
+    config::{MangoConfig, MonitorMatch},
     layout::Layout,
     tags::{TAG_COUNT, TagSet},
 };
@@ -51,19 +53,37 @@ pub(crate) struct Desktop {
     pub(crate) cursor_status: CursorImageStatus,
     pub(crate) pending_vt: Option<i32>,
     pub(crate) shortcuts: HashSet<Keycode>,
+    pub(crate) config: MangoConfig,
     windows: Vec<ClientWindow>,
     next_window_id: u64,
     layouts: [Layout; TAG_COUNT],
+    master_counts: [usize; TAG_COUNT],
+    master_factors: [f32; TAG_COUNT],
     focus_by_tag: [Option<Window>; TAG_COUNT],
     view: TagSet,
 }
 
 impl Desktop {
+    #[allow(dead_code)]
     pub(crate) fn new(display: DisplayHandle) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_config(display, MangoConfig::default())
+    }
+
+    pub(crate) fn new_with_config(
+        display: DisplayHandle,
+        config: MangoConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display, "mango-rust");
         seat.add_keyboard(Default::default(), 250, 25)?;
         seat.add_pointer();
+
+        let layouts =
+            std::array::from_fn(|index| config.resolve_tag_settings(index + 1, None).layout);
+        let master_counts =
+            std::array::from_fn(|index| config.resolve_tag_settings(index + 1, None).master_count);
+        let master_factors =
+            std::array::from_fn(|index| config.resolve_tag_settings(index + 1, None).master_factor);
 
         Ok(Self {
             space: Space::default(),
@@ -85,12 +105,33 @@ impl Desktop {
             seat,
             seat_state,
             shortcuts: HashSet::new(),
+            config,
             windows: Vec::new(),
             next_window_id: 1,
-            layouts: [Layout::default(); TAG_COUNT],
+            layouts,
+            master_counts,
+            master_factors,
             focus_by_tag: std::array::from_fn(|_| None),
             view: TagSet::FIRST,
         })
+    }
+
+    pub(crate) fn apply_tag_rules_for_output(&mut self, output: &Output) {
+        let props = output.physical_properties();
+        let name = output.name();
+        let mon = MonitorMatch {
+            name: &name,
+            make: (!props.make.is_empty()).then_some(props.make.as_str()),
+            model: (!props.model.is_empty()).then_some(props.model.as_str()),
+            serial: None,
+        };
+        for index in 0..TAG_COUNT {
+            let resolved = self.config.resolve_tag_settings(index + 1, Some(mon));
+            self.layouts[index] = resolved.layout;
+            self.master_counts[index] = resolved.master_count;
+            self.master_factors[index] = resolved.master_factor;
+        }
+        self.relayout();
     }
 
     pub(crate) fn init_dmabuf(&mut self, feedback: &DmabufFeedback, validator: DmabufValidator) {
@@ -235,12 +276,16 @@ impl Desktop {
                 self.space.unmap_elem(&window);
             }
         }
-        let layout = self.layouts[self.view.first()];
+        let tag_index = self.view.first();
+        let layout = self.layouts[tag_index];
+        let mut layout_config = self.config.layout;
+        layout_config.default_master_count = self.master_counts[tag_index];
+        layout_config.default_master_factor = self.master_factors[tag_index];
         for (entry, tile) in self
             .windows
             .iter_mut()
             .filter(|entry| entry.mapped && self.view.intersects(entry.tags))
-            .zip(layout.arrange(bounds.size, visible.len()))
+            .zip(layout.arrange_with_config(bounds.size, visible.len(), &layout_config))
         {
             if let Some(toplevel) = entry.window.toplevel() {
                 toplevel.with_pending_state(|state| {

@@ -63,7 +63,7 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::{backend, desktop::Desktop, ipc, protocols::ClientState};
+use crate::{backend, config::MangoConfig, desktop::Desktop, ipc, protocols::ClientState};
 
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
 const CLEAR_COLOR: [f32; 4] = [0.08, 0.09, 0.11, 1.0];
@@ -580,6 +580,7 @@ impl NativeState {
                         "initialized DRM output {} ({}x{}@{}mHz at {},{})",
                         name, wl_mode.size.w, wl_mode.size.h, wl_mode.refresh, origin.x, origin.y
                     );
+                    self.desktop.apply_tag_rules_for_output(&output);
                     if let Some(backend) = self.backends.get_mut(&node) {
                         backend.connectors.insert(conn_handle, crtc_handle);
                         backend.surfaces.insert(
@@ -888,11 +889,11 @@ impl NativeState {
     }
 }
 
-pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run(command: &[OsString], config: MangoConfig) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<NativeState> = EventLoop::try_new()?;
     let handle = event_loop.handle();
     let mut display = Display::<Desktop>::new()?;
-    let desktop = Desktop::new(display.handle())?;
+    let desktop = Desktop::new_with_config(display.handle(), config)?;
 
     let (session, session_notifier) = LibSeatSession::new().map_err(|err| {
         io::Error::other(format!(
