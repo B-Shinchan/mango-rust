@@ -9,13 +9,10 @@ use std::{
 
 use smithay::{
     backend::{
-        renderer::{
-            damage::OutputDamageTracker, element::surface::WaylandSurfaceRenderElement,
-            gles::GlesRenderer,
-        },
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
-    desktop::space::render_output,
+    desktop::space::{SpaceRenderElements, space_render_elements},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{EventLoop, Interest, Mode as PollMode, PostAction, generic::Generic},
@@ -173,19 +170,40 @@ fn draw(
         let (renderer, mut framebuffer) = backend
             .bind()
             .map_err(|error| io::Error::other(format!("binding nested frame: {error}")))?;
-        render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
-            output,
+        let origin = desktop
+            .space
+            .output_geometry(output)
+            .unwrap_or_default()
+            .loc;
+        let mut elements: Vec<_> = desktop
+            .layers
+            .render_elements(renderer, output, origin, true)
+            .into_iter()
+            .map(SpaceRenderElements::Surface)
+            .collect();
+        elements.extend(space_render_elements(
             renderer,
-            &mut framebuffer,
-            1.0,
-            buffer_age,
             [&desktop.space],
-            &[],
-            damage,
-            [0.08, 0.09, 0.11, 1.0],
-        )?
-        .damage
-        .is_some()
+            output,
+            1.0,
+        )?);
+        elements.extend(
+            desktop
+                .layers
+                .render_elements(renderer, output, origin, false)
+                .into_iter()
+                .map(SpaceRenderElements::Surface),
+        );
+        damage
+            .render_output(
+                renderer,
+                &mut framebuffer,
+                buffer_age,
+                &elements,
+                [0.08, 0.09, 0.11, 1.0],
+            )?
+            .damage
+            .is_some()
     };
     if damaged {
         backend
@@ -198,5 +216,6 @@ fn draw(
             Some(output.clone())
         });
     }
+    desktop.layers.send_frames(output, elapsed);
     Ok(())
 }

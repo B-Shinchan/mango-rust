@@ -38,15 +38,18 @@ The Rust build includes `mmsg`. It uses the same socket variable and line protoc
 ```sh
 target/debug/mmsg get all-monitors
 target/debug/mmsg get all-clients
+target/debug/mmsg get all-layers
 target/debug/mmsg watch tags MANGO-NESTED-1
 target/debug/mmsg dispatch view,2
 target/debug/mmsg dispatch setlayout,monocle
 ```
 
-The server implements version, pointer, monitor, tag, layout, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `tag`, `toggletag`, `setlayout`, `focusstack`, `resizewin`, `set_proportion`, `switch_proportion_preset`, `scroller_stack`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, and `killclient`. Full upstream IPC parity, `mangonag`, configurable keybindings, XWayland, and remaining subsystems are tracked in [docs/port-inventory.md](docs/port-inventory.md).
+The server implements version, pointer, monitor, tag, layout, layer-surface, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `tag`, `toggletag`, `setlayout`, `focusstack`, `resizewin`, `set_proportion`, `switch_proportion_preset`, `scroller_stack`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, and `killclient`.
+
+The compositor advertises `zwlr_layer_shell_v1` for native Wayland panels and launchers. A mapped panel with an exclusive zone reserves space on its output. `mmsg get all-layers` lists mapped surfaces by output, layer, and namespace.
 
 ## Port status
 
-While the native DRM/KMS/libseat/libinput backend compiles and passes unit tests, live hardware DRM scanout, physical input, hotplug, and VT switching remain unverified until tested on an independent active TTY (separate from an active compositor session). Remaining port subsystems — starting with window/rule management, layer shell, XWayland, animations/rendering effects, and `mangonag` — are inventoried in [docs/port-inventory.md](docs/port-inventory.md).
+While the native DRM/KMS/libseat/libinput backend compiles and passes unit tests, live hardware DRM scanout, physical input, hotplug, and VT switching remain unverified until tested on an independent active TTY (separate from an active compositor session). Window and layer rules, XWayland, animation and rendering effects, and `mangonag` are tracked in [docs/port-inventory.md](docs/port-inventory.md).
 
 Active Rust development now lives on `main`. The pinned Mango 0.19.13 C reference implementation is preserved at commit [`da23e6c`](https://github.com/B-Shinchan/mango-rust/commit/da23e6ce9eb0a3f13ceb0c609824fe19c815d638). The project carries Mango's GPL-3.0-or-later license. The nested server draws on Smithay's Smallvil example, whose [MIT notice](rust/LICENSE-SMALLVIL) is included.

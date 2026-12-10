@@ -58,6 +58,7 @@ impl CompositorHandler for Desktop {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        self.popups.commit(surface);
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
@@ -67,10 +68,19 @@ impl CompositorHandler for Desktop {
             let buffered = root_commit
                 && with_renderer_surface_state(surface, |state| state.buffer().is_some())
                     .unwrap_or(false);
+            if root_commit && self.layers.commit(&root, buffered) {
+                self.relayout();
+            }
             self.update_window(&root, root_commit, buffered);
+            if let Some(popup) = self.popups.find_popup(&root)
+                && let Ok(parent) = find_popup_root_surface(&popup)
+            {
+                self.layers.refresh_output_membership(&parent);
+            } else {
+                self.layers.refresh_output_membership(&root);
+            }
         }
 
-        self.popups.commit(surface);
         if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
             && !popup.is_initial_configure_sent()
             && let Err(error) = popup.send_configure()
@@ -124,9 +134,14 @@ impl XdgShellHandler for Desktop {
 }
 
 impl Desktop {
-    fn position_popup(&self, surface: &PopupSurface, positioner: PositionerState) {
+    pub(crate) fn position_popup(&self, surface: &PopupSurface, positioner: PositionerState) {
         let popup = PopupKind::Xdg(surface.clone());
         let bounds = find_popup_root_surface(&popup).ok().and_then(|root| {
+            if let Some((output, geometry)) = self.layers.geometry(&root) {
+                let mut bounds = self.space.output_geometry(output)?;
+                bounds.loc -= geometry.loc + get_popup_toplevel_coords(&popup);
+                return Some(bounds);
+            }
             let window = self.space.elements().find(|window| {
                 window
                     .toplevel()

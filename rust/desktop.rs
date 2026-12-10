@@ -22,6 +22,7 @@ use smithay::{
 
 use crate::{
     config::{LayoutConfig, MangoConfig, MonitorMatch},
+    layer_shell::LayerShell,
     layout::{
         Layout, compute_effective_area,
         dwindle::{DwindleTree, SplitDirectionMode},
@@ -264,6 +265,7 @@ pub(crate) struct Desktop {
     pub(crate) seat_state: SeatState<Self>,
     pub(crate) compositor: CompositorState,
     pub(crate) xdg_shell: XdgShellState,
+    pub(crate) layers: LayerShell,
     pub(crate) shm: ShmState,
     pub(crate) _output_manager: OutputManagerState,
     pub(crate) data_device: DataDeviceState,
@@ -304,6 +306,7 @@ impl Desktop {
                 &display,
                 WmCapabilitySet::default(),
             ),
+            layers: LayerShell::new(&display),
             shm: ShmState::new::<Self>(&display, Vec::new()),
             _output_manager: OutputManagerState::new_with_xdg_output::<Self>(&display),
             data_device: DataDeviceState::new::<Self>(&display),
@@ -332,6 +335,7 @@ impl Desktop {
 
     /// Removes per-output state cleanly when an output disconnects and migrates orphaned clients.
     pub(crate) fn remove_output(&mut self, output: &Output) {
+        self.layers.remove_output(output);
         let removed_name = output.name();
         let space_fallback = self
             .space
@@ -449,7 +453,7 @@ impl Desktop {
         self.relayout();
     }
 
-    fn active_output_name(&self) -> Option<String> {
+    pub(crate) fn active_output_name(&self) -> Option<String> {
         self.output_states
             .active_name()
             .or_else(|| self.space.outputs().next().map(Output::name))
@@ -507,16 +511,22 @@ impl Desktop {
     }
 
     pub(crate) fn relayout(&mut self) {
+        self.arrange_windows(true);
+    }
+
+    fn arrange_windows(&mut self, keep_panel_focus: bool) {
+        let layers = &mut self.layers;
         let mapped_outputs: Vec<(String, Rectangle<i32, Logical>)> = self
             .space
             .outputs()
             .filter_map(|output| {
                 self.space
                     .output_geometry(output)
-                    .map(|bounds| (output.name(), bounds))
+                    .map(|bounds| (output.name(), layers.arrange(output, bounds)))
             })
             .collect();
         let Some(first_output) = mapped_outputs.first().map(|(name, _)| name.clone()) else {
+            self.apply_seat_focus(None, false);
             return;
         };
 
@@ -697,26 +707,44 @@ impl Desktop {
             }
         }
 
-        self.apply_seat_focus(active_focus);
+        self.apply_seat_focus(active_focus, keep_panel_focus);
     }
 
-    fn apply_seat_focus(&mut self, focus: Option<Window>) {
-        if let Some(window) = &focus {
+    fn apply_seat_focus(&mut self, focus: Option<Window>, keep_panel_focus: bool) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let panel_focus = if keep_panel_focus {
+            keyboard
+                .current_focus()
+                .filter(|surface| self.layers.can_keep_focus(surface))
+        } else {
+            None
+        };
+        self.set_keyboard_focus(focus, panel_focus);
+    }
+
+    fn set_keyboard_focus(&mut self, focus: Option<Window>, panel_focus: Option<WlSurface>) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let panel_focus = self.exclusive_panel_focus().or(panel_focus);
+        if let Some(window) = focus.as_ref().filter(|_| panel_focus.is_none()) {
             self.space.raise_element(window, false);
         }
         for window in self.space.elements() {
-            window.set_activated(focus.as_ref() == Some(window));
+            window.set_activated(panel_focus.is_none() && focus.as_ref() == Some(window));
             if let Some(toplevel) = window.toplevel() {
                 toplevel.send_pending_configure();
             }
         }
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            let surface = focus
+        let surface = panel_focus.or_else(|| {
+            focus
                 .as_ref()
                 .and_then(Window::toplevel)
-                .map(|toplevel| toplevel.wl_surface().clone());
-            keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
-        }
+                .map(|toplevel| toplevel.wl_surface().clone())
+        });
+        keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
     }
 
     pub(crate) fn focus(&mut self, focus: Option<Window>) {
@@ -736,9 +764,9 @@ impl Desktop {
             scroller_orientation(state.layouts[tag_idx]).is_some()
         };
         if is_scroller {
-            self.relayout();
+            self.arrange_windows(false);
         } else {
-            self.apply_seat_focus(focus);
+            self.apply_seat_focus(focus, false);
         }
     }
 
@@ -989,11 +1017,63 @@ impl Desktop {
         &self,
         point: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let (window, location) = self.space.element_under(point)?;
-        window
-            .surface_under(point - location.to_f64(), WindowSurfaceType::ALL)
-            .map(|(surface, offset)| (surface, (offset + location).to_f64()))
+        self.pointer_target(point).map(|target| target.surface)
     }
+
+    pub(crate) fn focus_under_pointer(&mut self, point: Point<f64, Logical>) {
+        match self.pointer_target(point).map(|target| target.focus) {
+            Some(PointerFocus::Window(window)) => self.focus(Some(window)),
+            Some(PointerFocus::Panel(surface, output)) => {
+                self.output_states.set_active(output);
+                self.set_keyboard_focus(None, Some(surface));
+            }
+            Some(PointerFocus::Unchanged) | None => {}
+        }
+    }
+
+    fn exclusive_panel_focus(&self) -> Option<WlSurface> {
+        let active = self.active_output_name();
+        self.space
+            .outputs()
+            .find(|output| Some(output.name()) == active)
+            .and_then(|output| self.layers.exclusive_focus(output))
+    }
+
+    fn pointer_target(&self, point: Point<f64, Logical>) -> Option<PointerTarget> {
+        let output = self.space.output_under(point).next();
+        let panel = |above| {
+            let output = output?;
+            let (surface, location, focus) = self.layers.panel_under(output, point, above)?;
+            Some(PointerTarget {
+                surface: (surface, location),
+                focus: focus.map_or(PointerFocus::Unchanged, |surface| {
+                    PointerFocus::Panel(surface, output.name())
+                }),
+            })
+        };
+        panel(true)
+            .or_else(|| {
+                let (window, location) = self.space.element_under(point)?;
+                let (surface, offset) =
+                    window.surface_under(point - location.to_f64(), WindowSurfaceType::ALL)?;
+                Some(PointerTarget {
+                    surface: (surface, (offset + location).to_f64()),
+                    focus: PointerFocus::Window(window.clone()),
+                })
+            })
+            .or_else(|| panel(false))
+    }
+}
+
+struct PointerTarget {
+    surface: (WlSurface, Point<f64, Logical>),
+    focus: PointerFocus,
+}
+
+enum PointerFocus {
+    Panel(WlSurface, String),
+    Window(Window),
+    Unchanged,
 }
 
 #[cfg(test)]

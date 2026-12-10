@@ -622,6 +622,7 @@ impl NativeState {
                 Some(output.clone())
             });
         }
+        self.desktop.layers.send_frames(output, elapsed);
     }
 
     fn handle_drm_event(
@@ -778,8 +779,28 @@ impl NativeState {
             }
         }
 
-        if let Ok(space_elems) = space_render_elements(renderer, [&desktop.space], output, 1.0) {
-            elements.extend(space_elems.into_iter().map(NativeRenderElements::Space));
+        if let Some(bounds) = desktop.space.output_geometry(output) {
+            let origin = bounds.loc;
+            let wrap_layer =
+                |element| NativeRenderElements::Space(SpaceRenderElements::Surface(element));
+            elements.extend(
+                desktop
+                    .layers
+                    .render_elements(renderer, output, origin, true)
+                    .into_iter()
+                    .map(wrap_layer),
+            );
+            if let Ok(space_elems) = space_render_elements(renderer, [&desktop.space], output, 1.0)
+            {
+                elements.extend(space_elems.into_iter().map(NativeRenderElements::Space));
+            }
+            elements.extend(
+                desktop
+                    .layers
+                    .render_elements(renderer, output, origin, false)
+                    .into_iter()
+                    .map(wrap_layer),
+            );
         }
         elements
     }

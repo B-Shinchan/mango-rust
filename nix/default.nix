@@ -73,6 +73,10 @@ rustPlatform.buildRustPackage {
   cargoBuildFlags = [ "--locked" ];
   cargoTestFlags = [ "--locked" ];
 
+  preCheck = ''
+    export LD_LIBRARY_PATH="${lib.makeLibraryPath [ wayland ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  '';
+
   nativeBuildInputs = [
     makeWrapper
     pkg-config

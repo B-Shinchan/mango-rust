@@ -23,6 +23,7 @@ pub(super) enum Query {
     Cursor,
     Keymode,
     Layouts,
+    Layers,
     Monitor(String),
     Monitors,
     Tag(String, usize),
@@ -82,6 +83,7 @@ impl Query {
             ["cursorpos"] => Self::Cursor,
             ["keymode"] => Self::Keymode,
             ["layouts"] => Self::Layouts,
+            ["all-layers"] => Self::Layers,
             ["monitor", name] => Self::Monitor((*name).to_owned()),
             ["all-monitors"] => Self::Monitors,
             ["tag", name, index] => {
@@ -115,6 +117,18 @@ impl Query {
                     json!({ "symbol": symbol, "name": name })
                 });
                 json!({ "layouts": layouts })
+            }
+            Self::Layers => {
+                let layers: Vec<_> = desktop
+                    .space
+                    .outputs()
+                    .flat_map(|output| {
+                        desktop.layers.mapped_layers(output).map(|(layer, name)| {
+                        json!({ "monitor": output.name(), "layer": layer, "name": name })
+                    })
+                    })
+                    .collect();
+                json!({ "layers": layers })
             }
             Self::Monitor(name) => named_output(desktop, name).map_or_else(
                 || error("monitor not found"),

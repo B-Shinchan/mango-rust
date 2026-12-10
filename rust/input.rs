@@ -236,13 +236,7 @@ impl Desktop {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = event.time_msec();
                 if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
-                    let window = self
-                        .space
-                        .element_under(location)
-                        .map(|(window, _)| window.clone());
-                    if let Some(window) = window {
-                        self.focus(Some(window));
-                    }
+                    self.focus_under_pointer(location);
                     pointer.motion(
                         self,
                         self.surface_under(location),

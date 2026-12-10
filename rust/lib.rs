@@ -7,6 +7,7 @@ pub mod config;
 pub mod desktop;
 pub mod input;
 pub mod ipc;
+mod layer_shell;
 pub mod layout;
 pub mod nested;
 pub mod protocols;
