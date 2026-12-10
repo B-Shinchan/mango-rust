@@ -153,6 +153,18 @@ assert call("dispatch", "togglemaximizescreen") == {"success": True}
 restored = call("get", "focusing-client")
 assert not restored["is_fullscreen"] and not restored["is_maximized"]
 assert geometry(restored) == original
+assert call("dispatch", "togglefloating") == {"success": True}
+assert call("get", "focusing-client")["is_floating"]
+assert call("dispatch", "resizewin,300,230") == {"success": True}
+assert call("dispatch", "movewin,40,50") == {"success": True}
+assert geometry(call("get", "focusing-client")) == (40, 50, 300, 230)
+assert call("dispatch", "movewin,+20,-10") == {"success": True}
+assert geometry(call("get", "focusing-client")) == (60, 40, 300, 230)
+assert call("dispatch", "togglefloating") == {"success": True}
+assert geometry(call("get", "focusing-client")) == original
+assert call("dispatch", "togglefloating") == {"success": True}
+assert geometry(call("get", "focusing-client")) == (60, 40, 300, 230)
+assert call("dispatch", "togglefloating") == {"success": True}
 
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
     sock.connect(os.environ["MANGO_INSTANCE_SIGNATURE"])

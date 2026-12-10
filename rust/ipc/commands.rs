@@ -10,7 +10,7 @@ use crate::{
     desktop::{ClientWindow, Desktop},
     layout::{Layout, dwindle::SplitDirectionMode, scroll::StackDirection},
     tags::{TAG_COUNT, TagSet},
-    window_state::Presentation,
+    window_state::{AxisChange, Presentation},
 };
 
 pub(super) enum Request {
@@ -40,7 +40,9 @@ pub(super) enum Action {
     Retag(TagSet, bool),
     Layout(Layout),
     FocusStack(bool),
-    ResizeWin(i32, i32),
+    ResizeWin(AxisChange, AxisChange),
+    MoveWin(AxisChange, AxisChange),
+    ToggleFloating,
     SetProportion(f32),
     SwitchProportionPreset,
     ScrollerStack(StackDirection),
@@ -219,15 +221,15 @@ impl Action {
             }
             ["focusstack", direction] => Self::FocusStack(!direction.eq_ignore_ascii_case("next")),
             ["focusstack"] => Self::FocusStack(true),
-            ["resizewin", dx, dy] => {
-                let dx = dx.parse::<i32>().map_err(|_| "invalid resize delta")?;
-                let dy = dy.parse::<i32>().map_err(|_| "invalid resize delta")?;
-                Self::ResizeWin(dx, dy)
+            ["resizewin", width, height] => {
+                Self::ResizeWin(AxisChange::parse(width)?, AxisChange::parse(height)?)
             }
-            ["resizewin", dx] => {
-                let dx = dx.parse::<i32>().map_err(|_| "invalid resize delta")?;
-                Self::ResizeWin(dx, 0)
+            ["resizewin", width] => {
+                Self::ResizeWin(AxisChange::parse(width)?, AxisChange::Relative(0))
             }
+            ["movewin", x, y] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::parse(y)?),
+            ["movewin", x] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::Relative(0)),
+            ["togglefloating"] => Self::ToggleFloating,
             ["set_proportion", proportion] => {
                 let p = proportion
                     .parse::<f32>()
@@ -263,7 +265,9 @@ impl Action {
             Self::Retag(tags, toggle) => desktop.retag_focused(tags, toggle),
             Self::Layout(layout) => desktop.set_layout(layout),
             Self::FocusStack(backwards) => desktop.cycle_focus(backwards),
-            Self::ResizeWin(dx, dy) => desktop.resize_focused_step(dx, dy),
+            Self::ResizeWin(width, height) => desktop.resize_focused(width, height),
+            Self::MoveWin(x, y) => desktop.move_focused(x, y),
+            Self::ToggleFloating => desktop.toggle_floating(),
             Self::SetProportion(proportion) => desktop.set_proportion(proportion),
             Self::SwitchProportionPreset => desktop.switch_proportion_preset(),
             Self::ScrollerStack(dir) => desktop.scroller_stack(dir),
@@ -408,6 +412,7 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
         "is_focused": desktop.focused() == Some(&entry.window),
         "is_fullscreen": entry.presentation == Presentation::Fullscreen,
         "is_maximized": entry.presentation == Presentation::Maximized,
+        "is_floating": entry.floating,
         "x": geometry.loc.x, "y": geometry.loc.y,
         "width": geometry.size.w, "height": geometry.size.h,
     })

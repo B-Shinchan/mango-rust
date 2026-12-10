@@ -37,7 +37,7 @@ use crate::{
         scroll::{ScrollOrientation, ScrollerState, StackDirection, TagScrollerDefaults},
     },
     tags::{TAG_COUNT, TagSet},
-    window_state::Presentation,
+    window_state::{AxisChange, Presentation, constrain_floating_location, requested_size},
 };
 
 fn scroller_orientation(layout: Layout) -> Option<ScrollOrientation> {
@@ -265,6 +265,8 @@ pub(crate) struct ClientWindow {
     pub(crate) output_name: Option<String>,
     pub(crate) geometry: Rectangle<i32, Logical>,
     pub(crate) presentation: Presentation,
+    pub(crate) floating: bool,
+    float_geometry: Option<Rectangle<i32, Logical>>,
     tiled_geometry: Rectangle<i32, Logical>,
     mapped: bool,
 }
@@ -405,6 +407,8 @@ impl Desktop {
             geometry: Rectangle::default(),
             tiled_geometry: Rectangle::default(),
             presentation: Presentation::Tiled,
+            floating: false,
+            float_geometry: None,
             mapped: false,
         });
         self.next_window_id += 1;
@@ -432,8 +436,10 @@ impl Desktop {
             entry.mapped = false;
             entry.presentation = Presentation::Tiled;
             entry.tiled_geometry = Rectangle::default();
+            entry.floating = false;
+            entry.float_geometry = None;
             toplevel.with_pending_state(|pending| {
-                Presentation::Tiled.apply(pending);
+                Presentation::Tiled.apply(pending, false);
                 pending.size = None;
             });
             toplevel.reset_initial_configure_sent();
@@ -528,7 +534,7 @@ impl Desktop {
             }
         }
         surface.with_pending_state(|pending| {
-            presentation.apply(pending);
+            presentation.apply(pending, self.windows[index].floating);
             if presentation == Presentation::Fullscreen {
                 pending.fullscreen_output = output
                     .as_ref()
@@ -582,6 +588,125 @@ impl Desktop {
         self.relayout();
     }
 
+    fn focused_window_index(&self) -> Option<usize> {
+        let focused = self.focused()?;
+        self.windows
+            .iter()
+            .position(|entry| &entry.window == focused)
+    }
+
+    pub(crate) fn toggle_floating(&mut self) {
+        let Some(index) = self.focused_window_index() else {
+            return;
+        };
+        if self.windows[index].floating && self.windows[index].presentation == Presentation::Tiled {
+            self.windows[index].floating = false;
+        } else if !self.make_floating(index, true) {
+            return;
+        }
+        self.relayout();
+    }
+
+    fn make_floating(&mut self, index: usize, center: bool) -> bool {
+        let entry = &self.windows[index];
+        let Some(output) = self
+            .space
+            .outputs()
+            .find(|output| entry.output_name.as_deref() == Some(output.name().as_str()))
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(bounds) = self.space.output_geometry(&output) else {
+            return false;
+        };
+        let work = self.layers.arrange(&output, bounds);
+        let entry = &mut self.windows[index];
+        let previous = entry.float_geometry;
+        let fallback = if entry.tiled_geometry.size.w > 0 {
+            entry.tiled_geometry
+        } else {
+            entry.geometry
+        };
+        let mut geometry = previous.unwrap_or(fallback);
+        let mut recenter = center && previous.is_none();
+        if center {
+            let limit_w = work
+                .size
+                .w
+                .saturating_sub(self.config.layout.gap_outer_horizontal)
+                .max(1);
+            let limit_h = work
+                .size
+                .h
+                .saturating_sub(self.config.layout.gap_outer_vertical)
+                .max(1);
+            if geometry.size.w >= limit_w {
+                geometry.size.w = (work.size.w.saturating_mul(9) / 10).max(1);
+                recenter = true;
+            }
+            if geometry.size.h >= limit_h {
+                geometry.size.h = (work.size.h.saturating_mul(9) / 10).max(1);
+                recenter = true;
+            }
+        }
+        if let Some(toplevel) = entry.window.toplevel() {
+            geometry.size = requested_size(toplevel, geometry.size);
+        }
+        if recenter {
+            geometry.loc = work.loc
+                + Point::from((
+                    (work.size.w.saturating_sub(geometry.size.w)) / 2,
+                    (work.size.h.saturating_sub(geometry.size.h)) / 2,
+                ));
+        }
+        entry.floating = true;
+        entry.presentation = Presentation::Tiled;
+        entry.float_geometry = Some(constrain_floating_location(geometry, work));
+        true
+    }
+
+    pub(crate) fn move_focused(&mut self, x: AxisChange, y: AxisChange) {
+        let Some(index) = self.focused_window_index() else {
+            return;
+        };
+        if self.windows[index].presentation == Presentation::Fullscreen {
+            return;
+        }
+        if (!self.windows[index].floating
+            || self.windows[index].presentation != Presentation::Tiled)
+            && !self.make_floating(index, true)
+        {
+            return;
+        }
+        if let Some(geometry) = &mut self.windows[index].float_geometry {
+            geometry.loc = (x.apply(geometry.loc.x), y.apply(geometry.loc.y)).into();
+            self.relayout();
+        }
+    }
+
+    pub(crate) fn resize_focused(&mut self, width: AxisChange, height: AxisChange) {
+        let Some(index) = self.focused_window_index() else {
+            return;
+        };
+        let entry = &mut self.windows[index];
+        if entry.presentation != Presentation::Tiled {
+            return;
+        }
+        if entry.floating
+            && let Some(geometry) = &mut entry.float_geometry
+            && let Some(toplevel) = entry.window.toplevel()
+        {
+            geometry.size = requested_size(
+                toplevel,
+                (width.apply(geometry.size.w), height.apply(geometry.size.h)).into(),
+            );
+            self.relayout();
+        } else {
+            self.resize_focused_step(width.delta(), height.delta());
+        }
+    }
+
     pub(crate) fn active_output_name(&self) -> Option<String> {
         self.output_states
             .active_name()
@@ -627,7 +752,14 @@ impl Desktop {
                     && entry.output_name.as_deref() == Some(output)
                     && view.intersects(entry.tags)
             })
-            .max_by_key(|entry| (entry.presentation, focused == Some(&entry.window)))
+            .max_by_key(|entry| {
+                (
+                    entry.presentation == Presentation::Fullscreen,
+                    focused == Some(&entry.window),
+                    entry.floating,
+                    entry.presentation,
+                )
+            })
     }
 
     pub(crate) fn fullscreen_window(&self, output: &Output) -> Option<&Window> {
@@ -778,12 +910,13 @@ impl Desktop {
                         entry.window.clone(),
                         local_rect,
                         entry.presentation,
+                        entry.floating,
                     )
                 })
                 .collect();
             let visible: Vec<_> = visible_entries
                 .iter()
-                .map(|(_, window, _, _)| window.clone())
+                .map(|(_, window, _, _, _)| window.clone())
                 .collect();
 
             let mut layout_config = self.config.layout.clone();
@@ -794,31 +927,31 @@ impl Desktop {
                 layout == Layout::Dwindle || scroller_orientation(layout).is_some();
             let tiled_entries: Vec<_> = visible_entries
                 .iter()
-                .filter(|(_, _, _, presentation)| {
-                    has_stateful_layout || *presentation == Presentation::Tiled
+                .filter(|(_, _, _, presentation, floating)| {
+                    !*floating && (has_stateful_layout || *presentation == Presentation::Tiled)
                 })
                 .collect();
             let vis_pairs: Vec<(u64, Rectangle<i32, Logical>)> = tiled_entries
                 .iter()
-                .map(|&&(id, _, rect, _)| (id, rect))
+                .map(|&&(id, _, rect, _, _)| (id, rect))
                 .collect();
             let focus_id = state_focus.as_ref().and_then(|win| {
                 tiled_entries
                     .iter()
-                    .find(|(_, window, _, _)| window == win)
-                    .map(|(id, _, _, _)| *id)
+                    .find(|(_, window, _, _, _)| window == win)
+                    .map(|(id, _, _, _, _)| *id)
             });
             let prev_id = state_prev_focus.as_ref().and_then(|win| {
                 visible_entries
                     .iter()
-                    .find(|(_, window, _, _)| window == win)
-                    .map(|(id, _, _, _)| *id)
+                    .find(|(_, window, _, _, _)| window == win)
+                    .map(|(id, _, _, _, _)| *id)
             });
 
             let assigned_rects: Vec<(u64, Rectangle<i32, Logical>)> = if layout == Layout::Dwindle {
                 let eff = compute_effective_area(
                     bounds.size,
-                    visible_entries.len(),
+                    tiled_entries.len(),
                     &layout_config,
                     false,
                     false,
@@ -861,9 +994,9 @@ impl Desktop {
                     scroll_defaults,
                 )
             } else {
-                visible_entries
+                tiled_entries
                     .iter()
-                    .map(|(id, _, _, _)| *id)
+                    .map(|(id, _, _, _, _)| *id)
                     .zip(layout.arrange_with_config(
                         bounds.size,
                         tiled_entries.len(),
@@ -885,11 +1018,29 @@ impl Desktop {
                 entry.geometry = entry
                     .presentation
                     .geometry(output_bounds, bounds, layout, &layout_config)
-                    .unwrap_or(entry.tiled_geometry);
+                    .unwrap_or_else(|| {
+                        entry
+                            .float_geometry
+                            .filter(|_| entry.floating)
+                            .map_or(entry.tiled_geometry, |geometry| {
+                                constrain_floating_location(geometry, bounds)
+                            })
+                    });
+                if entry.floating && entry.presentation == Presentation::Tiled {
+                    entry.float_geometry = Some(entry.geometry);
+                }
+                entry
+                    .window
+                    .override_z_index(match (entry.presentation, entry.floating) {
+                        (Presentation::Fullscreen, _) => 3,
+                        (Presentation::Maximized, _) => 1,
+                        (Presentation::Tiled, true) => 2,
+                        (Presentation::Tiled, false) => 0,
+                    });
                 if let Some(toplevel) = entry.window.toplevel() {
                     toplevel.with_pending_state(|pending| {
                         pending.size = Some(entry.geometry.size);
-                        entry.presentation.apply(pending);
+                        entry.presentation.apply(pending, entry.floating);
                     });
                 }
                 let position = if entry.presentation == Presentation::Fullscreen {
