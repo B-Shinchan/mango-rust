@@ -72,7 +72,7 @@ impl Desktop {
             Some(Shortcut::ShowTag(tag)) => self.set_view(tag),
             Some(Shortcut::ToggleView(tag)) => self.toggle_view(tag),
             Some(Shortcut::Retag(tag, toggle)) => self.retag_focused(tag, toggle),
-            Some(Shortcut::FocusNext) => self.cycle_focus(),
+            Some(Shortcut::FocusNext) => self.cycle_focus(false),
             Some(Shortcut::Close) => self.close_focused(),
             Some(Shortcut::Layout(layout)) => self.set_layout(layout),
             None => return,

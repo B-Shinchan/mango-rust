@@ -29,8 +29,22 @@ Replace `foot` with an installed native Wayland application. Omit `-- foot` to s
 
 Run `cargo test --locked` to check layout geometry and tag selection. GitHub Actions also runs Clippy and starts a native Wayland client in the nested compositor using Xvfb and Mesa software rendering.
 
+## Control the nested compositor
+
+The Rust build includes `mmsg`. It uses the same socket variable and line protocol as Mango's original command client. For clients launched via `mango-rust -- PROGRAM`, the compositor sets `MANGO_INSTANCE_SIGNATURE`. From another terminal, export the socket path printed at startup before invoking `mmsg`.
+
+```sh
+target/debug/mmsg get all-monitors
+target/debug/mmsg get all-clients
+target/debug/mmsg watch tags MANGO-NESTED-1
+target/debug/mmsg dispatch view,2
+target/debug/mmsg dispatch setlayout,monocle
+```
+
+The nested server implements version, pointer, monitor, tag, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `tag`, `toggletag`, `setlayout`, `focusstack`, and `killclient`. Window queries report the nested compositor's client fields, and the full upstream IPC schema and dispatcher still need to be ported.
+
 ## Port status
 
-The next desktop-session work includes DRM/KMS and libinput, multiple outputs, XWayland, and layer shell for panels. Mango configuration and reload, IPC and its companion tools, scratchpads, the remaining layouts, and visual effects still need to be ported. Hardware and desktop-login testing are required before this can serve as a NixOS session.
+The next desktop-session work includes DRM/KMS and libinput, multiple outputs, XWayland, and layer shell for panels. Mango configuration and reload, the remaining IPC commands, `mangonag`, scratchpads, additional layouts, and visual effects still need to be ported. Hardware and desktop-login testing are required before this can serve as a NixOS session.
 
 The C implementation is available on [Mango's original branch](https://github.com/B-Shinchan/mango-rust/tree/main). The project carries Mango's GPL-3.0-or-later license. The nested server draws on Smithay's Smallvil example, whose [MIT notice](rust/LICENSE-SMALLVIL) is included.

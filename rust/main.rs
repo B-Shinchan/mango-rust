@@ -1,5 +1,6 @@
 mod desktop;
 mod input;
+mod ipc;
 mod layout;
 mod nested;
 mod protocols;

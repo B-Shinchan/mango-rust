@@ -11,6 +11,16 @@ pub(crate) enum Layout {
 }
 
 impl Layout {
+    pub(crate) const SUPPORTED: [Self; 2] = [Self::Tile, Self::Monocle];
+
+    // Indices come from Mango's layout table and stay stable as layouts are ported.
+    pub(crate) fn ipc_fields(self) -> (usize, &'static str, &'static str) {
+        match self {
+            Self::Tile => (0, "T", "tile"),
+            Self::Monocle => (3, "M", "monocle"),
+        }
+    }
+
     pub(crate) fn arrange(
         self,
         size: Size<i32, Logical>,

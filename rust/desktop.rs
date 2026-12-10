@@ -7,7 +7,7 @@ use smithay::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
     },
-    utils::{Logical, Point, SERIAL_COUNTER},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
         compositor::CompositorState,
         output::OutputManagerState,
@@ -22,9 +22,11 @@ use crate::{
     tags::{TAG_COUNT, TagSet},
 };
 
-struct ClientWindow {
-    window: Window,
-    tags: TagSet,
+pub(crate) struct ClientWindow {
+    pub(crate) id: u64,
+    pub(crate) window: Window,
+    pub(crate) tags: TagSet,
+    pub(crate) geometry: Rectangle<i32, Logical>,
     mapped: bool,
 }
 
@@ -41,6 +43,7 @@ pub(crate) struct Desktop {
     pub(crate) popups: PopupManager,
     pub(crate) shortcuts: HashSet<Keycode>,
     windows: Vec<ClientWindow>,
+    next_window_id: u64,
     layouts: [Layout; TAG_COUNT],
     focus_by_tag: [Option<Window>; TAG_COUNT],
     view: TagSet,
@@ -69,6 +72,7 @@ impl Desktop {
             seat_state,
             shortcuts: HashSet::new(),
             windows: Vec::new(),
+            next_window_id: 1,
             layouts: [Layout::default(); TAG_COUNT],
             focus_by_tag: std::array::from_fn(|_| None),
             view: TagSet::FIRST,
@@ -77,10 +81,13 @@ impl Desktop {
 
     pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
         self.windows.push(ClientWindow {
+            id: self.next_window_id,
             window: Window::new_wayland_window(surface),
             tags: self.view,
+            geometry: Rectangle::default(),
             mapped: false,
         });
+        self.next_window_id += 1;
     }
 
     pub(crate) fn update_window(&mut self, root: &WlSurface, root_commit: bool, buffered: bool) {
@@ -150,6 +157,22 @@ impl Desktop {
             .map(|entry| &entry.window)
     }
 
+    pub(crate) fn mapped_windows(&self) -> impl Iterator<Item = &ClientWindow> {
+        self.windows.iter().filter(|entry| entry.mapped)
+    }
+
+    pub(crate) fn focused(&self) -> Option<&Window> {
+        self.focus_by_tag[self.view.first()].as_ref()
+    }
+
+    pub(crate) fn view(&self) -> TagSet {
+        self.view
+    }
+
+    pub(crate) fn layout(&self, index: usize) -> Layout {
+        self.layouts[index]
+    }
+
     pub(crate) fn relayout(&mut self) {
         let Some(bounds) = self
             .space
@@ -176,11 +199,13 @@ impl Desktop {
             }
         }
         let layout = self.layouts[self.view.first()];
-        for (window, tile) in visible
-            .iter()
+        for (entry, tile) in self
+            .windows
+            .iter_mut()
+            .filter(|entry| entry.mapped && self.view.intersects(entry.tags))
             .zip(layout.arrange(bounds.size, visible.len()))
         {
-            if let Some(toplevel) = window.toplevel() {
+            if let Some(toplevel) = entry.window.toplevel() {
                 toplevel.with_pending_state(|state| {
                     state.size = Some(tile.size);
                     state.states.set(xdg_toplevel::State::TiledLeft);
@@ -189,8 +214,9 @@ impl Desktop {
                     state.states.set(xdg_toplevel::State::TiledBottom);
                 });
             }
+            entry.geometry = Rectangle::new(tile.loc + bounds.loc, tile.size);
             self.space
-                .map_element(window.clone(), tile.loc + bounds.loc, false);
+                .map_element(entry.window.clone(), entry.geometry.loc, false);
         }
 
         let focus = self.focus_by_tag[self.view.first()]
@@ -221,15 +247,22 @@ impl Desktop {
         self.focus_by_tag[self.view.first()] = focus;
     }
 
-    pub(crate) fn cycle_focus(&mut self) {
+    pub(crate) fn cycle_focus(&mut self, backwards: bool) {
         let windows: Vec<_> = self.visible().cloned().collect();
         let current = self.focus_by_tag[self.view.first()]
             .as_ref()
             .and_then(|focus| windows.iter().position(|window| window == focus));
-        if let Some(first) = windows.first() {
-            let next = current
+        let next = if backwards {
+            current
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| windows.get(index))
+                .or_else(|| windows.last())
+        } else {
+            current
                 .and_then(|index| windows.get(index + 1))
-                .unwrap_or(first);
+                .or_else(|| windows.first())
+        };
+        if let Some(next) = next {
             self.focus(Some(next.clone()));
         }
     }

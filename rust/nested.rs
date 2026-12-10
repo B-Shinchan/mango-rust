@@ -26,13 +26,14 @@ use smithay::{
     wayland::socket::ListeningSocketSource,
 };
 
-use crate::{desktop::Desktop, protocols::ClientState};
+use crate::{desktop::Desktop, ipc, protocols::ClientState};
 
 #[derive(Default)]
-struct Ready {
+pub(crate) struct Ready {
     clients: Vec<UnixStream>,
     wayland: bool,
     host: Vec<WinitEvent>,
+    pub(crate) ipc: ipc::Events,
 }
 
 pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
@@ -79,11 +80,13 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
         },
     )?;
     handle.insert_source(host, |event, _, ready| ready.host.push(event))?;
+    let mut ipc = ipc::Server::bind(&handle)?;
 
     if let Some((program, args)) = command.split_first() {
         let mut child = Command::new(program)
             .args(args)
             .env("WAYLAND_DISPLAY", &socket_name)
+            .env("MANGO_INSTANCE_SIGNATURE", ipc.path())
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
             .spawn()
@@ -95,6 +98,7 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
         });
     }
     println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
+    println!("MANGO_INSTANCE_SIGNATURE={}", ipc.path().display());
     io::stdout().flush()?;
     backend.window().request_redraw();
 
@@ -141,6 +145,10 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
                 _ => {}
             }
         }
+        if ipc.process(&mut ready.ipc, &mut desktop, &handle) {
+            backend.window().request_redraw();
+        }
+        ipc.publish(&desktop, &handle);
         display.flush_clients()?;
     }
 }

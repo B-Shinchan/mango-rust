@@ -1,0 +1,301 @@
+use serde_json::{Value, json};
+use smithay::{
+    output::Output,
+    reexports::wayland_server::Resource,
+    utils::Transform,
+    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
+};
+
+use crate::{
+    desktop::{ClientWindow, Desktop},
+    layout::Layout,
+    tags::{TAG_COUNT, TagSet},
+};
+
+pub(super) enum Request {
+    Get(Query),
+    Watch(Query),
+    Dispatch(Action),
+}
+
+pub(super) enum Query {
+    Version,
+    Cursor,
+    Keymode,
+    Layouts,
+    Monitor(String),
+    Monitors,
+    Tag(String, usize),
+    Tags(String),
+    AllTags,
+    Client(u64),
+    Clients,
+    Focused,
+}
+
+pub(super) enum Action {
+    View(TagSet, bool),
+    Retag(TagSet, bool),
+    Layout(Layout),
+    FocusStack(bool),
+    Close,
+}
+
+impl Request {
+    pub(super) fn parse(line: &str) -> Result<Self, &'static str> {
+        let tokens: Vec<_> = line
+            .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+            .filter(|token| !token.is_empty())
+            .collect();
+        match tokens.as_slice() {
+            ["get", args @ ..] => Query::parse(args).map(Self::Get),
+            ["watch", args @ ..] => {
+                let query = Query::parse(args)?;
+                match query {
+                    Query::Keymode
+                    | Query::Monitor(_)
+                    | Query::Monitors
+                    | Query::Tags(_)
+                    | Query::AllTags
+                    | Query::Client(_)
+                    | Query::Clients
+                    | Query::Focused => Ok(Self::Watch(query)),
+                    _ => Err("unknown command"),
+                }
+            }
+            ["dispatch", args @ ..] => Action::parse(args).map(Self::Dispatch),
+            _ => Err("unknown command"),
+        }
+    }
+}
+
+impl Query {
+    fn parse(tokens: &[&str]) -> Result<Self, &'static str> {
+        Ok(match tokens {
+            ["version"] => Self::Version,
+            ["cursorpos"] => Self::Cursor,
+            ["keymode"] => Self::Keymode,
+            ["layouts"] => Self::Layouts,
+            ["monitor", name] => Self::Monitor((*name).to_owned()),
+            ["all-monitors"] => Self::Monitors,
+            ["tag", name, index] => {
+                let index = index.parse().map_err(|_| "invalid monitor or tag index")?;
+                Self::Tag((*name).to_owned(), index)
+            }
+            ["tags", name] => Self::Tags((*name).to_owned()),
+            ["all-tags"] => Self::AllTags,
+            ["client", id] => Self::Client(id.parse().map_err(|_| "client not found")?),
+            ["all-clients"] => Self::Clients,
+            ["focusing-client"] => Self::Focused,
+            _ => return Err("unknown command"),
+        })
+    }
+
+    pub(super) fn read(&self, desktop: &Desktop) -> Value {
+        match self {
+            Self::Version => json!({ "version": env!("CARGO_PKG_VERSION") }),
+            Self::Keymode => json!({ "keymode": "default" }),
+            Self::Cursor => {
+                let Some(pointer) = desktop.seat.get_pointer() else {
+                    return json!({ "x": 0, "y": 0, "monitor": null });
+                };
+                let point = pointer.current_location();
+                let monitor = desktop.space.output_under(point).next().map(Output::name);
+                json!({ "x": point.x, "y": point.y, "monitor": monitor })
+            }
+            Self::Layouts => {
+                let layouts = Layout::SUPPORTED.map(|layout| {
+                    let (_, symbol, name) = layout.ipc_fields();
+                    json!({ "symbol": symbol, "name": name })
+                });
+                json!({ "layouts": layouts })
+            }
+            Self::Monitor(name) => named_output(desktop, name)
+                .map_or_else(|| error("monitor not found"), |output| {
+                    monitor(desktop, output)
+                }),
+            Self::Monitors => {
+                let monitors = desktop.space.outputs().map(|o| monitor(desktop, o)).collect::<Vec<_>>();
+                json!({ "monitors": monitors })
+            }
+            Self::Tag(name, number) => {
+                if named_output(desktop, name).is_none() || !(1..=TAG_COUNT).contains(number) {
+                    return error("invalid monitor or tag index");
+                }
+                let tag = TagSet::single(number - 1);
+                json!({
+                    "monitor": name, "tag_index": number,
+                    "is_active": desktop.view().intersects(tag),
+                    "is_urgent": false, "client_count": client_count(desktop, tag),
+                    "focused_client": focused_client(desktop)
+                        .is_some_and(|entry| entry.tags.intersects(tag)),
+                })
+            }
+            Self::Tags(name) => {
+                if named_output(desktop, name).is_none() {
+                    return error("monitor not found");
+                }
+                json!({ "monitor": name, "tags": tags(desktop), "active_tags": active_tags(desktop) })
+            }
+            Self::AllTags => {
+                let monitors = desktop.space.outputs().map(|output| {
+                    json!({ "monitor": output.name(), "tags": tags(desktop) })
+                }).collect::<Vec<_>>();
+                json!({ "all_tags": monitors })
+            }
+            Self::Client(id) => desktop.mapped_windows().find(|entry| entry.id == *id)
+                .map_or_else(|| error("client not found"), |entry| client(desktop, entry)),
+            Self::Clients => {
+                let clients = desktop.mapped_windows().map(|entry| client(desktop, entry)).collect::<Vec<_>>();
+                json!({ "clients": clients })
+            }
+            Self::Focused => focused_client(desktop)
+                .map_or_else(|| error("no focused client"), |entry| client(desktop, entry)),
+        }
+    }
+
+    pub(super) fn watch(&self, desktop: &Desktop) -> Value {
+        if matches!(self, Self::Focused) && desktop.focused().is_none() {
+            json!({ "id": null, "title": null, "appid": null })
+        } else {
+            self.read(desktop)
+        }
+    }
+}
+
+impl Action {
+    fn parse(tokens: &[&str]) -> Result<Self, &'static str> {
+        Ok(match tokens {
+            ["view" | "toggleview" | "tag" | "toggletag", tags] => {
+                let tags = TagSet::parse(tags).ok_or("invalid tags")?;
+                match tokens[0] {
+                    "view" => Self::View(tags, false),
+                    "toggleview" => Self::View(tags, true),
+                    "tag" => Self::Retag(tags, false),
+                    _ => Self::Retag(tags, true),
+                }
+            }
+            ["setlayout", name] => Self::Layout(
+                Layout::SUPPORTED.into_iter().find(|layout| layout.ipc_fields().2 == *name)
+                    .ok_or("unsupported layout")?,
+            ),
+            ["focusstack", direction] => Self::FocusStack(!direction.eq_ignore_ascii_case("next")),
+            ["focusstack"] => Self::FocusStack(true),
+            ["killclient"] => Self::Close,
+            _ => return Err("unknown function"),
+        })
+    }
+
+    pub(super) fn apply(self, desktop: &mut Desktop) -> Value {
+        match self {
+            Self::View(tags, false) => desktop.set_view(tags),
+            Self::View(tags, true) => desktop.toggle_view(tags),
+            Self::Retag(tags, toggle) => desktop.retag_focused(tags, toggle),
+            Self::Layout(layout) => desktop.set_layout(layout),
+            Self::FocusStack(backwards) => desktop.cycle_focus(backwards),
+            Self::Close => desktop.close_focused(),
+        }
+        json!({ "success": true })
+    }
+}
+
+fn error(message: &str) -> Value {
+    json!({ "error": message })
+}
+
+fn named_output<'a>(desktop: &'a Desktop, name: &str) -> Option<&'a Output> {
+    desktop.space.outputs().find(|output| output.name() == name)
+}
+
+fn client_count(desktop: &Desktop, tags: TagSet) -> usize {
+    desktop.mapped_windows().filter(|entry| entry.tags.intersects(tags)).count()
+}
+
+fn focused_client(desktop: &Desktop) -> Option<&ClientWindow> {
+    let focused = desktop.focused()?;
+    desktop.mapped_windows().find(|entry| &entry.window == focused)
+}
+
+fn tags(desktop: &Desktop) -> Vec<Value> {
+    (0..TAG_COUNT).map(|index| {
+        let tag = TagSet::single(index);
+        json!({
+            "index": index + 1,
+            "is_active": desktop.view().intersects(tag),
+            "is_urgent": false,
+            "layout": desktop.layout(index).ipc_fields().1,
+            "client_count": client_count(desktop, tag),
+        })
+    }).collect()
+}
+
+fn active_tags(desktop: &Desktop) -> Vec<usize> {
+    desktop.view().numbers().collect()
+}
+
+fn monitor(desktop: &Desktop, output: &Output) -> Value {
+    let geometry = desktop.space.output_geometry(output).unwrap_or_default();
+    let (layout_index, layout_symbol, _) = desktop.layout(desktop.view().first()).ipc_fields();
+    let active_client = focused_client(desktop).map_or_else(
+        || json!({ "id": null, "title": null, "appid": null }),
+        |entry| {
+            let (title, appid) = window_names(entry);
+            json!({ "id": entry.id, "title": title, "appid": appid })
+        },
+    );
+    let transform = match output.current_transform() {
+        Transform::Normal => "normal",
+        Transform::_90 => "90",
+        Transform::_180 => "180",
+        Transform::_270 => "270",
+        Transform::Flipped => "flipped",
+        Transform::Flipped90 => "flipped-90",
+        Transform::Flipped180 => "flipped-180",
+        Transform::Flipped270 => "flipped-270",
+    };
+    json!({
+        "name": output.name(), "active": true, "is_hdr": false, "is_vrr": false,
+        "x": geometry.loc.x, "y": geometry.loc.y,
+        "width": geometry.size.w, "height": geometry.size.h,
+        "scale": output.current_scale().fractional_scale(), "transform": transform,
+        "layout_index": layout_index, "layout_symbol": layout_symbol,
+        "last_open_surface": "", "tag_num": TAG_COUNT, "hide_clients": 0,
+        "tags": tags(desktop), "active_tags": active_tags(desktop),
+        "active_client": active_client, "keymode": "default",
+    })
+}
+
+fn window_names(entry: &ClientWindow) -> (String, String) {
+    let Some(toplevel) = entry.window.toplevel() else {
+        return (String::new(), String::new());
+    };
+    with_states(toplevel.wl_surface(), |data| {
+        let metadata = data.data_map.get::<XdgToplevelSurfaceData>()
+            .and_then(|metadata| metadata.lock().ok());
+        metadata.map_or_else(
+            || (String::new(), String::new()),
+            |metadata| {
+                (metadata.title.clone().unwrap_or_default(), metadata.app_id.clone().unwrap_or_default())
+            },
+        )
+    })
+}
+
+fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
+    let (title, appid) = window_names(entry);
+    let pid = entry.window.toplevel()
+        .and_then(|toplevel| toplevel.wl_surface().client())
+        .and_then(|client| client.get_credentials(&desktop.display).ok())
+        .map_or(0, |credentials| credentials.pid);
+    let geometry = entry.geometry;
+    json!({
+        "id": entry.id, "pid": pid, "title": title, "appid": appid,
+        "monitor": desktop.space.outputs().next().map(Output::name),
+        "tags": entry.tags.numbers().collect::<Vec<_>>(),
+        "is_xwayland": false,
+        "is_visible": desktop.view().intersects(entry.tags),
+        "is_focused": desktop.focused() == Some(&entry.window),
+        "x": geometry.loc.x, "y": geometry.loc.y,
+        "width": geometry.size.w, "height": geometry.size.h,
+    })
+}
