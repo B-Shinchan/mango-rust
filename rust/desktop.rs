@@ -32,6 +32,7 @@ use smithay::{
 };
 
 use crate::{
+    common::types::Direction,
     config::{LayoutConfig, MangoConfig, MonitorMatch},
     layer_shell::{LayerPass, LayerShell},
     layout::{
@@ -39,6 +40,7 @@ use crate::{
         dwindle::{DwindleTree, SplitDirectionMode},
         scroll::{ScrollOrientation, ScrollerState, StackDirection, TagScrollerDefaults},
     },
+    output_navigation::{MonitorTarget, direction_rank, opposite},
     tags::{TAG_COUNT, TagSet},
     window_state::{
         AxisChange, DragOperation, Presentation, Scratchpad, WindowDrag,
@@ -1481,6 +1483,174 @@ impl Desktop {
         if let Some(next) = next {
             self.focus(Some(next.clone()));
         }
+    }
+
+    pub(crate) fn focus_direction(&mut self, direction: Direction) {
+        let Some(name) = self.active_output_name() else {
+            return;
+        };
+        let Some(index) = self.focused_window_index() else {
+            return;
+        };
+        let selected = &self.windows[index];
+        let layout = self.layout_for(&name, self.view_for(&name).first());
+        if selected.presentation != Presentation::Tiled
+            && (selected.floating || scroller_orientation(layout).is_none())
+        {
+            return;
+        }
+        let view = self.view_for(&name);
+        let next = self
+            .windows
+            .iter()
+            .filter(|entry| {
+                entry.id != selected.id
+                    && entry.output_name.as_ref() == Some(&name)
+                    && entry.mapped
+                    && !entry.minimized()
+                    && view.intersects(entry.tags)
+            })
+            .filter_map(|entry| {
+                let rank = direction_rank(selected.geometry, entry.geometry, direction)?;
+                Some((rank, &entry.window))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, window)| window.clone());
+        if let Some(window) = next {
+            self.focus(Some(window));
+        }
+    }
+
+    fn target_output(&self, target: &MonitorTarget) -> Option<Output> {
+        let outputs: Vec<_> = self
+            .space
+            .outputs()
+            .filter_map(|output| {
+                self.space
+                    .output_geometry(output)
+                    .map(|bounds| (output, bounds))
+            })
+            .collect();
+        if let MonitorTarget::Match(spec) = target {
+            return outputs
+                .into_iter()
+                .find(|(output, _)| spec.matches(output, None))
+                .map(|(output, _)| output.clone());
+        }
+        let active = self.active_output_name()?;
+        let index = outputs
+            .iter()
+            .position(|(output, _)| output.name() == active)?;
+        let source = outputs[index].1;
+        match target {
+            MonitorTarget::Cycle { backwards } => {
+                let step = if *backwards { outputs.len() - 1 } else { 1 };
+                Some(outputs[(index + step) % outputs.len()].0.clone())
+            }
+            MonitorTarget::Direction(direction) => {
+                let other = outputs.iter().filter(|(output, _)| output.name() != active);
+                let next = other
+                    .clone()
+                    .filter_map(|(output, bounds)| {
+                        direction_rank(source, *bounds, *direction).map(|rank| (output, rank))
+                    })
+                    .min_by_key(|(_, rank)| *rank)
+                    .or_else(|| {
+                        other
+                            .filter_map(|(output, bounds)| {
+                                direction_rank(source, *bounds, opposite(*direction))
+                                    .map(|rank| (output, rank))
+                            })
+                            .max_by_key(|(_, (_, distance, cross))| {
+                                (*distance, std::cmp::Reverse(*cross))
+                            })
+                    });
+                next.map(|(output, _)| (*output).clone())
+            }
+            MonitorTarget::Match(_) => unreachable!("handled above"),
+        }
+    }
+
+    pub(crate) fn focus_monitor(&mut self, target: &MonitorTarget) {
+        if let Some(output) = self.target_output(target) {
+            self.output_states.set_active(output.name());
+            self.arrange_windows(false);
+        }
+    }
+
+    pub(crate) fn send_to_monitor(&mut self, target: &MonitorTarget, keep_tags: bool) {
+        let Some(index) = self.focused_window_index() else {
+            return;
+        };
+        let Some(output) = self.target_output(target) else {
+            return;
+        };
+        let destination = output.name();
+        let entry = &self.windows[index];
+        if entry.output_name.as_ref() == Some(&destination) {
+            return;
+        }
+        let old_bounds = self
+            .space
+            .outputs()
+            .find(|output| entry.output_name.as_deref() == Some(output.name().as_str()))
+            .and_then(|output| self.space.output_geometry(output));
+        let destination_bounds = self.space.output_geometry(&output);
+        let tags = if keep_tags {
+            entry.tags
+        } else {
+            self.view_for(&destination)
+        };
+        let entry = &mut self.windows[index];
+        if let (Some(old), Some(new), Some(geometry)) =
+            (old_bounds, destination_bounds, &mut entry.float_geometry)
+        {
+            geometry.loc = new.loc + (geometry.loc - old.loc);
+        }
+        if entry.presentation == Presentation::Fullscreen
+            && let Some(toplevel) = entry.window.toplevel()
+        {
+            toplevel.with_pending_state(|pending| {
+                pending.fullscreen_output = toplevel
+                    .wl_surface()
+                    .client()
+                    .and_then(|client| output.client_outputs(&client).next());
+            });
+        }
+        self.output_states.forget_focus(&entry.window);
+        self.output_states
+            .remove_client_layout_states(entry.id, &self.config.layout);
+        entry.output_name = Some(destination.clone());
+        entry.tags = tags;
+        entry.tiled_geometry = Rectangle::default();
+        let state = self.output_states.state_for_mut(Some(&destination));
+        if !state.view.intersects(tags) {
+            state.view = TagSet::single(tags.first());
+        }
+        state.set_focus(state.view.first(), Some(entry.window.clone()));
+        self.output_states.set_active(destination);
+        self.arrange_windows(false);
+    }
+
+    pub(crate) fn set_master_factor(&mut self, adjustment: f32) {
+        let state = self.active_state_mut();
+        let factor = &mut state.master_factors[state.view.first()];
+        let new = if adjustment < 1.0 {
+            *factor + adjustment
+        } else {
+            adjustment - 1.0
+        };
+        if (0.1..=0.9).contains(&new) {
+            *factor = new;
+            self.relayout();
+        }
+    }
+
+    pub(crate) fn change_master_count(&mut self, adjustment: i32) {
+        let state = self.active_state_mut();
+        let count = &mut state.master_counts[state.view.first()];
+        *count = count.saturating_add_signed(adjustment as isize);
+        self.relayout();
     }
 
     pub(crate) fn close_focused(&self) {

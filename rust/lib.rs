@@ -10,6 +10,7 @@ pub mod ipc;
 mod layer_shell;
 pub mod layout;
 pub mod nested;
+mod output_navigation;
 pub mod protocols;
 pub mod tags;
 mod window_state;

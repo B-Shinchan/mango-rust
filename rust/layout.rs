@@ -117,7 +117,7 @@ impl Layout {
         let inner_main = eff.inner_main;
         let inner_cross = eff.inner_cross;
         let mfact = config.default_master_factor.clamp(0.1, 0.9);
-        let nmaster = config.default_master_count.max(1);
+        let nmaster = config.default_master_count;
 
         let mut tiles = match self {
             Self::Scroller | Self::VerticalScroller => unreachable!("handled above"),
@@ -272,8 +272,8 @@ fn tile(
     nmaster: usize,
 ) -> Vec<Rectangle<i32, Logical>> {
     let master_num = count.min(nmaster);
-    if count <= nmaster {
-        return stack_rows(area, master_num, inner_cross).collect();
+    if nmaster == 0 || count <= nmaster {
+        return stack_rows(area, count, inner_cross).collect();
     }
 
     let mut tiles = Vec::with_capacity(count);
@@ -340,7 +340,11 @@ fn center_tile(
 
     let gap = inner_gap(area.size.w, 3, inner_main);
     let master_width = (f64::from(area.size.w - gap) * f64::from(mfact)) as i32;
-    let master_width = master_width.clamp(1, (area.size.w - 2 * gap - 2).max(1));
+    let master_width = if nmaster == 0 {
+        0
+    } else {
+        master_width.clamp(1, (area.size.w - 2 * gap - 2).max(1))
+    };
     let side_width = (area.size.w - master_width) / 2 - gap;
     let master_x = area.loc.x + side_width + gap;
     let master = Rectangle::new(
@@ -394,6 +398,14 @@ fn deck(
 ) -> Vec<Rectangle<i32, Logical>> {
     if area.size.w == 1 {
         return vec![area; count];
+    }
+    if nmaster == 0 {
+        let gap = inner_main.clamp(0, area.size.w - 1);
+        let stack = Rectangle::new(
+            (area.loc.x + gap, area.loc.y).into(),
+            (area.size.w - gap, area.size.h).into(),
+        );
+        return vec![stack; count];
     }
     let master_num = count.min(nmaster);
     if count <= nmaster {

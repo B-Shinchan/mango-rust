@@ -7,8 +7,10 @@ use smithay::{
 };
 
 use crate::{
+    common::types::Direction,
     desktop::{ClientWindow, Desktop},
     layout::{Layout, dwindle::SplitDirectionMode, scroll::StackDirection},
+    output_navigation::{MonitorTarget, cardinal_direction},
     tags::{TAG_COUNT, TagSet},
     window_state::{AxisChange, Presentation},
 };
@@ -46,6 +48,11 @@ pub(super) enum Action {
     Minimize,
     RestoreMinimized,
     ToggleScratchpad,
+    FocusDirection(Direction),
+    FocusMonitor(MonitorTarget),
+    SendToMonitor(MonitorTarget, bool),
+    MasterFactor(f32),
+    MasterCount(i32),
     SetProportion(f32),
     SwitchProportionPreset,
     ScrollerStack(StackDirection),
@@ -57,6 +64,20 @@ pub(super) enum Action {
 
 impl Request {
     pub(super) fn parse(line: &str) -> Result<Self, &'static str> {
+        if let Some((verb, arguments)) = line
+            .strip_prefix("dispatch ")
+            .and_then(|command| command.split_once(','))
+            && matches!(verb.trim(), "focusmon" | "tagmon")
+        {
+            let mut fields = vec![verb.trim()];
+            fields.extend(
+                arguments
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|field| !field.is_empty()),
+            );
+            return Action::parse(&fields).map(Self::Dispatch);
+        }
         let tokens: Vec<_> = line
             .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
             .filter(|token| !token.is_empty())
@@ -236,6 +257,20 @@ impl Action {
             ["minimized"] => Self::Minimize,
             ["restore_minimized"] => Self::RestoreMinimized,
             ["toggle_scratchpad"] => Self::ToggleScratchpad,
+            ["focusdir", direction] => Self::FocusDirection(
+                cardinal_direction(direction).ok_or("invalid focus direction")?,
+            ),
+            ["focusmon", target] => Self::FocusMonitor(MonitorTarget::parse(target)?),
+            ["tagmon", target] | ["tagmon", target, "0"] => {
+                Self::SendToMonitor(MonitorTarget::parse(target)?, false)
+            }
+            ["tagmon", target, "1"] => Self::SendToMonitor(MonitorTarget::parse(target)?, true),
+            ["setmfact", adjustment] => {
+                Self::MasterFactor(adjustment.parse().map_err(|_| "invalid master factor")?)
+            }
+            ["incnmaster", adjustment] => {
+                Self::MasterCount(adjustment.parse().map_err(|_| "invalid master count")?)
+            }
             ["set_proportion", proportion] => {
                 let p = proportion
                     .parse::<f32>()
@@ -277,6 +312,11 @@ impl Action {
             Self::Minimize => desktop.minimize_focused(),
             Self::RestoreMinimized => desktop.restore_minimized(),
             Self::ToggleScratchpad => desktop.toggle_scratchpad(),
+            Self::FocusDirection(direction) => desktop.focus_direction(direction),
+            Self::FocusMonitor(target) => desktop.focus_monitor(&target),
+            Self::SendToMonitor(target, keep_tags) => desktop.send_to_monitor(&target, keep_tags),
+            Self::MasterFactor(adjustment) => desktop.set_master_factor(adjustment),
+            Self::MasterCount(adjustment) => desktop.change_master_count(adjustment),
             Self::SetProportion(proportion) => desktop.set_proportion(proportion),
             Self::SwitchProportionPreset => desktop.switch_proportion_preset(),
             Self::ScrollerStack(dir) => desktop.scroller_stack(dir),

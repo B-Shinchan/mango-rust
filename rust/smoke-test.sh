@@ -225,6 +225,20 @@ try:
     else:
         raise AssertionError("Expected three mapped Wayland windows")
 
+    assert call("dispatch", "setlayout,tile") == {"success": True}
+    base_master = call("get", "all-clients")["clients"][0]
+    assert call("dispatch", "setmfact,1.65") == {"success": True}
+    assert call("get", "all-clients")["clients"][0]["width"] > base_master["width"]
+    assert call("dispatch", "setmfact,1.55") == {"success": True}
+    assert call("dispatch", "incnmaster,-1") == {"success": True}
+    stacked = call("get", "all-clients")["clients"]
+    assert len({(window["x"], window["width"]) for window in stacked}) == 1
+    assert call("dispatch", "incnmaster,1") == {"success": True}
+    assert call("dispatch", "focusdir,right") == {"success": True}
+    assert call("get", "focusing-client")["x"] > base_master["x"]
+    assert call("dispatch", "focusdir,left") == {"success": True}
+    assert call("get", "focusing-client")["id"] == base_master["id"]
+
     layouts = {
         "scroller": 1, "grid": 2, "deck": 4, "center_tile": 5, "right_tile": 6,
         "vertical_scroller": 7, "vertical_tile": 8, "vertical_grid": 9,
