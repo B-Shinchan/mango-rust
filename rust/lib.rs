@@ -1,0 +1,11 @@
+//! Core library modules for the Mango Wayland compositor port and companion tools.
+
+pub mod backend;
+pub mod cli;
+pub mod desktop;
+pub mod input;
+pub mod ipc;
+pub mod layout;
+pub mod nested;
+pub mod protocols;
+pub mod tags;

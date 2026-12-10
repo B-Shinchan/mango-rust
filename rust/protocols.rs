@@ -1,7 +1,10 @@
 use smithay::{
-    backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
-    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_shell,
+    backend::{
+        allocator::dmabuf::Dmabuf,
+        renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
+    },
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat,
+    delegate_shm, delegate_xdg_shell,
     desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords},
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     reexports::wayland_server::{
@@ -16,6 +19,7 @@ use smithay::{
             CompositorClientState, CompositorHandler, CompositorState, get_parent,
             is_sync_subsurface,
         },
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         output::OutputHandler,
         selection::{
             SelectionHandler,
@@ -157,7 +161,32 @@ impl SeatHandler for Desktop {
         set_data_device_focus(&self.display, seat, client);
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+    }
+}
+
+impl DmabufHandler for Desktop {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        let accepted = match &mut self.dmabuf_validator {
+            Some(validate) => validate(&dmabuf),
+            None => true,
+        };
+        if accepted {
+            let _ = notifier.successful::<Self>();
+        } else {
+            notifier.failed();
+        }
+    }
 }
 
 impl SelectionHandler for Desktop {
@@ -176,6 +205,7 @@ impl OutputHandler for Desktop {}
 
 delegate_compositor!(Desktop);
 delegate_shm!(Desktop);
+delegate_dmabuf!(Desktop);
 delegate_xdg_shell!(Desktop);
 delegate_seat!(Desktop);
 delegate_data_device!(Desktop);

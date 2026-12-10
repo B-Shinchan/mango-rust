@@ -9,17 +9,70 @@ repository = "https://github.com/B-Shinchan/mango-rust"
 publish = false
 default-run = "mango-rust"
 
+[features]
+default = ["xwayland"]
+xwayland = ["smithay/xwayland"]
+
+[lib]
+name = "mango_core"
+path = "rust/lib.rs"
+
 [[bin]]
 name = "mango-rust"
 path = "rust/main.rs"
 
 [[bin]]
+name = "mango"
+path = "rust/bin/mango.rs"
+
+[[bin]]
 name = "mmsg"
 path = "rust/mmsg.rs"
 
+[[bin]]
+name = "mangonag"
+path = "rust/mangonag.rs"
+
 [dependencies]
+bitflags = "2"
+cairo-rs = "0.20"
+calloop = { version = "0.14", features = ["signals"] }
+fancy-regex = "0.14"
+pango = "0.20"
+pangocairo = "0.20"
+rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "shm", "time"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-smithay = { version = "0.7.0", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend"] }
+smithay = { version = "0.7.0", default-features = false, features = [
+    "backend_drm",
+    "backend_gbm",
+    "backend_egl",
+    "backend_udev",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_winit",
+    "renderer_gl",
+    "renderer_pixman",
+    "renderer_multi",
+    "desktop",
+    "wayland_frontend",
+    "use_system_lib",
+] }
+smithay-client-toolkit = { version = "0.19", features = ["calloop", "xkbcommon"] }
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "server", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3", features = ["server"] }
+wayland-protocols-plasma = { version = "0.3", features = ["server"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
+wayland-server = "0.31"
+xkbcommon = { version = "0.8", features = ["wayland"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints.rust]
 unsafe_code = "forbid"

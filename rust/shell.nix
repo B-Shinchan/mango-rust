@@ -5,24 +5,53 @@ pkgs.mkShell {
     cargo
     clippy
     pkg-config
+    python3
     rustc
     rustfmt
+    wayland-utils
+    weston
+    xauth
+    xvfb-run
   ];
 
   buildInputs = with pkgs; [
+    cairo
+    dbus
+    glib
+    libdrm
+    libgbm
     libglvnd
+    libinput
     libxkbcommon
+    mesa
+    pango
+    pixman
+    seatd
+    udev
     wayland
+    wayland-protocols
+    xwayland
   ];
 
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [
+    cairo
+    dbus
+    glib
+    libdrm
+    libgbm
     libglvnd
+    libinput
     libx11
     libxcb
     libxcursor
     libxi
     libxkbcommon
     libxrandr
+    mesa
+    pango
+    pixman
+    seatd
+    udev
     wayland
   ]);
 }

@@ -17,7 +17,7 @@ use smithay::reexports::calloop::{
     Interest, LoopHandle, Mode, PostAction, RegistrationToken, generic::Generic,
 };
 
-use crate::{desktop::Desktop, nested::Ready};
+use crate::desktop::Desktop;
 use commands::{Query, Request};
 
 const MAX_CONNECTIONS: usize = 64;
@@ -30,6 +30,11 @@ pub(crate) struct Events {
     accepted: Vec<UnixStream>,
     readable: Vec<u64>,
     writable: Vec<u64>,
+}
+
+/// Loop state exposing queued IPC socket events to `calloop` callbacks.
+pub(crate) trait HasIpcEvents {
+    fn ipc_events_mut(&mut self) -> &mut Events;
 }
 
 pub(crate) struct Server {
@@ -55,7 +60,9 @@ struct Connection {
 }
 
 impl Server {
-    pub(crate) fn bind(handle: &LoopHandle<'_, Ready>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) fn bind<S: HasIpcEvents + 'static>(
+        handle: &LoopHandle<'_, S>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let runtime = env::var_os("XDG_RUNTIME_DIR")
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
         let path = Path::new(&runtime).join(format!("mango-{}.sock", std::process::id()));
@@ -69,10 +76,11 @@ impl Server {
         listener.set_nonblocking(true)?;
         handle.insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            |_, listener, ready| {
+            |_, listener, state| {
+                let events = state.ipc_events_mut();
                 for _ in 0..MAX_CONNECTIONS {
                     match listener.accept() {
-                        Ok((stream, _)) => ready.ipc.accepted.push(stream),
+                        Ok((stream, _)) => events.accepted.push(stream),
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                         Err(error) => {
@@ -91,7 +99,11 @@ impl Server {
         &self.path
     }
 
-    fn add_client(&mut self, stream: UnixStream, handle: &LoopHandle<'_, Ready>) -> io::Result<()> {
+    fn add_client<S: HasIpcEvents + 'static>(
+        &mut self,
+        stream: UnixStream,
+        handle: &LoopHandle<'_, S>,
+    ) -> io::Result<()> {
         if self.connections.len() >= MAX_CONNECTIONS {
             return Ok(());
         }
@@ -101,8 +113,8 @@ impl Server {
         let read_token = handle
             .insert_source(
                 Generic::new(stream.try_clone()?, Interest::READ, Mode::Level),
-                move |_, _, ready| {
-                    ready.ipc.readable.push(id);
+                move |_, _, state| {
+                    state.ipc_events_mut().readable.push(id);
                     Ok(PostAction::Continue)
                 },
             )
@@ -122,11 +134,11 @@ impl Server {
         Ok(())
     }
 
-    pub(crate) fn process(
+    pub(crate) fn process<S: HasIpcEvents + 'static>(
         &mut self,
         events: &mut Events,
         desktop: &mut Desktop,
-        handle: &LoopHandle<'_, Ready>,
+        handle: &LoopHandle<'_, S>,
     ) -> bool {
         if !events.accepted.is_empty() {
             self.connections.retain(|_, conn| {
@@ -196,7 +208,11 @@ impl Server {
         changed
     }
 
-    pub(crate) fn publish(&mut self, desktop: &Desktop, handle: &LoopHandle<'_, Ready>) {
+    pub(crate) fn publish<S: HasIpcEvents + 'static>(
+        &mut self,
+        desktop: &Desktop,
+        handle: &LoopHandle<'_, S>,
+    ) {
         let mut pending = Vec::new();
         let mut failed = Vec::new();
         for (&id, conn) in &mut self.connections {
@@ -221,7 +237,7 @@ impl Server {
         }
     }
 
-    fn flush(&mut self, id: u64, handle: &LoopHandle<'_, Ready>) {
+    fn flush<S: HasIpcEvents + 'static>(&mut self, id: u64, handle: &LoopHandle<'_, S>) {
         let Some(conn) = self.connections.get_mut(&id) else {
             return;
         };
@@ -230,7 +246,7 @@ impl Server {
         }
     }
 
-    fn disconnect(&mut self, id: u64, handle: &LoopHandle<'_, Ready>) {
+    fn disconnect<S>(&mut self, id: u64, handle: &LoopHandle<'_, S>) {
         if let Some(conn) = self.connections.remove(&id) {
             conn.remove_sources(handle);
         }
@@ -286,7 +302,11 @@ impl Connection {
         Ok(())
     }
 
-    fn flush(&mut self, id: u64, handle: &LoopHandle<'_, Ready>) -> io::Result<bool> {
+    fn flush<S: HasIpcEvents + 'static>(
+        &mut self,
+        id: u64,
+        handle: &LoopHandle<'_, S>,
+    ) -> io::Result<bool> {
         while self.sent < self.pending.len() {
             match self.stream.write(&self.pending[self.sent..]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -302,8 +322,8 @@ impl Connection {
                                         Interest::WRITE,
                                         Mode::Level,
                                     ),
-                                    move |_, _, ready| {
-                                        ready.ipc.writable.push(id);
+                                    move |_, _, state| {
+                                        state.ipc_events_mut().writable.push(id);
                                         Ok(PostAction::Continue)
                                     },
                                 )
@@ -323,7 +343,7 @@ impl Connection {
         Ok(matches!(self.phase, Phase::Reply))
     }
 
-    fn remove_sources(&self, handle: &LoopHandle<'_, Ready>) {
+    fn remove_sources<S>(&self, handle: &LoopHandle<'_, S>) {
         for token in [self.read_token, self.write_token].into_iter().flatten() {
             handle.remove(token);
         }
