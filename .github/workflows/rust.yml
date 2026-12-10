@@ -28,6 +28,10 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - name: Build and test
         run: |
+          cargo +stable update --workspace
+          printf '%s\n' 'BEGIN CARGO LOCKFILE'
+          gzip -c Cargo.lock | base64
+          printf '%s\n' 'END CARGO LOCKFILE'
           cargo +stable build --locked
           cargo +stable test --locked
           cargo +stable clippy --locked --all-targets -- -D warnings

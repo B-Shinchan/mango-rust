@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 description = "A Rust port of the Mango Wayland compositor"
 repository = "https://github.com/B-Shinchan/mango-rust"
 publish = false
+default-run = "mango-rust"
 
 [[bin]]
 name = "mango-rust"
@@ -17,6 +18,7 @@ name = "mmsg"
 path = "rust/mmsg.rs"
 
 [dependencies]
+serde_json = "1"
 smithay = { version = "0.7.0", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend"] }
 
 [lints.rust]

@@ -82,8 +82,10 @@ fn exchange(mut socket: UnixStream, request: &[u8], mut output: impl Write) -> i
         if socket.read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
-        output.write_all(&line)?;
-        output.flush()?;
+        match output.write_all(&line).and_then(|()| output.flush()) {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            result => result?,
+        }
     }
 }
 
@@ -105,7 +107,10 @@ fn run() -> io::Result<()> {
     })?;
     let request = request_bytes(&first, args)?;
     let socket = UnixStream::connect(&socket_path).map_err(|error| {
-        io::Error::new(error.kind(), format!("connecting to {socket_path:?}: {error}"))
+        io::Error::new(
+            error.kind(),
+            format!("connecting to {socket_path:?}: {error}"),
+        )
     })?;
     exchange(socket, &request, io::stdout().lock())
 }
@@ -113,7 +118,6 @@ fn run() -> io::Result<()> {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("mmsg: {error}");
             ExitCode::FAILURE
