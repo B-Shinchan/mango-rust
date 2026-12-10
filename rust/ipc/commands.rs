@@ -110,12 +110,16 @@ impl Query {
                 });
                 json!({ "layouts": layouts })
             }
-            Self::Monitor(name) => named_output(desktop, name)
-                .map_or_else(|| error("monitor not found"), |output| {
-                    monitor(desktop, output)
-                }),
+            Self::Monitor(name) => named_output(desktop, name).map_or_else(
+                || error("monitor not found"),
+                |output| monitor(desktop, output),
+            ),
             Self::Monitors => {
-                let monitors = desktop.space.outputs().map(|o| monitor(desktop, o)).collect::<Vec<_>>();
+                let monitors = desktop
+                    .space
+                    .outputs()
+                    .map(|o| monitor(desktop, o))
+                    .collect::<Vec<_>>();
                 json!({ "monitors": monitors })
             }
             Self::Tag(name, number) => {
@@ -138,19 +142,28 @@ impl Query {
                 json!({ "monitor": name, "tags": tags(desktop), "active_tags": active_tags(desktop) })
             }
             Self::AllTags => {
-                let monitors = desktop.space.outputs().map(|output| {
-                    json!({ "monitor": output.name(), "tags": tags(desktop) })
-                }).collect::<Vec<_>>();
+                let monitors = desktop
+                    .space
+                    .outputs()
+                    .map(|output| json!({ "monitor": output.name(), "tags": tags(desktop) }))
+                    .collect::<Vec<_>>();
                 json!({ "all_tags": monitors })
             }
-            Self::Client(id) => desktop.mapped_windows().find(|entry| entry.id == *id)
+            Self::Client(id) => desktop
+                .mapped_windows()
+                .find(|entry| entry.id == *id)
                 .map_or_else(|| error("client not found"), |entry| client(desktop, entry)),
             Self::Clients => {
-                let clients = desktop.mapped_windows().map(|entry| client(desktop, entry)).collect::<Vec<_>>();
+                let clients = desktop
+                    .mapped_windows()
+                    .map(|entry| client(desktop, entry))
+                    .collect::<Vec<_>>();
                 json!({ "clients": clients })
             }
-            Self::Focused => focused_client(desktop)
-                .map_or_else(|| error("no focused client"), |entry| client(desktop, entry)),
+            Self::Focused => focused_client(desktop).map_or_else(
+                || error("no focused client"),
+                |entry| client(desktop, entry),
+            ),
         }
     }
 
@@ -176,7 +189,9 @@ impl Action {
                 }
             }
             ["setlayout", name] => Self::Layout(
-                Layout::SUPPORTED.into_iter().find(|layout| layout.ipc_fields().2 == *name)
+                Layout::SUPPORTED
+                    .into_iter()
+                    .find(|layout| layout.ipc_fields().2 == *name)
                     .ok_or("unsupported layout")?,
             ),
             ["focusstack", direction] => Self::FocusStack(!direction.eq_ignore_ascii_case("next")),
@@ -208,25 +223,32 @@ fn named_output<'a>(desktop: &'a Desktop, name: &str) -> Option<&'a Output> {
 }
 
 fn client_count(desktop: &Desktop, tags: TagSet) -> usize {
-    desktop.mapped_windows().filter(|entry| entry.tags.intersects(tags)).count()
+    desktop
+        .mapped_windows()
+        .filter(|entry| entry.tags.intersects(tags))
+        .count()
 }
 
 fn focused_client(desktop: &Desktop) -> Option<&ClientWindow> {
     let focused = desktop.focused()?;
-    desktop.mapped_windows().find(|entry| &entry.window == focused)
+    desktop
+        .mapped_windows()
+        .find(|entry| &entry.window == focused)
 }
 
 fn tags(desktop: &Desktop) -> Vec<Value> {
-    (0..TAG_COUNT).map(|index| {
-        let tag = TagSet::single(index);
-        json!({
-            "index": index + 1,
-            "is_active": desktop.view().intersects(tag),
-            "is_urgent": false,
-            "layout": desktop.layout(index).ipc_fields().1,
-            "client_count": client_count(desktop, tag),
+    (0..TAG_COUNT)
+        .map(|index| {
+            let tag = TagSet::single(index);
+            json!({
+                "index": index + 1,
+                "is_active": desktop.view().intersects(tag),
+                "is_urgent": false,
+                "layout": desktop.layout(index).ipc_fields().1,
+                "client_count": client_count(desktop, tag),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 fn active_tags(desktop: &Desktop) -> Vec<usize> {
@@ -270,12 +292,17 @@ fn window_names(entry: &ClientWindow) -> (String, String) {
         return (String::new(), String::new());
     };
     with_states(toplevel.wl_surface(), |data| {
-        let metadata = data.data_map.get::<XdgToplevelSurfaceData>()
+        let metadata = data
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
             .and_then(|metadata| metadata.lock().ok());
         metadata.map_or_else(
             || (String::new(), String::new()),
             |metadata| {
-                (metadata.title.clone().unwrap_or_default(), metadata.app_id.clone().unwrap_or_default())
+                (
+                    metadata.title.clone().unwrap_or_default(),
+                    metadata.app_id.clone().unwrap_or_default(),
+                )
             },
         )
     })
@@ -283,7 +310,9 @@ fn window_names(entry: &ClientWindow) -> (String, String) {
 
 fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
     let (title, appid) = window_names(entry);
-    let pid = entry.window.toplevel()
+    let pid = entry
+        .window
+        .toplevel()
         .and_then(|toplevel| toplevel.wl_surface().client())
         .and_then(|client| client.get_credentials(&desktop.display).ok())
         .map_or(0, |credentials| credentials.pid);

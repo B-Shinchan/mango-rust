@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     env, fs,
     io::{self, Read, Write},
-    os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -53,12 +56,15 @@ struct Connection {
 
 impl Server {
     pub(crate) fn bind(handle: &LoopHandle<'_, Ready>) -> Result<Self, Box<dyn std::error::Error>> {
-        let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set")
-        })?;
+        let runtime = env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
         let path = Path::new(&runtime).join(format!("mango-{}.sock", std::process::id()));
         let listener = UnixListener::bind(&path)?;
-        let server = Self { path, next_id: 0, connections: HashMap::new() };
+        let server = Self {
+            path,
+            next_id: 0,
+            connections: HashMap::new(),
+        };
         fs::set_permissions(&server.path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         handle.insert_source(
@@ -92,22 +98,27 @@ impl Server {
         stream.set_nonblocking(true)?;
         let id = self.next_id;
         self.next_id += 1;
-        let read_token = handle.insert_source(
-            Generic::new(stream.try_clone()?, Interest::READ, Mode::Level),
-            move |_, _, ready| {
-                ready.ipc.readable.push(id);
-                Ok(PostAction::Continue)
+        let read_token = handle
+            .insert_source(
+                Generic::new(stream.try_clone()?, Interest::READ, Mode::Level),
+                move |_, _, ready| {
+                    ready.ipc.readable.push(id);
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        self.connections.insert(
+            id,
+            Connection {
+                stream,
+                read_token: Some(read_token),
+                write_token: None,
+                phase: Phase::Request(Vec::new()),
+                opened: Instant::now(),
+                pending: Vec::new(),
+                sent: 0,
             },
-        ).map_err(|error| io::Error::other(error.to_string()))?;
-        self.connections.insert(id, Connection {
-            stream,
-            read_token: Some(read_token),
-            write_token: None,
-            phase: Phase::Request(Vec::new()),
-            opened: Instant::now(),
-            pending: Vec::new(),
-            sent: 0,
-        });
+        );
         Ok(())
     }
 
@@ -141,9 +152,7 @@ impl Server {
             let request = match conn.read_request() {
                 Ok(Some(line)) => Request::parse(&line),
                 Ok(None) => continue,
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    Err("invalid request")
-                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => Err("invalid request"),
                 Err(_) => {
                     self.disconnect(id, handle);
                     continue;
@@ -285,13 +294,21 @@ impl Connection {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if self.write_token.is_none() {
-                        self.write_token = Some(handle.insert_source(
-                            Generic::new(self.stream.try_clone()?, Interest::WRITE, Mode::Level),
-                            move |_, _, ready| {
-                                ready.ipc.writable.push(id);
-                                Ok(PostAction::Continue)
-                            },
-                        ).map_err(|error| io::Error::other(error.to_string()))?);
+                        self.write_token = Some(
+                            handle
+                                .insert_source(
+                                    Generic::new(
+                                        self.stream.try_clone()?,
+                                        Interest::WRITE,
+                                        Mode::Level,
+                                    ),
+                                    move |_, _, ready| {
+                                        ready.ipc.writable.push(id);
+                                        Ok(PostAction::Continue)
+                                    },
+                                )
+                                .map_err(|error| io::Error::other(error.to_string()))?,
+                        );
                     }
                     return Ok(false);
                 }
