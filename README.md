@@ -1,59 +1,23 @@
-# Mango Rust
+# Mango — Wayland Tiling Compositor Workbench
 
-Mango Rust is an early port of the [Mango Wayland compositor](https://mangowm.github.io/docs/wm/). It can run nested inside an existing Linux graphical session and has a native DRM/KMS backend. The port uses Rust and [Smithay](https://github.com/Smithay/smithay), with system libraries for graphics and keyboard support.
+This project is a web-based TypeScript + React port of the [Mango Rust](https://github.com/B-Shinchan/mango-rust) Wayland tiling compositor engine, adapted to run directly in a Node.js / Vite environment on port `3000`.
 
-The compositor supports native Wayland application windows, keyboard and pointer input, per-output state isolation, up to 31 numbered tags (nine by default), and all fourteen per-tag layouts (`tile`, `scroller`, `grid`, `monocle`, `deck`, `center_tile`, `right_tile`, `vertical_scroller`, `vertical_tile`, `vertical_grid`, `vertical_deck`, `dwindle`, `fair`, and `vertical_fair`). It also loads `.conf` and `.toml` configuration files (`-c FILE`, `-p` validation, `XDG_CONFIG_HOME`, `HOME`, `/etc/mango`) for layout/gap/`scroller_*`/`dwindle_*`/`tag_rule` settings.
+## Ported Features
 
-These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, per-(output, tag) persistent `dwindle` split trees, and per-(output, tag) `scroller` / `vertical_scroller` strip and stack state. Floating, fullscreen, and maximize are available. Tab bars, configurable bindings, and visual effects are still in progress. A view and a window can each span multiple tags; a combined view uses the active tag's layout.
+- **All 14 Mango 0.19.13 Layouts**: `tile`, `scroller`, `grid`, `monocle`, `deck`, `center_tile`, `right_tile`, `vertical_scroller`, `vertical_tile`, `vertical_grid`, `vertical_deck`, `dwindle`, `fair`, and `vertical_fair`, including persistent per-(output, tag) `DwindleTree` binary split trees and `ScrollerState` strip/stack management.
+- **Multi-Monitor & Multi-Tag Isolation**: 31-bit `TagSet` bitmask views (including combined views like `1|3`), independent layouts and views across `MANGO-NESTED-1` and `MANGO-NESTED-2`, plus floating, maximized, fullscreen, minimized, and scratchpad states.
+- **Live `mmsg` IPC Console**: Interactive query (`get ...`) and action (`dispatch ...`) runner matching Mango's line protocol, plus `mangonag` notifications.
+- **`.toml` & `.conf` Config Editor & Validator**: Schema validation (mirroring `mango -p`) with applied, deferred, and error diagnostics that apply live to the simulated compositor.
 
-## Build and try it
+## Omitted Native Subsystems
 
-Install Rust 1.90 or newer, a C linker, `pkg-config`, and the development packages for Wayland, EGL, GBM, DRM, udev, libinput, libseat, and xkbcommon. On NixOS, use the included flake development shell or build the package directly:
+Native Linux kernel/display subsystems (`smithay`, DRM/KMS scanout, libinput, libseat, XWayland socket hosting, and GPU shader blur/shadows) cannot run inside a browser sandbox and are simulated visually.
 
-```sh
-nix develop
-cargo build --locked
-cargo run --locked -- -- foot
-```
-
-Replace `foot` with an installed native Wayland application. Omit `-- foot` to start with an empty desktop. The program prints the nested `WAYLAND_DISPLAY` socket name, which you can set for additional clients started from another terminal. For example, if it prints `WAYLAND_DISPLAY=wayland-2`, run `WAYLAND_DISPLAY=wayland-2 foot`.
-
-With the default `xwayland` feature and the `Xwayland` executable installed, Mango also prints the display for X11 applications. Start an installed X11 application with `mango -- xterm`, or set `DISPLAY` to the value Mango prints when launching it from another terminal.
-
-| Shortcut | Action |
-| --- | --- |
-| Alt + 1–9 | Show a tag |
-| Alt + Shift + 1–9 | Move the focused window to a tag and follow it |
-| Alt + Ctrl + 1–9 | Add or remove a tag from the current view |
-| Alt + Ctrl + Shift + 1–9 | Add or remove a tag from the focused window |
-| Alt + J | Focus the next window |
-| Alt + T | Use the master-stack layout |
-| Alt + M | Use the monocle layout |
-| Alt + Shift + Q | Close the focused window |
-
-Run `cargo test --locked` to check layout geometry and tag selection. GitHub Actions also runs Clippy and starts a native Wayland client in the nested compositor using Xvfb and Mesa software rendering.
-
-## Control the nested compositor
-
-The Rust build includes `mmsg`. It uses the same socket variable and line protocol as Mango's original command client. For clients launched via `mango-rust -- PROGRAM`, the compositor sets `MANGO_INSTANCE_SIGNATURE`. From another terminal, export the socket path printed at startup before invoking `mmsg`.
+## Development
 
 ```sh
-target/debug/mmsg get all-monitors
-target/debug/mmsg get all-clients
-target/debug/mmsg get all-layers
-target/debug/mmsg watch tags MANGO-NESTED-1
-target/debug/mmsg dispatch view,2
-target/debug/mmsg dispatch setlayout,monocle
+npm install
+npm run dev
+npm test
+npm run build
 ```
-
-The server implements version, pointer, monitor, tag, layout, layer-surface, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `tag`, `toggletag`, `setlayout`, `focusstack`, `resizewin`, `set_proportion`, `switch_proportion_preset`, `scroller_stack`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, and `killclient`.
-
-The compositor advertises `zwlr_layer_shell_v1` for native Wayland panels and launchers. A mapped panel with an exclusive zone reserves space on its output. `mmsg get all-layers` lists mapped surfaces by output, layer, and namespace.
-
-Run `mangonag --message 'Mango is running' --type info --timeout 2500` inside a Mango session to display a notification.
-
-## Port status
-
-While the native DRM/KMS/libseat/libinput backend compiles and passes unit tests, live hardware DRM scanout, physical input, hotplug, and VT switching remain unverified until tested on an independent active TTY (separate from an active compositor session). Window and layer rules, XWayland, animation and rendering effects, and `mangonag` are tracked in [docs/port-inventory.md](docs/port-inventory.md).
-
-The `main` branch contains the Rust implementation, its configuration and documentation, and the build and test tooling. Read the original Mango 0.19.13 implementation at [`da23e6c`](https://github.com/B-Shinchan/mango-rust/tree/da23e6ce9eb0a3f13ceb0c609824fe19c815d638) when comparing behavior. The project carries Mango's GPL-3.0-or-later license. The nested server draws on Smithay's Smallvil example, whose [MIT notice](rust/LICENSE-SMALLVIL) is included.
