@@ -2,7 +2,7 @@
 
 Mango Rust is an early port of the [Mango Wayland compositor](https://mangowm.github.io/docs/wm/). It runs as a window inside an existing Linux graphical session. The port uses Rust and [Smithay](https://github.com/Smithay/smithay), with system libraries for graphics and keyboard support.
 
-The nested compositor supports native Wayland application windows, keyboard and pointer input, nine tags, and ten per-tag layouts. Use `tile`, `right_tile`, or `vertical_tile` to split the master and stack areas. Use `deck` or `vertical_deck` to overlap windows in the stack area, or `monocle` to overlap all windows. The `grid` and `vertical_grid` layouts center incomplete rows or columns. The `fair` and `vertical_fair` layouts distribute extra windows across the final columns or rows.
+The nested compositor supports native Wayland application windows, keyboard and pointer input, nine tags, and eleven per-tag layouts. Use `tile`, `right_tile`, or `vertical_tile` to split the master and stack areas. Use `center_tile` to keep the master centered and alternate stack windows on either side. Use `deck` or `vertical_deck` to overlap windows in the stack area, or `monocle` to overlap all windows. The `grid` and `vertical_grid` layouts center incomplete rows or columns. The `fair` and `vertical_fair` layouts distribute extra windows across the final columns or rows.
 
 These layouts use Mango 0.19.13's default geometry. Tab bars, per-tag sizing options, and saved window ratios are pending. A view and a window can each span multiple tags. A combined view uses the layout of its lowest-numbered tag.
 

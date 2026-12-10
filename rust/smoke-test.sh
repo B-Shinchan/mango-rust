@@ -146,7 +146,7 @@ try:
         raise AssertionError("Expected three mapped Wayland windows")
 
     layouts = {
-        "grid": 2, "deck": 4, "right_tile": 6, "vertical_tile": 8,
+        "grid": 2, "deck": 4, "center_tile": 5, "right_tile": 6, "vertical_tile": 8,
         "vertical_grid": 9, "vertical_deck": 10, "fair": 12, "vertical_fair": 13,
     }
     listed = {layout["name"] for layout in call("get", "layouts")["layouts"]}
@@ -177,6 +177,10 @@ try:
             case "right_tile":
                 assert master[0] > first[0] == second[0]
                 assert first[1] < second[1]
+            case "center_tile":
+                assert first[0] < master[0] < second[0]
+                assert master[1] == first[1] == second[1]
+                assert first[2:] == second[2:]
             case "vertical_tile":
                 assert master[1] < first[1] == second[1]
                 assert first[0] < second[0]
