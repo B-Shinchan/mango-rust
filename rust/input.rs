@@ -6,7 +6,7 @@ use smithay::{
     desktop::Space,
     input::{
         keyboard::{FilterResult, Keycode, Keysym, ModifiersState, keysyms},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
 };
@@ -187,8 +187,18 @@ impl Desktop {
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
-                let point =
-                    clamp_point_to_space(&self.space, pointer.current_location() + event.delta());
+                let origin = pointer.current_location();
+                let delta = event.delta();
+                pointer.relative_motion(
+                    self,
+                    self.surface_under(origin),
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel: event.delta_unaccel(),
+                        utime: event.time(),
+                    },
+                );
+                let point = clamp_point_to_space(&self.space, origin + delta);
                 pointer.motion(
                     self,
                     self.surface_under(point),
