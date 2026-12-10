@@ -34,7 +34,10 @@ use wayland_client::{
 
 #[path = "mangonag/options.rs"]
 mod options;
+#[path = "mangonag/style.rs"]
+mod style;
 use options::{Button, HELP, Options};
+use style::StyledText;
 
 const PAD: i32 = 8;
 const BORDER: i32 = 3;
@@ -57,18 +60,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
         .collect::<Result<Vec<_>, _>>()?;
-    let Some(options) = Options::parse(args)? else {
+    let Some(mut options) = Options::parse(args)? else {
         println!("{HELP}");
         return Ok(());
     };
-    let deadline = options
-        .timeout
-        .map(|timeout| {
-            Instant::now()
-                .checked_add(timeout)
-                .ok_or("timeout is too large")
-        })
-        .transpose()?;
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let handle = queue.handle();
@@ -76,6 +71,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let layer_shell = LayerShell::bind(&globals, &handle)?;
     let shm = Shm::bind(&globals, &handle)?;
     let pool = SlotPool::new(4096, &shm)?;
+    let message = StyledText::new(&std::mem::take(&mut options.text));
     let mut nag = Nag {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &handle),
@@ -86,6 +82,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         children: Vec::new(),
         layer: None,
         options,
+        message,
         hits: Vec::new(),
         width: 0,
         height: 0,
@@ -123,15 +120,21 @@ fn run() -> Result<(), Box<dyn Error>> {
     let probe = ImageSurface::create(Format::ARgb32, 1, 1)?;
     let context = Context::new(&probe)?;
     let font = FontDescription::from_string(&nag.options.font);
-    nag.height = (text_layout(&context, &font, &nag.options.text)
-        .pixel_size()
-        .1
-        + PAD * 2)
+    nag.height = (nag.message_layout(&context, &font).pixel_size().1 + PAD * 2)
         .max(text_layout(&context, &font, "X").pixel_size().1 + (BUTTON_PAD + BORDER) * 2);
     layer.set_size(0, nag.height as u32);
     layer.set_exclusive_zone(nag.height);
     layer.commit();
     nag.layer = Some(layer);
+    let deadline = nag
+        .options
+        .timeout
+        .map(|timeout| {
+            Instant::now()
+                .checked_add(timeout)
+                .ok_or("timeout is too large")
+        })
+        .transpose()?;
 
     let mut events: EventLoop<Nag> = EventLoop::try_new()?;
     WaylandSource::new(conn, queue).insert(events.handle())?;
@@ -175,6 +178,7 @@ struct Nag {
     children: Vec<Child>,
     layer: Option<LayerSurface>,
     options: Options,
+    message: StyledText,
     hits: Vec<Hit>,
     width: i32,
     height: i32,
@@ -184,6 +188,12 @@ struct Nag {
 }
 
 impl Nag {
+    fn message_layout(&self, context: &Context, font: &FontDescription) -> Layout {
+        let layout = text_layout(context, font, &self.message.text);
+        layout.set_attributes(Some(&self.message.attributes));
+        layout
+    }
+
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         let Some(layer) = &self.layer else {
             return Ok(());
@@ -208,7 +218,7 @@ impl Nag {
         let buttons_width = buttons.iter().fold(0i32, |width, (_, w, _)| {
             width.saturating_add(*w).saturating_add(BUTTON_GAP)
         });
-        let message = text_layout(&measure, &font, &self.options.text);
+        let message = self.message_layout(&measure, &font);
         let text_width = (width - PAD * 2).saturating_sub(buttons_width).max(1);
         message.set_width(text_width.saturating_mul(pango::SCALE));
         message.set_wrap(WrapMode::WordChar);

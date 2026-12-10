@@ -147,7 +147,6 @@ impl Options {
                 options.text.push_str(details.trim_end_matches('\n'));
             }
         }
-        options.text = plain_text(&options.text);
         let line_count = options.text.split('\n').count();
         if line_count > 4 {
             options.text = options
@@ -170,18 +169,4 @@ impl Options {
         }
         Ok(Some(options))
     }
-}
-
-fn plain_text(input: &str) -> String {
-    let mut chars = input.chars().peekable();
-    let mut text = String::with_capacity(input.len());
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' && chars.next_if_eq(&'[').is_some() {
-            while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
-            chars.next_if(|c| ('@'..='~').contains(c));
-        } else if ch == '\n' || ch == '\t' || !ch.is_control() {
-            text.push(ch);
-        }
-    }
-    text
 }
