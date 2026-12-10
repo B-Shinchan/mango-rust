@@ -12,6 +12,10 @@ publish = false
 name = "mango-rust"
 path = "rust/main.rs"
 
+[[bin]]
+name = "mmsg"
+path = "rust/mmsg.rs"
+
 [dependencies]
 smithay = { version = "0.7.0", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend"] }
 
