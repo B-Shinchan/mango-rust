@@ -46,13 +46,23 @@ for global in wl_compositor wl_shm wl_seat wl_output xdg_wm_base; do
     grep -F "'$global'" "$runtime_dir/globals"
 done
 
-WAYLAND_DEBUG=client weston-simple-shm >"$runtime_dir/client.log" 2>&1 &
+client_bin="weston-simple-shm"
+if ! command -v "$client_bin" >/dev/null 2>&1; then
+    for candidate in weston-presentation-shm weston-flower; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            client_bin="$candidate"
+            break
+        fi
+    done
+fi
+
+WAYLAND_DEBUG=client "$client_bin" >"$runtime_dir/client.log" 2>&1 &
 client_pid=$!
 client_ready=no
 for _ in {1..80}; do
-    if grep -Eq 'wl_callback@[0-9]+\.done\(' "$runtime_dir/client.log" &&
-        grep -Eq 'xdg_surface@[0-9]+\.ack_configure\(' "$runtime_dir/client.log" &&
-        grep -Eq 'wl_buffer@[0-9]+\.release\(' "$runtime_dir/client.log"; then
+    if grep -Eq 'wl_callback[@#][0-9]+\.done\(' "$runtime_dir/client.log" &&
+        grep -Eq 'xdg_surface[@#][0-9]+\.ack_configure\(' "$runtime_dir/client.log" &&
+        grep -Eq 'wl_buffer[@#][0-9]+\.release\(' "$runtime_dir/client.log"; then
         kill -0 "$compositor_pid"
         kill -0 "$client_pid"
         client_ready=yes
@@ -64,14 +74,15 @@ for _ in {1..80}; do
 done
 [ "$client_ready" = yes ]
 
-timeout 10 python3 - "$mmsg_bin" <<'PY'
+timeout 15 python3 - "$mmsg_bin" "$client_bin" <<'PY'
 import json
 import os
 import socket
 import subprocess
 import sys
+import time
 
-mmsg = sys.argv[1]
+mmsg, client_bin = sys.argv[1:]
 
 
 def call(*args):
@@ -120,4 +131,45 @@ with subprocess.Popen(
 
 assert call("dispatch", "not_a_mango_command") == {"error": "unknown function"}
 assert call("get", "version")["version"]
+
+extra_clients = []
+try:
+    for _ in range(2):
+        extra_clients.append(subprocess.Popen([client_bin], stdout=subprocess.DEVNULL))
+    for _ in range(50):
+        if len(call("get", "all-clients")["clients"]) == 3:
+            break
+        if any(process.poll() is not None for process in extra_clients):
+            raise AssertionError("A Wayland test client exited before mapping its window")
+        time.sleep(0.1)
+    else:
+        raise AssertionError("Expected three mapped Wayland windows")
+
+    layouts = {"deck": 4, "right_tile": 6, "vertical_tile": 8, "vertical_deck": 10}
+    listed = {layout["name"] for layout in call("get", "layouts")["layouts"]}
+    assert layouts.keys() <= listed
+    for name, index in layouts.items():
+        assert call("dispatch", f"setlayout,{name}") == {"success": True}
+        assert call("get", "monitor", monitor)["layout_index"] == index
+        clients = call("get", "all-clients")["clients"]
+        master, first, second = [
+            tuple(client[key] for key in ("x", "y", "width", "height"))
+            for client in clients
+        ]
+        match name:
+            case "right_tile":
+                assert master[0] > first[0] == second[0]
+                assert first[1] < second[1]
+            case "vertical_tile":
+                assert master[1] < first[1] == second[1]
+                assert first[0] < second[0]
+            case "deck":
+                assert first == second and master[0] < first[0]
+            case "vertical_deck":
+                assert first == second and master[1] < first[1]
+finally:
+    for process in extra_clients:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=2)
 PY

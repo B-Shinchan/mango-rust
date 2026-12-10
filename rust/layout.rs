@@ -8,16 +8,31 @@ pub(crate) enum Layout {
     #[default]
     Tile,
     Monocle,
+    Deck,
+    RightTile,
+    VerticalTile,
+    VerticalDeck,
 }
 
 impl Layout {
-    pub(crate) const SUPPORTED: [Self; 2] = [Self::Tile, Self::Monocle];
+    pub(crate) const SUPPORTED: [Self; 6] = [
+        Self::Tile,
+        Self::Monocle,
+        Self::Deck,
+        Self::RightTile,
+        Self::VerticalTile,
+        Self::VerticalDeck,
+    ];
 
     // Indices come from Mango's layout table and stay stable as layouts are ported.
     pub(crate) fn ipc_fields(self) -> (usize, &'static str, &'static str) {
         match self {
             Self::Tile => (0, "T", "tile"),
             Self::Monocle => (3, "M", "monocle"),
+            Self::Deck => (4, "K", "deck"),
+            Self::RightTile => (6, "RT", "right_tile"),
+            Self::VerticalTile => (8, "VT", "vertical_tile"),
+            Self::VerticalDeck => (10, "VK", "vertical_deck"),
         }
     }
 
@@ -30,48 +45,110 @@ impl Layout {
             return Vec::new();
         }
 
+        // Work in master/stack coordinates and transpose layouts that split top to bottom.
+        let vertical = matches!(self, Self::VerticalTile | Self::VerticalDeck);
+        let size = if vertical {
+            (size.h, size.w).into()
+        } else {
+            size
+        };
         let outer_x = OUTER_GAP.min((size.w - 1) / 2);
         let outer_y = OUTER_GAP.min((size.h - 1) / 2);
-        let width = size.w - 2 * outer_x;
-        let height = size.h - 2 * outer_y;
-        let area = Rectangle::new((outer_x, outer_y).into(), (width, height).into());
-        if self == Self::Monocle || count == 1 {
-            return vec![area; count];
-        }
-
-        let mut tiles = Vec::with_capacity(count);
-        let (stack_x, stack_width) = if width > 1 {
-            let gap = INNER_GAP.min(width - 2);
-            // Mango applies the master factor before subtracting the exterior gaps.
-            let split = ((i64::from(size.w) + i64::from(gap)) * 55 / 100) as i32;
-            let main = (split - gap).clamp(1, width - gap - 1);
-            tiles.push(Rectangle::new(area.loc, (main, height).into()));
-            (outer_x + main + gap, width - main - gap)
+        // In upstream vertical_tile, the unweighted row calculation uses the
+        // inner horizontal gap for the right margin.
+        let trailing_y = if self == Self::VerticalTile {
+            INNER_GAP.min(outer_y)
         } else {
-            (outer_x, width)
+            outer_y
+        };
+        let area = Rectangle::new(
+            (outer_x, outer_y).into(),
+            (size.w - 2 * outer_x, size.h - outer_y - trailing_y).into(),
+        );
+        let mut tiles = match self {
+            Self::Monocle => vec![area; count],
+            Self::Deck | Self::VerticalDeck => deck(area, count),
+            Self::Tile | Self::RightTile | Self::VerticalTile => {
+                if count == 1 {
+                    vec![area]
+                } else {
+                    tile(area, size.w, count)
+                }
+            }
         };
 
-        let rows = count - tiles.len();
-        let gap = if rows > 1 {
-            (i64::from(height) - rows as i64)
-                .div_euclid(rows as i64 - 1)
-                .clamp(0, i64::from(INNER_GAP)) as i32
-        } else {
-            0
-        };
-        let mut top = outer_y;
-        let mut remaining = i64::from(height) - i64::from(gap) * (rows as i64 - 1);
-        for row in 0..rows {
-            let row_height = (remaining / (rows - row) as i64) as i32;
-            tiles.push(Rectangle::new(
-                (stack_x, top).into(),
-                (stack_width, row_height.max(1)).into(),
-            ));
-            top += row_height + gap;
-            remaining -= i64::from(row_height);
+        if vertical {
+            for rect in &mut tiles {
+                *rect = Rectangle::new(
+                    (rect.loc.y, rect.loc.x).into(),
+                    (rect.size.h, rect.size.w).into(),
+                );
+            }
+        } else if self == Self::RightTile {
+            for rect in &mut tiles {
+                rect.loc.x = size.w - rect.loc.x - rect.size.w;
+            }
         }
         tiles
     }
+}
+
+fn tile(
+    area: Rectangle<i32, Logical>,
+    output_width: i32,
+    count: usize,
+) -> Vec<Rectangle<i32, Logical>> {
+    let mut tiles = Vec::with_capacity(count);
+    let (stack_x, stack_width) = if area.size.w > 1 {
+        let gap = INNER_GAP.min(area.size.w - 2);
+        // Mango applies the master factor before subtracting the exterior gaps.
+        let split = ((i64::from(output_width) + i64::from(gap)) * 55 / 100) as i32;
+        let main = (split - gap).clamp(1, area.size.w - gap - 1);
+        tiles.push(Rectangle::new(area.loc, (main, area.size.h).into()));
+        (area.loc.x + main + gap, area.size.w - main - gap)
+    } else {
+        (area.loc.x, area.size.w)
+    };
+
+    let rows = count - tiles.len();
+    let gap = if rows > 1 {
+        (i64::from(area.size.h) - rows as i64)
+            .div_euclid(rows as i64 - 1)
+            .clamp(0, i64::from(INNER_GAP)) as i32
+    } else {
+        0
+    };
+    let mut top = area.loc.y;
+    let mut remaining = i64::from(area.size.h) - i64::from(gap) * (rows as i64 - 1);
+    for row in 0..rows {
+        let row_height = (remaining / (rows - row) as i64) as i32;
+        tiles.push(Rectangle::new(
+            (stack_x, top).into(),
+            (stack_width, row_height.max(1)).into(),
+        ));
+        top += row_height + gap;
+        remaining -= i64::from(row_height);
+    }
+    tiles
+}
+
+fn deck(area: Rectangle<i32, Logical>, count: usize) -> Vec<Rectangle<i32, Logical>> {
+    if count == 1 || area.size.w == 1 {
+        return vec![area; count];
+    }
+
+    let gap = INNER_GAP.min(area.size.w - 2);
+    // Deck rounds the master size using the area inside the outer gaps.
+    let master_width = ((i64::from(area.size.w) * 55 + 50) / 100) as i32;
+    let master_width = master_width.clamp(1, area.size.w - gap - 1);
+    let stack = Rectangle::new(
+        (area.loc.x + master_width + gap, area.loc.y).into(),
+        (area.size.w - master_width - gap, area.size.h).into(),
+    );
+    let mut tiles = vec![stack; count];
+    tiles[0].loc = area.loc;
+    tiles[0].size.w = master_width;
+    tiles
 }
 
 #[cfg(test)]
@@ -101,16 +178,61 @@ mod tests {
     }
 
     #[test]
+    fn right_and_vertical_tiles_follow_upstream_default_geometry() {
+        assert_eq!(
+            geometry(Layout::RightTile, 3),
+            [(569, 10, 701, 780), (10, 10, 554, 387), (10, 402, 554, 388)]
+        );
+        assert_eq!(
+            geometry(Layout::VerticalTile, 3),
+            [
+                (10, 10, 1265, 437),
+                (10, 452, 630, 338),
+                (645, 452, 630, 338)
+            ]
+        );
+        assert_eq!(geometry(Layout::VerticalTile, 1), [(10, 10, 1265, 780)]);
+    }
+
+    #[test]
+    fn decks_round_the_master_size_and_overlay_the_stack() {
+        assert_eq!(
+            geometry(Layout::Deck, 3),
+            [(10, 10, 693, 780), (708, 10, 562, 780), (708, 10, 562, 780)]
+        );
+        assert_eq!(
+            geometry(Layout::VerticalDeck, 3),
+            [
+                (10, 10, 1260, 429),
+                (10, 444, 1260, 346),
+                (10, 444, 1260, 346)
+            ]
+        );
+        assert_eq!(geometry(Layout::VerticalDeck, 1), [(10, 10, 1260, 780)]);
+        assert_eq!(Layout::Deck.arrange((1281, 800).into(), 2)[0].size.w, 694);
+    }
+
+    fn geometry(layout: Layout, count: usize) -> Vec<(i32, i32, i32, i32)> {
+        layout
+            .arrange((1280, 800).into(), count)
+            .into_iter()
+            .map(|rect| (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h))
+            .collect()
+    }
+
+    #[test]
     fn tiny_outputs_keep_every_window_inside_the_output() {
-        for width in 1..=24 {
-            for height in 1..=24 {
-                let tiles = Layout::Tile.arrange((width, height).into(), 20);
-                assert_eq!(tiles.len(), 20);
-                for tile in tiles {
-                    assert!(tile.loc.x >= 0 && tile.loc.y >= 0);
-                    assert!(tile.size.w > 0 && tile.size.h > 0);
-                    assert!(tile.loc.x + tile.size.w <= width);
-                    assert!(tile.loc.y + tile.size.h <= height);
+        for layout in Layout::SUPPORTED {
+            for width in 1..=24 {
+                for height in 1..=24 {
+                    let tiles = layout.arrange((width, height).into(), 20);
+                    assert_eq!(tiles.len(), 20);
+                    for tile in tiles {
+                        assert!(tile.loc.x >= 0 && tile.loc.y >= 0);
+                        assert!(tile.size.w > 0 && tile.size.h > 0);
+                        assert!(tile.loc.x + tile.size.w <= width);
+                        assert!(tile.loc.y + tile.size.h <= height);
+                    }
                 }
             }
         }
