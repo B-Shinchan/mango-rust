@@ -2,9 +2,9 @@ name: Rust compositor
 
 on:
   push:
-    branches: [rust-port, 'antigravity/**']
+    branches: [main]
   pull_request:
-    branches: [main, rust-port]
+    branches: [main]
     paths:
       - 'Cargo.*'
       - 'rust/**'
