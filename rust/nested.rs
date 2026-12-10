@@ -1,0 +1,164 @@
+use std::{
+    error::Error,
+    ffi::OsString,
+    io::{self, Write},
+    os::{fd::AsFd, unix::net::UnixStream},
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use smithay::{
+    backend::{
+        renderer::{
+            damage::OutputDamageTracker, element::surface::WaylandSurfaceRenderElement,
+            gles::GlesRenderer,
+        },
+        winit::{self, WinitEvent, WinitGraphicsBackend},
+    },
+    desktop::space::render_output,
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::{EventLoop, Interest, Mode as PollMode, PostAction, generic::Generic},
+        wayland_server::Display,
+    },
+    utils::{Rectangle, Transform},
+    wayland::socket::ListeningSocketSource,
+};
+
+use crate::{desktop::Desktop, protocols::ClientState};
+
+#[derive(Default)]
+struct Ready {
+    clients: Vec<UnixStream>,
+    wayland: bool,
+    host: Vec<WinitEvent>,
+}
+
+pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
+    let mut event_loop: EventLoop<Ready> = EventLoop::try_new()?;
+    let mut display = Display::<Desktop>::new()?;
+    let mut desktop = Desktop::new(display.handle())?;
+    let (mut backend, host) = winit::init::<GlesRenderer>()?;
+    backend.window().set_title("Mango Rust");
+
+    let mode = Mode { size: backend.window_size(), refresh: 60_000 };
+    let output = Output::new(
+        "MANGO-NESTED-1".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Mango Rust".into(),
+            model: "Nested".into(),
+        },
+    );
+    output.create_global::<Desktop>(&desktop.display);
+    output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
+    output.set_preferred(mode);
+    desktop.space.map_output(&output, (0, 0));
+    let mut damage = OutputDamageTracker::from_output(&output);
+
+    let socket = ListeningSocketSource::new_auto()?;
+    let socket_name = socket.socket_name().to_owned();
+    let handle = event_loop.handle();
+    handle.insert_source(socket, |stream, _, ready| ready.clients.push(stream))?;
+    let display_fd = display.as_fd().try_clone_to_owned()?;
+    handle.insert_source(
+        Generic::new(display_fd, Interest::READ, PollMode::Level),
+        |_, _, ready| {
+            ready.wayland = true;
+            Ok(PostAction::Continue)
+        },
+    )?;
+    handle.insert_source(host, |event, _, ready| ready.host.push(event))?;
+
+    if let Some((program, args)) = command.split_first() {
+        let mut child = Command::new(program)
+            .args(args)
+            .env("WAYLAND_DISPLAY", &socket_name)
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .spawn()
+            .map_err(|error| io::Error::new(error.kind(), format!("starting {program:?}: {error}")))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
+    io::stdout().flush()?;
+    backend.window().request_redraw();
+
+    let start = Instant::now();
+    let mut ready = Ready::default();
+    loop {
+        event_loop.dispatch(None, &mut ready)?;
+        for stream in ready.clients.drain(..) {
+            if let Err(error) = desktop.display.insert_client(stream, Arc::new(ClientState::default())) {
+                eprintln!("mango-rust: could not accept client: {error}");
+            }
+        }
+        if std::mem::take(&mut ready.wayland) {
+            display.dispatch_clients(&mut desktop)?;
+            backend.window().request_redraw();
+        }
+        for event in ready.host.drain(..) {
+            match event {
+                WinitEvent::CloseRequested => return Ok(()),
+                WinitEvent::Focus(false) => {
+                    desktop.release_host_input(start.elapsed().as_millis() as u32);
+                }
+                WinitEvent::Input(event) => {
+                    desktop.input(event);
+                    backend.window().request_redraw();
+                }
+                WinitEvent::Resized { size, .. } if size.w > 0 && size.h > 0 => {
+                    output.change_current_state(Some(Mode { size, ..mode }), None, None, None);
+                    desktop.relayout();
+                    backend.window().request_redraw();
+                }
+                WinitEvent::Redraw => {
+                    draw(&mut backend, &mut desktop, &output, &mut damage, start.elapsed())?;
+                }
+                _ => {}
+            }
+        }
+        display.flush_clients()?;
+    }
+}
+
+fn draw(
+    backend: &mut WinitGraphicsBackend<GlesRenderer>,
+    desktop: &mut Desktop,
+    output: &Output,
+    damage: &mut OutputDamageTracker,
+    elapsed: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let size = backend.window_size();
+    if size.w <= 0 || size.h <= 0 {
+        return Ok(());
+    }
+    desktop.space.refresh();
+    desktop.popups.cleanup();
+
+    {
+        let buffer_age = backend.buffer_age().unwrap_or(0);
+        let (renderer, mut framebuffer) = backend.bind()?;
+        render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
+            output,
+            renderer,
+            &mut framebuffer,
+            1.0,
+            buffer_age,
+            [&desktop.space],
+            &[],
+            damage,
+            [0.08, 0.09, 0.11, 1.0],
+        )?;
+    }
+    backend.submit(Some(&[Rectangle::from_size(size)]))?;
+
+    for window in desktop.space.elements() {
+        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+    }
+    Ok(())
+}

@@ -1,0 +1,170 @@
+use smithay::{
+    backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
+    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
+    delegate_xdg_shell,
+    desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords},
+    input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
+    reexports::wayland_server::{
+        Client, Resource,
+        backend::ClientData,
+        protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
+    },
+    utils::Serial,
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            CompositorClientState, CompositorHandler, CompositorState, get_parent,
+            is_sync_subsurface,
+        },
+        output::OutputHandler,
+        selection::{
+            SelectionHandler,
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                set_data_device_focus,
+            },
+        },
+        shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState},
+        shm::{ShmHandler, ShmState},
+    },
+};
+
+use crate::desktop::Desktop;
+
+#[derive(Default)]
+pub(crate) struct ClientState {
+    compositor: CompositorClientState,
+}
+
+impl ClientData for ClientState {}
+
+impl CompositorHandler for Desktop {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().expect("client state").compositor
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+        if !is_sync_subsurface(surface) {
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            let root_commit = &root == surface;
+            let buffered = root_commit
+                && with_renderer_surface_state(surface, |state| state.buffer().is_some())
+                    .unwrap_or(false);
+            self.update_window(&root, root_commit, buffered);
+        }
+
+        self.popups.commit(surface);
+        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
+            && !popup.is_initial_configure_sent()
+            && let Err(error) = popup.send_configure()
+        {
+            eprintln!("mango-rust: could not configure popup: {error}");
+        }
+    }
+}
+
+impl BufferHandler for Desktop {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl ShmHandler for Desktop {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm
+    }
+}
+
+impl XdgShellHandler for Desktop {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        self.add_window(surface);
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.remove_window(surface.wl_surface());
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.position_popup(&surface, positioner);
+        if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface)) {
+            eprintln!("mango-rust: could not track popup: {error:?}");
+        }
+    }
+
+    fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+        self.position_popup(&surface, positioner);
+        surface.send_repositioned(token);
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+}
+
+impl Desktop {
+    fn position_popup(&self, surface: &PopupSurface, positioner: PositionerState) {
+        let popup = PopupKind::Xdg(surface.clone());
+        let bounds = find_popup_root_surface(&popup).ok().and_then(|root| {
+            let window = self.space.elements().find(|window| {
+                window.toplevel().is_some_and(|toplevel| toplevel.wl_surface() == &root)
+            })?;
+            let window_bounds = self.space.element_geometry(window)?;
+            let mut output_bounds = self.space.output_geometry(self.space.outputs().next()?)?;
+            output_bounds.loc -= window_bounds.loc + get_popup_toplevel_coords(&popup);
+            Some(output_bounds)
+        });
+        surface.with_pending_state(|state| {
+            state.positioner = positioner;
+            state.geometry = bounds.map_or_else(
+                || positioner.get_geometry(),
+                |bounds| positioner.get_unconstrained_geometry(bounds),
+            );
+        });
+    }
+}
+
+impl SeatHandler for Desktop {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let client = focused.and_then(|surface| self.display.get_client(surface.id()).ok());
+        set_data_device_focus(&self.display, seat, client);
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+}
+
+impl SelectionHandler for Desktop {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for Desktop {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device
+    }
+}
+
+impl ClientDndGrabHandler for Desktop {}
+impl ServerDndGrabHandler for Desktop {}
+impl OutputHandler for Desktop {}
+
+delegate_compositor!(Desktop);
+delegate_shm!(Desktop);
+delegate_xdg_shell!(Desktop);
+delegate_seat!(Desktop);
+delegate_data_device!(Desktop);
+delegate_output!(Desktop);

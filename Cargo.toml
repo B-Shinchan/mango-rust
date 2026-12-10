@@ -1,0 +1,19 @@
+[package]
+name = "mango-rust"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+description = "A Rust port of the Mango Wayland compositor"
+repository = "https://github.com/B-Shinchan/mango-rust"
+publish = false
+
+[[bin]]
+name = "mango-rust"
+path = "rust/main.rs"
+
+[dependencies]
+smithay = { version = "0.7.0", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend"] }
+
+[lints.rust]
+unsafe_code = "forbid"
