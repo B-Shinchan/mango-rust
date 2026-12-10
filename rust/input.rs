@@ -171,6 +171,7 @@ impl Desktop {
     }
 
     pub(crate) fn release_host_input(&mut self, time: u32) {
+        self.finish_drag(None);
         if let Some(keyboard) = self.seat.get_keyboard() {
             for key in keyboard.pressed_keys() {
                 self.key(key, KeyState::Released, time);
@@ -199,6 +200,7 @@ impl Desktop {
                     },
                 );
                 let point = clamp_point_to_space(&self.space, origin + delta);
+                self.update_window_drag(point);
                 pointer.motion(
                     self,
                     self.surface_under(point),
@@ -227,6 +229,7 @@ impl Desktop {
                     &self.space,
                     event.position_transformed(bounds.size) + bounds.loc.to_f64(),
                 );
+                self.update_window_drag(point);
                 pointer.motion(
                     self,
                     self.surface_under(point),
@@ -266,6 +269,9 @@ impl Desktop {
                         state: event.state(),
                     },
                 );
+                if event.state() == ButtonState::Released {
+                    self.finish_drag(Some(event.button_code()));
+                }
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {

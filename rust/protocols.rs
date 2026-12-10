@@ -8,6 +8,7 @@ use smithay::{
     delegate_xdg_shell,
     desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords},
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     reexports::wayland_server::{
         Client, Resource,
         backend::ClientData,
@@ -38,7 +39,10 @@ use smithay::{
     },
 };
 
-use crate::{desktop::Desktop, window_state::Presentation};
+use crate::{
+    desktop::Desktop,
+    window_state::{DragOperation, Presentation},
+};
 
 #[derive(Default)]
 pub(crate) struct ClientState {
@@ -133,6 +137,22 @@ impl XdgShellHandler for Desktop {
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         self.request_presentation(&surface, Presentation::Maximized, false, None);
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
+        self.start_window_drag(&surface, &seat, serial, DragOperation::Move);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: WlSeat,
+        serial: Serial,
+        edges: ResizeEdge,
+    ) {
+        if edges != ResizeEdge::None {
+            self.start_window_drag(&surface, &seat, serial, DragOperation::Resize(edges));
+        }
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {

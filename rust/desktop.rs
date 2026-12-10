@@ -13,11 +13,14 @@ use smithay::{
     output::Output,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
-        wayland_server::{DisplayHandle, Resource, protocol::wl_surface::WlSurface},
+        wayland_server::{
+            DisplayHandle, Resource,
+            protocol::{wl_seat::WlSeat, wl_surface::WlSurface},
+        },
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
     wayland::{
-        compositor::CompositorState,
+        compositor::{CompositorState, get_parent},
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState},
         output::OutputManagerState,
         relative_pointer::RelativePointerManagerState,
@@ -37,7 +40,10 @@ use crate::{
         scroll::{ScrollOrientation, ScrollerState, StackDirection, TagScrollerDefaults},
     },
     tags::{TAG_COUNT, TagSet},
-    window_state::{AxisChange, Presentation, constrain_floating_location, requested_size},
+    window_state::{
+        AxisChange, DragOperation, Presentation, WindowDrag, constrain_floating_location,
+        requested_size,
+    },
 };
 
 fn scroller_orientation(layout: Layout) -> Option<ScrollOrientation> {
@@ -295,6 +301,7 @@ pub(crate) struct Desktop {
     windows: Vec<ClientWindow>,
     next_window_id: u64,
     output_states: OutputRegistry,
+    drag: Option<WindowDrag>,
 }
 
 impl Desktop {
@@ -344,6 +351,7 @@ impl Desktop {
             windows: Vec::new(),
             next_window_id: 1,
             output_states,
+            drag: None,
         })
     }
 
@@ -440,11 +448,15 @@ impl Desktop {
             entry.float_geometry = None;
             toplevel.with_pending_state(|pending| {
                 Presentation::Tiled.apply(pending, false);
+                pending.states.unset(xdg_toplevel::State::Resizing);
                 pending.size = None;
             });
             toplevel.reset_initial_configure_sent();
             let window = entry.window.clone();
             let client_id = entry.id;
+            if self.drag.is_some_and(|drag| drag.id == client_id) {
+                self.drag = None;
+            }
             self.space.unmap_elem(&window);
             self.output_states.forget_focus(&window);
             self.output_states
@@ -491,6 +503,13 @@ impl Desktop {
             return;
         };
         let old = self.windows[index].presentation;
+        if enabled
+            && self
+                .drag
+                .is_some_and(|drag| drag.id == self.windows[index].id)
+        {
+            self.finish_drag(None);
+        }
         let presentation = if enabled {
             requested
         } else if old == requested {
@@ -581,6 +600,9 @@ impl Desktop {
             return;
         };
         let entry = self.windows.remove(index);
+        if self.drag.is_some_and(|drag| drag.id == entry.id) {
+            self.drag = None;
+        }
         self.space.unmap_elem(&entry.window);
         self.output_states.forget_focus(&entry.window);
         self.output_states
@@ -596,6 +618,9 @@ impl Desktop {
     }
 
     pub(crate) fn toggle_floating(&mut self) {
+        if self.drag.is_some() {
+            return;
+        }
         let Some(index) = self.focused_window_index() else {
             return;
         };
@@ -705,6 +730,111 @@ impl Desktop {
         } else {
             self.resize_focused_step(width.delta(), height.delta());
         }
+    }
+
+    pub(crate) fn start_window_drag(
+        &mut self,
+        surface: &ToplevelSurface,
+        seat: &WlSeat,
+        serial: Serial,
+        operation: DragOperation,
+    ) {
+        if self.drag.is_some() || Seat::<Self>::from_resource(seat).as_ref() != Some(&self.seat) {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if !pointer.has_grab(serial) {
+            return;
+        }
+        let Some(start) = pointer.grab_start_data() else {
+            return;
+        };
+        let Some((mut root, _)) = start.focus else {
+            return;
+        };
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if &root != surface.wl_surface() {
+            return;
+        }
+        let Some(index) = self.windows.iter().position(|entry| {
+            entry.mapped
+                && entry.window.toplevel() == Some(surface)
+                && entry.presentation == Presentation::Tiled
+        }) else {
+            return;
+        };
+        if !self.windows[index].floating && !self.make_floating(index, false) {
+            return;
+        }
+        let entry = &self.windows[index];
+        let Some(geometry) = entry.float_geometry else {
+            return;
+        };
+        self.drag = Some(WindowDrag {
+            id: entry.id,
+            button: start.button,
+            operation,
+            pointer: start.location,
+            geometry,
+        });
+        if matches!(operation, DragOperation::Resize(_)) {
+            surface.with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Resizing));
+        }
+        let window = entry.window.clone();
+        self.focus(Some(window));
+        self.relayout();
+    }
+
+    pub(crate) fn update_window_drag(&mut self, point: Point<f64, Logical>) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        if let Some(entry) = self.windows.iter_mut().find(|entry| entry.id == drag.id)
+            && let Some(surface) = entry.window.toplevel()
+        {
+            entry.float_geometry = Some(drag.at(point, surface));
+            self.relayout();
+        }
+    }
+
+    pub(crate) fn finish_drag(&mut self, button: Option<u32>) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        if button.is_some_and(|button| drag.button != button) {
+            return;
+        }
+        self.drag = None;
+        let destination = if matches!(drag.operation, DragOperation::Move) {
+            self.space
+                .output_under(self.pointer_location())
+                .next()
+                .map(Output::name)
+        } else {
+            None
+        };
+        if let Some(entry) = self.windows.iter_mut().find(|entry| entry.id == drag.id) {
+            if let Some(toplevel) = entry.window.toplevel() {
+                toplevel.with_pending_state(|pending| {
+                    pending.states.unset(xdg_toplevel::State::Resizing)
+                });
+            }
+            if let Some(name) = destination
+                && entry.output_name.as_ref() != Some(&name)
+            {
+                self.output_states.forget_focus(&entry.window);
+                let state = self.output_states.state_for_mut(Some(&name));
+                entry.tags = state.view;
+                state.set_focus(state.view.first(), Some(entry.window.clone()));
+                entry.output_name = Some(name.clone());
+                self.output_states.set_active(name);
+            }
+        }
+        self.relayout();
     }
 
     pub(crate) fn active_output_name(&self) -> Option<String> {
@@ -1019,12 +1149,19 @@ impl Desktop {
                     .presentation
                     .geometry(output_bounds, bounds, layout, &layout_config)
                     .unwrap_or_else(|| {
-                        entry
-                            .float_geometry
-                            .filter(|_| entry.floating)
-                            .map_or(entry.tiled_geometry, |geometry| {
-                                constrain_floating_location(geometry, bounds)
-                            })
+                        entry.float_geometry.filter(|_| entry.floating).map_or(
+                            entry.tiled_geometry,
+                            |geometry| {
+                                if self.drag.is_some_and(|drag| {
+                                    drag.id == entry.id
+                                        && matches!(drag.operation, DragOperation::Move)
+                                }) {
+                                    geometry
+                                } else {
+                                    constrain_floating_location(geometry, bounds)
+                                }
+                            },
+                        )
                     });
                 if entry.floating && entry.presentation == Presentation::Tiled {
                     entry.float_geometry = Some(entry.geometry);

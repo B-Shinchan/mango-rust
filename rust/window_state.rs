@@ -1,5 +1,5 @@
 use smithay::{
-    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{ResizeEdge, State},
     utils::{Logical, Point, Rectangle, Size},
     wayland::{
         compositor::with_states,
@@ -141,4 +141,80 @@ pub(crate) fn constrain_floating_location(
         work_area.size.h,
     );
     geometry
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DragOperation {
+    Move,
+    Resize(ResizeEdge),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WindowDrag {
+    pub(crate) id: u64,
+    pub(crate) button: u32,
+    pub(crate) operation: DragOperation,
+    pub(crate) pointer: Point<f64, Logical>,
+    pub(crate) geometry: Rectangle<i32, Logical>,
+}
+
+impl WindowDrag {
+    pub(crate) fn at(
+        self,
+        point: Point<f64, Logical>,
+        surface: &ToplevelSurface,
+    ) -> Rectangle<i32, Logical> {
+        let delta = (point - self.pointer).to_i32_round();
+        let mut geometry = self.geometry;
+        let DragOperation::Resize(edge) = self.operation else {
+            geometry.loc.x = geometry.loc.x.saturating_add(delta.x);
+            geometry.loc.y = geometry.loc.y.saturating_add(delta.y);
+            return geometry;
+        };
+        let left = matches!(
+            edge,
+            ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
+        );
+        let right = matches!(
+            edge,
+            ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight
+        );
+        let top = matches!(
+            edge,
+            ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
+        );
+        let bottom = matches!(
+            edge,
+            ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight
+        );
+        let width = if left {
+            geometry.size.w.saturating_sub(delta.x)
+        } else if right {
+            geometry.size.w.saturating_add(delta.x)
+        } else {
+            geometry.size.w
+        };
+        let height = if top {
+            geometry.size.h.saturating_sub(delta.y)
+        } else if bottom {
+            geometry.size.h.saturating_add(delta.y)
+        } else {
+            geometry.size.h
+        };
+        let size = requested_size(surface, (width, height).into());
+        if left {
+            geometry.loc.x = geometry
+                .loc
+                .x
+                .saturating_add(geometry.size.w.saturating_sub(size.w));
+        }
+        if top {
+            geometry.loc.y = geometry
+                .loc
+                .y
+                .saturating_add(geometry.size.h.saturating_sub(size.h));
+        }
+        geometry.size = size;
+        geometry
+    }
 }
