@@ -1,5 +1,6 @@
 //! Display backend selection and native DRM/KMS/libinput session runner.
 
+mod edid;
 pub mod native;
 
 use std::{
@@ -12,6 +13,9 @@ use std::{
 };
 
 use crate::config::MangoConfig;
+
+pub(crate) struct OutputSerial(pub(crate) String);
+
 /// Active compositor display and input backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {

@@ -38,6 +38,7 @@ use smithay::{
 };
 
 use crate::{
+    backend::OutputSerial,
     common::types::Direction,
     config::{LayoutConfig, MangoConfig, MonitorMatch},
     keyboard_focus::KeyboardFocus,
@@ -141,7 +142,10 @@ impl OutputRegistry {
             name: &name,
             make: (!props.make.is_empty()).then_some(props.make.as_str()),
             model: (!props.model.is_empty()).then_some(props.model.as_str()),
-            serial: None,
+            serial: output
+                .user_data()
+                .get::<OutputSerial>()
+                .map(|serial| serial.0.as_str()),
         };
         let state = OutputState::from_config(config, Some(mon));
         self.outputs.entry(name.clone()).or_insert(state);
@@ -1330,7 +1334,10 @@ impl Desktop {
         if let MonitorTarget::Match(spec) = target {
             return outputs
                 .into_iter()
-                .find(|(output, _)| spec.matches(output, None))
+                .find(|(output, _)| {
+                    let serial = output.user_data().get::<OutputSerial>();
+                    spec.matches(output, serial.map(|serial| serial.0.as_str()))
+                })
                 .map(|(output, _)| output.clone());
         }
         let active = self.active_output_name()?;

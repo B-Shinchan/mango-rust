@@ -63,6 +63,7 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
+use super::{OutputSerial, edid::Identity};
 use crate::{
     backend, config::MangoConfig, desktop::Desktop, ipc, layer_shell::LayerPass,
     protocols::ClientState,
@@ -500,7 +501,7 @@ impl NativeState {
                 continue;
             };
 
-            let (possible_crtcs, current_crtc, used_crtcs) = {
+            let (possible_crtcs, current_crtc, used_crtcs, identity) = {
                 let Some(backend) = self.backends.get(&node) else {
                     continue;
                 };
@@ -520,7 +521,12 @@ impl NativeState {
                     .and_then(|enc| device.get_encoder(enc).ok())
                     .and_then(|enc_info| enc_info.crtc());
                 let used: HashSet<_> = backend.surfaces.keys().copied().collect();
-                (crtcs, current_crtc, used)
+                (
+                    crtcs,
+                    current_crtc,
+                    used,
+                    Identity::for_connector(device, conn_handle),
+                )
             };
 
             let Some(crtc_handle) = pick_crtc(&possible_crtcs, current_crtc, &used_crtcs) else {
@@ -533,15 +539,29 @@ impl NativeState {
 
             let name = connector_name(info.interface(), info.interface_id());
             let (phys_w, phys_h) = info.size().unwrap_or((0, 0));
+            let Identity {
+                make,
+                model,
+                serial,
+            } = identity.unwrap_or_else(|| Identity {
+                make: "DRM".into(),
+                model: name.clone(),
+                serial: None,
+            });
             let output = Output::new(
                 name.clone(),
                 PhysicalProperties {
                     size: (phys_w as i32, phys_h as i32).into(),
                     subpixel: Subpixel::Unknown,
-                    make: "DRM".into(),
-                    model: name.clone(),
+                    make,
+                    model,
                 },
             );
+            if let Some(serial) = serial {
+                output
+                    .user_data()
+                    .insert_if_missing(|| OutputSerial(serial));
+            }
             let wl_mode = Mode::from(drm_mode);
             let origin = next_output_origin(
                 &self
