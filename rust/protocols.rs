@@ -139,6 +139,10 @@ impl XdgShellHandler for Desktop {
         self.request_presentation(&surface, Presentation::Maximized, false, None);
     }
 
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        self.minimize_toplevel(&surface);
+    }
+
     fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
         self.start_window_drag(&surface, &seat, serial, DragOperation::Move);
     }

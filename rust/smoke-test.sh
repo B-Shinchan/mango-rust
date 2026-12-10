@@ -165,6 +165,22 @@ assert geometry(call("get", "focusing-client")) == original
 assert call("dispatch", "togglefloating") == {"success": True}
 assert geometry(call("get", "focusing-client")) == (60, 40, 300, 230)
 assert call("dispatch", "togglefloating") == {"success": True}
+assert call("dispatch", "minimized") == {"success": True}
+hidden = call("get", "client", str(client["id"]))
+assert hidden["is_minimized"] and hidden["is_scratchpad"]
+assert not hidden["is_visible"] and hidden["tags"] == []
+assert call("get", "tag", monitor, "1")["client_count"] == 0
+assert call("dispatch", "toggle_scratchpad") == {"success": True}
+shown = call("get", "focusing-client")
+assert shown["id"] == client["id"] and shown["is_floating"] and shown["is_visible"]
+assert shown["is_scratchpad"] and not shown["is_minimized"]
+assert call("dispatch", "toggle_scratchpad") == {"success": True}
+assert call("get", "client", str(client["id"]))["is_minimized"]
+assert call("dispatch", "restore_minimized") == {"success": True}
+restored = call("get", "focusing-client")
+assert restored["id"] == client["id"] and restored["is_visible"]
+assert not restored["is_minimized"] and not restored["is_scratchpad"]
+assert geometry(restored) == original
 
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
     sock.connect(os.environ["MANGO_INSTANCE_SIGNATURE"])

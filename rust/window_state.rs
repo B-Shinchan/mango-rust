@@ -17,6 +17,20 @@ pub(crate) enum Presentation {
     Fullscreen,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Scratchpad {
+    Hidden { was_floating: bool },
+    Shown { was_floating: bool },
+}
+
+impl Scratchpad {
+    pub(crate) fn was_floating(self) -> bool {
+        match self {
+            Self::Hidden { was_floating } | Self::Shown { was_floating } => was_floating,
+        }
+    }
+}
+
 impl Presentation {
     pub(crate) fn geometry(
         self,

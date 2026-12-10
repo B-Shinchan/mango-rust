@@ -41,8 +41,8 @@ use crate::{
     },
     tags::{TAG_COUNT, TagSet},
     window_state::{
-        AxisChange, DragOperation, Presentation, WindowDrag, constrain_floating_location,
-        requested_size,
+        AxisChange, DragOperation, Presentation, Scratchpad, WindowDrag,
+        constrain_floating_location, requested_size,
     },
 };
 
@@ -272,9 +272,16 @@ pub(crate) struct ClientWindow {
     pub(crate) geometry: Rectangle<i32, Logical>,
     pub(crate) presentation: Presentation,
     pub(crate) floating: bool,
+    pub(crate) scratchpad: Option<Scratchpad>,
     float_geometry: Option<Rectangle<i32, Logical>>,
     tiled_geometry: Rectangle<i32, Logical>,
     mapped: bool,
+}
+
+impl ClientWindow {
+    pub(crate) fn minimized(&self) -> bool {
+        matches!(self.scratchpad, Some(Scratchpad::Hidden { .. }))
+    }
 }
 
 pub(crate) struct Desktop {
@@ -329,6 +336,7 @@ impl Desktop {
                 [
                     xdg_toplevel::WmCapabilities::Fullscreen,
                     xdg_toplevel::WmCapabilities::Maximize,
+                    xdg_toplevel::WmCapabilities::Minimize,
                 ],
             ),
             layers: LayerShell::new(&display),
@@ -416,6 +424,7 @@ impl Desktop {
             tiled_geometry: Rectangle::default(),
             presentation: Presentation::Tiled,
             floating: false,
+            scratchpad: None,
             float_geometry: None,
             mapped: false,
         });
@@ -445,10 +454,12 @@ impl Desktop {
             entry.presentation = Presentation::Tiled;
             entry.tiled_geometry = Rectangle::default();
             entry.floating = false;
+            entry.scratchpad = None;
             entry.float_geometry = None;
             toplevel.with_pending_state(|pending| {
                 Presentation::Tiled.apply(pending, false);
                 pending.states.unset(xdg_toplevel::State::Resizing);
+                pending.states.unset(xdg_toplevel::State::Suspended);
                 pending.size = None;
             });
             toplevel.reset_initial_configure_sent();
@@ -498,7 +509,7 @@ impl Desktop {
         let Some(index) = self
             .windows
             .iter()
-            .position(|entry| entry.window.toplevel() == Some(surface))
+            .position(|entry| entry.window.toplevel() == Some(surface) && !entry.minimized())
         else {
             return;
         };
@@ -542,6 +553,9 @@ impl Desktop {
             }
         }
         self.windows[index].presentation = presentation;
+        if enabled {
+            self.windows[index].scratchpad = None;
+        }
         if enabled
             && self.windows[index].mapped
             && let Some(output) = &output
@@ -626,6 +640,7 @@ impl Desktop {
         };
         if self.windows[index].floating && self.windows[index].presentation == Presentation::Tiled {
             self.windows[index].floating = false;
+            self.windows[index].scratchpad = None;
         } else if !self.make_floating(index, true) {
             return;
         }
@@ -857,11 +872,145 @@ impl Desktop {
         self.output_states.state_for_mut(name.as_deref())
     }
 
+    pub(crate) fn minimize_toplevel(&mut self, surface: &ToplevelSurface) {
+        if let Some(index) = self
+            .windows
+            .iter()
+            .position(|entry| entry.window.toplevel() == Some(surface))
+        {
+            self.minimize(index);
+        }
+    }
+
+    pub(crate) fn minimize_focused(&mut self) {
+        if let Some(index) = self.focused_window_index() {
+            self.minimize(index);
+        }
+    }
+
+    fn minimize(&mut self, index: usize) {
+        let entry = &self.windows[index];
+        if !entry.mapped || entry.minimized() || self.drag.is_some_and(|drag| drag.id == entry.id) {
+            return;
+        }
+        let mut entry = self.windows.remove(index);
+        let was_floating = entry
+            .scratchpad
+            .map_or(entry.floating, Scratchpad::was_floating);
+        entry.scratchpad = Some(Scratchpad::Hidden { was_floating });
+        self.output_states.forget_focus(&entry.window);
+        self.output_states
+            .remove_client_layout_states(entry.id, &self.config.layout);
+        self.space.unmap_elem(&entry.window);
+        entry.window.set_activated(false);
+        if let Some(toplevel) = entry.window.toplevel() {
+            toplevel
+                .with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Suspended));
+            toplevel.send_pending_configure();
+        }
+        self.windows.push(entry);
+        self.relayout();
+    }
+
+    pub(crate) fn restore_minimized(&mut self) {
+        let Some(name) = self.active_output_name() else {
+            return;
+        };
+        let index = self
+            .focused_window_index()
+            .filter(|&index| {
+                matches!(
+                    self.windows[index].scratchpad,
+                    Some(Scratchpad::Shown { .. })
+                )
+            })
+            .or_else(|| {
+                self.windows.iter().position(|entry| {
+                    entry.output_name.as_ref() == Some(&name)
+                        && matches!(entry.scratchpad, Some(Scratchpad::Shown { .. }))
+                })
+            })
+            .or_else(|| self.windows.iter().position(ClientWindow::minimized));
+        let Some(index) = index else {
+            return;
+        };
+        let tags = self
+            .focused_window_index()
+            .map_or_else(|| self.view(), |index| self.windows[index].tags);
+        self.place_scratchpad(index, &name, tags, false);
+    }
+
+    pub(crate) fn toggle_scratchpad(&mut self) {
+        let Some(name) = self.active_output_name() else {
+            return;
+        };
+        if let Some(index) = self.windows.iter().position(|entry| {
+            entry.output_name.as_ref() == Some(&name)
+                && matches!(entry.scratchpad, Some(Scratchpad::Shown { .. }))
+        }) {
+            self.minimize(index);
+        } else if let Some(index) = self
+            .windows
+            .iter()
+            .rposition(|entry| entry.output_name.as_ref() == Some(&name) && entry.minimized())
+        {
+            self.place_scratchpad(index, &name, self.view(), true);
+        }
+    }
+
+    fn place_scratchpad(&mut self, index: usize, name: &str, tags: TagSet, show: bool) {
+        let geometry = if show {
+            self.space
+                .outputs()
+                .find(|output| output.name() == name)
+                .cloned()
+                .and_then(|output| {
+                    let bounds = self.space.output_geometry(&output)?;
+                    let work = self.layers.arrange(&output, bounds);
+                    let size = (
+                        work.size.w.saturating_mul(8) / 10,
+                        work.size.h.saturating_mul(9) / 10,
+                    );
+                    let location = work.loc
+                        + Point::from(((work.size.w - size.0) / 2, (work.size.h - size.1) / 2));
+                    Some(Rectangle::new(location, size.into()))
+                })
+        } else {
+            None
+        };
+        let entry = &mut self.windows[index];
+        let Some(previous) = entry.scratchpad.take() else {
+            return;
+        };
+        let was_floating = previous.was_floating();
+        entry.floating = show || was_floating;
+        entry.presentation = Presentation::Tiled;
+        entry.output_name = Some(name.to_owned());
+        entry.tags = tags;
+        if show {
+            entry.scratchpad = Some(Scratchpad::Shown { was_floating });
+        }
+        if let Some(mut geometry) = geometry {
+            if let Some(toplevel) = entry.window.toplevel() {
+                geometry.size = requested_size(toplevel, geometry.size);
+            }
+            entry.float_geometry = Some(geometry);
+        }
+        if let Some(toplevel) = entry.window.toplevel() {
+            toplevel
+                .with_pending_state(|pending| pending.states.unset(xdg_toplevel::State::Suspended));
+        }
+        let state = self.output_states.state_for_mut(Some(name));
+        state.set_focus(state.view.first(), Some(entry.window.clone()));
+        self.relayout();
+    }
+
     fn visible_for(&self, output_name: &str, view: TagSet) -> impl Iterator<Item = &Window> {
         self.windows
             .iter()
             .filter(move |entry| {
                 entry.mapped
+                    && !entry.minimized()
                     && entry.output_name.as_deref() == Some(output_name)
                     && view.intersects(entry.tags)
             })
@@ -879,6 +1028,7 @@ impl Desktop {
             .rev()
             .filter(|entry| {
                 entry.mapped
+                    && !entry.minimized()
                     && entry.output_name.as_deref() == Some(output)
                     && view.intersects(entry.tags)
             })
@@ -1008,7 +1158,7 @@ impl Desktop {
                 .iter()
                 .filter(|entry| {
                     entry.output_name.as_deref() == Some(out_name.as_str())
-                        && (!entry.mapped || !view.intersects(entry.tags))
+                        && (!entry.mapped || entry.minimized() || !view.intersects(entry.tags))
                 })
                 .map(|entry| entry.window.clone())
                 .collect();
@@ -1027,6 +1177,7 @@ impl Desktop {
                 .iter()
                 .filter(|entry| {
                     entry.mapped
+                        && !entry.minimized()
                         && entry.output_name.as_deref() == Some(out_name.as_str())
                         && view.intersects(entry.tags)
                 })
@@ -1384,6 +1535,17 @@ impl Desktop {
     pub(crate) fn set_layout(&mut self, layout: Layout) {
         let name = self.active_output_name();
         self.output_states.set_layout(name.as_deref(), layout);
+        let view = self.view();
+        let scrolling = scroller_orientation(layout).is_some();
+        for entry in &mut self.windows {
+            if entry.output_name == name
+                && !entry.minimized()
+                && entry.tags.intersects(view)
+                && (!scrolling || entry.floating)
+            {
+                entry.presentation = Presentation::Tiled;
+            }
+        }
         self.relayout();
     }
 

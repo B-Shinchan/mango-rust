@@ -43,6 +43,9 @@ pub(super) enum Action {
     ResizeWin(AxisChange, AxisChange),
     MoveWin(AxisChange, AxisChange),
     ToggleFloating,
+    Minimize,
+    RestoreMinimized,
+    ToggleScratchpad,
     SetProportion(f32),
     SwitchProportionPreset,
     ScrollerStack(StackDirection),
@@ -230,6 +233,9 @@ impl Action {
             ["movewin", x, y] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::parse(y)?),
             ["movewin", x] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::Relative(0)),
             ["togglefloating"] => Self::ToggleFloating,
+            ["minimized"] => Self::Minimize,
+            ["restore_minimized"] => Self::RestoreMinimized,
+            ["toggle_scratchpad"] => Self::ToggleScratchpad,
             ["set_proportion", proportion] => {
                 let p = proportion
                     .parse::<f32>()
@@ -268,6 +274,9 @@ impl Action {
             Self::ResizeWin(width, height) => desktop.resize_focused(width, height),
             Self::MoveWin(x, y) => desktop.move_focused(x, y),
             Self::ToggleFloating => desktop.toggle_floating(),
+            Self::Minimize => desktop.minimize_focused(),
+            Self::RestoreMinimized => desktop.restore_minimized(),
+            Self::ToggleScratchpad => desktop.toggle_scratchpad(),
             Self::SetProportion(proportion) => desktop.set_proportion(proportion),
             Self::SwitchProportionPreset => desktop.switch_proportion_preset(),
             Self::ScrollerStack(dir) => desktop.scroller_stack(dir),
@@ -292,7 +301,9 @@ fn client_count_for(desktop: &Desktop, output_name: &str, tags: TagSet) -> usize
     desktop
         .mapped_windows()
         .filter(|entry| {
-            entry.output_name.as_deref() == Some(output_name) && entry.tags.intersects(tags)
+            !entry.minimized()
+                && entry.output_name.as_deref() == Some(output_name)
+                && entry.tags.intersects(tags)
         })
         .count()
 }
@@ -399,20 +410,23 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
         .output_name
         .clone()
         .or_else(|| desktop.space.outputs().next().map(Output::name));
-    let is_visible = monitor_name
-        .as_deref()
-        .map_or_else(|| desktop.view(), |name| desktop.view_for(name))
-        .intersects(entry.tags);
+    let is_visible = !entry.minimized()
+        && monitor_name
+            .as_deref()
+            .map_or_else(|| desktop.view(), |name| desktop.view_for(name))
+            .intersects(entry.tags);
     json!({
         "id": entry.id, "pid": pid, "title": title, "appid": appid,
         "monitor": monitor_name,
-        "tags": entry.tags.numbers().collect::<Vec<_>>(),
+        "tags": if entry.minimized() { Vec::new() } else { entry.tags.numbers().collect::<Vec<_>>() },
         "is_xwayland": false,
         "is_visible": is_visible,
         "is_focused": desktop.focused() == Some(&entry.window),
         "is_fullscreen": entry.presentation == Presentation::Fullscreen,
         "is_maximized": entry.presentation == Presentation::Maximized,
         "is_floating": entry.floating,
+        "is_minimized": entry.minimized(),
+        "is_scratchpad": entry.scratchpad.is_some(),
         "x": geometry.loc.x, "y": geometry.loc.y,
         "width": geometry.size.w, "height": geometry.size.h,
     })
