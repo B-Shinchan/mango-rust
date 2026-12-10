@@ -46,13 +46,23 @@ for global in wl_compositor wl_shm wl_seat wl_output xdg_wm_base; do
     grep -F "'$global'" "$runtime_dir/globals"
 done
 
-WAYLAND_DEBUG=client weston-simple-shm >"$runtime_dir/client.log" 2>&1 &
+client_bin="weston-simple-shm"
+if ! command -v "$client_bin" >/dev/null 2>&1; then
+    for candidate in weston-presentation-shm weston-flower; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            client_bin="$candidate"
+            break
+        fi
+    done
+fi
+
+WAYLAND_DEBUG=client "$client_bin" >"$runtime_dir/client.log" 2>&1 &
 client_pid=$!
 client_ready=no
 for _ in {1..80}; do
-    if grep -Eq 'wl_callback@[0-9]+\.done\(' "$runtime_dir/client.log" &&
-        grep -Eq 'xdg_surface@[0-9]+\.ack_configure\(' "$runtime_dir/client.log" &&
-        grep -Eq 'wl_buffer@[0-9]+\.release\(' "$runtime_dir/client.log"; then
+    if grep -Eq 'wl_callback[@#][0-9]+\.done\(' "$runtime_dir/client.log" &&
+        grep -Eq 'xdg_surface[@#][0-9]+\.ack_configure\(' "$runtime_dir/client.log" &&
+        grep -Eq 'wl_buffer[@#][0-9]+\.release\(' "$runtime_dir/client.log"; then
         kill -0 "$compositor_pid"
         kill -0 "$client_pid"
         client_ready=yes

@@ -21,15 +21,21 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Install nested backend dependencies
+      - name: Install build and nested backend dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 wayland-utils weston xauth xvfb
+          sudo apt-get install -y \
+            libcairo2-dev libdrm-dev libegl-dev libgbm-dev libgl1-mesa-dri \
+            libglib2.0-dev libinput-dev libpangocairo-1.0-dev libpixman-1-dev \
+            libseat-dev libudev-dev libwayland-dev libx11-xcb-dev \
+            libxcb-composite0-dev libxcb-res0-dev libxkbcommon-dev \
+            libxkbcommon-x11-0 pkg-config wayland-utils weston xauth xvfb xwayland
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - name: Build and test
         run: |
           cargo +stable build --locked
           cargo +stable test --locked
+          cargo +stable check --locked --no-default-features
           cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Run nested compositor with software rendering
         run: env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a bash rust/smoke-test.sh target/debug/mango-rust target/debug/mmsg
