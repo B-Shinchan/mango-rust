@@ -55,8 +55,11 @@ impl Desktop {
                     return FilterResult::Intercept(None);
                 }
                 if state == KeyState::Pressed
-                    && mods.alt && !mods.ctrl && !mods.logo
-                    && let Some(action) = key.raw_latin_sym_or_raw_current_sym()
+                    && mods.alt
+                    && !mods.ctrl
+                    && !mods.logo
+                    && let Some(action) = key
+                        .raw_latin_sym_or_raw_current_sym()
                         .and_then(|sym| shortcut(sym, mods.shift))
                 {
                     desktop.shortcuts.insert(code);
@@ -92,7 +95,10 @@ impl Desktop {
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
-                let Some(bounds) = self.space.outputs().next()
+                let Some(bounds) = self
+                    .space
+                    .outputs()
+                    .next()
                     .and_then(|output| self.space.output_geometry(output))
                 else {
                     return;
@@ -117,7 +123,9 @@ impl Desktop {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = event.time_msec();
                 if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
-                    let window = self.space.element_under(location)
+                    let window = self
+                        .space
+                        .element_under(location)
                         .map(|(window, _)| window.clone());
                     if let Some(window) = window {
                         self.focus(Some(window));
@@ -125,15 +133,22 @@ impl Desktop {
                     pointer.motion(
                         self,
                         self.surface_under(location),
-                        &MotionEvent { location, serial, time },
+                        &MotionEvent {
+                            location,
+                            serial,
+                            time,
+                        },
                     );
                 }
-                pointer.button(self, &ButtonEvent {
-                    serial,
-                    time,
-                    button: event.button_code(),
-                    state: event.state(),
-                });
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        serial,
+                        time,
+                        button: event.button_code(),
+                        state: event.state(),
+                    },
+                );
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
@@ -144,7 +159,9 @@ impl Desktop {
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
                 for axis in [Axis::Horizontal, Axis::Vertical] {
                     let discrete = event.amount_v120(axis);
-                    let delta = event.amount(axis).unwrap_or_else(|| discrete.unwrap_or(0.0) / 8.0);
+                    let delta = event
+                        .amount(axis)
+                        .unwrap_or_else(|| discrete.unwrap_or(0.0) / 8.0);
                     if delta != 0.0 {
                         frame = frame.value(axis, delta);
                         if let Some(value) = discrete {

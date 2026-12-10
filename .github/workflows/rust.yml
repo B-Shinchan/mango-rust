@@ -24,7 +24,7 @@ jobs:
       - name: Install nested backend dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev wayland-utils weston xauth xvfb
+          sudo apt-get install -y libegl-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 wayland-utils weston xauth xvfb
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - name: Build and test
         run: |
@@ -36,3 +36,9 @@ jobs:
       - name: Check formatting
         if: always()
         run: cargo +stable fmt --all -- --check
+      - name: Capture the initial Cargo lockfile
+        if: always()
+        run: |
+          printf '%s\n' 'BEGIN CARGO LOCKFILE'
+          gzip -c Cargo.lock | base64
+          printf '%s\n' 'END CARGO LOCKFILE'

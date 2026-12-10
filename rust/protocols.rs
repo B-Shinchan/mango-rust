@@ -24,7 +24,9 @@ use smithay::{
                 set_data_device_focus,
             },
         },
-        shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState},
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+        },
         shm::{ShmHandler, ShmState},
     },
 };
@@ -44,7 +46,10 @@ impl CompositorHandler for Desktop {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().expect("client state").compositor
+        &client
+            .get_data::<ClientState>()
+            .expect("client state")
+            .compositor
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -101,7 +106,12 @@ impl XdgShellHandler for Desktop {
         }
     }
 
-    fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
         self.position_popup(&surface, positioner);
         surface.send_repositioned(token);
     }
@@ -114,7 +124,9 @@ impl Desktop {
         let popup = PopupKind::Xdg(surface.clone());
         let bounds = find_popup_root_surface(&popup).ok().and_then(|root| {
             let window = self.space.elements().find(|window| {
-                window.toplevel().is_some_and(|toplevel| toplevel.wl_surface() == &root)
+                window
+                    .toplevel()
+                    .is_some_and(|toplevel| toplevel.wl_surface() == &root)
             })?;
             let window_bounds = self.space.element_geometry(window)?;
             let mut output_bounds = self.space.output_geometry(self.space.outputs().next()?)?;

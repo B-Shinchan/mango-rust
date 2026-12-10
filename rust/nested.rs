@@ -42,7 +42,10 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
     let (mut backend, host) = winit::init::<GlesRenderer>()?;
     backend.window().set_title("Mango Rust");
 
-    let mode = Mode { size: backend.window_size(), refresh: 60_000 };
+    let mode = Mode {
+        size: backend.window_size(),
+        refresh: 60_000,
+    };
     let output = Output::new(
         "MANGO-NESTED-1".into(),
         PhysicalProperties {
@@ -53,7 +56,12 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
         },
     );
     output.create_global::<Desktop>(&desktop.display);
-    output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
+    output.change_current_state(
+        Some(mode),
+        Some(Transform::Flipped180),
+        None,
+        Some((0, 0).into()),
+    );
     output.set_preferred(mode);
     desktop.space.map_output(&output, (0, 0));
     let mut damage = OutputDamageTracker::from_output(&output);
@@ -79,7 +87,9 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
             .spawn()
-            .map_err(|error| io::Error::new(error.kind(), format!("starting {program:?}: {error}")))?;
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("starting {program:?}: {error}"))
+            })?;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -93,7 +103,10 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
     loop {
         event_loop.dispatch(None, &mut ready)?;
         for stream in ready.clients.drain(..) {
-            if let Err(error) = desktop.display.insert_client(stream, Arc::new(ClientState::default())) {
+            if let Err(error) = desktop
+                .display
+                .insert_client(stream, Arc::new(ClientState::default()))
+            {
                 eprintln!("mango-rust: could not accept client: {error}");
             }
         }
@@ -117,7 +130,13 @@ pub(crate) fn run(command: &[OsString]) -> Result<(), Box<dyn Error>> {
                     backend.window().request_redraw();
                 }
                 WinitEvent::Redraw => {
-                    draw(&mut backend, &mut desktop, &output, &mut damage, start.elapsed())?;
+                    draw(
+                        &mut backend,
+                        &mut desktop,
+                        &output,
+                        &mut damage,
+                        start.elapsed(),
+                    )?;
                 }
                 _ => {}
             }
@@ -158,7 +177,9 @@ fn draw(
     backend.submit(Some(&[Rectangle::from_size(size)]))?;
 
     for window in desktop.space.elements() {
-        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+            Some(output.clone())
+        });
     }
     Ok(())
 }

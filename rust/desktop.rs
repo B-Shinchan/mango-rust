@@ -82,7 +82,10 @@ impl Desktop {
 
     pub(crate) fn update_window(&mut self, root: &WlSurface, root_commit: bool, buffered: bool) {
         let Some(entry) = self.windows.iter_mut().find(|entry| {
-            entry.window.toplevel().is_some_and(|w| w.wl_surface() == root)
+            entry
+                .window
+                .toplevel()
+                .is_some_and(|w| w.wl_surface() == root)
         }) else {
             return;
         };
@@ -112,7 +115,10 @@ impl Desktop {
 
     pub(crate) fn remove_window(&mut self, surface: &WlSurface) {
         let Some(index) = self.windows.iter().position(|entry| {
-            entry.window.toplevel().is_some_and(|w| w.wl_surface() == surface)
+            entry
+                .window
+                .toplevel()
+                .is_some_and(|w| w.wl_surface() == surface)
         }) else {
             return;
         };
@@ -157,7 +163,10 @@ impl Desktop {
             }
         }
         let layout = self.layouts[self.tag];
-        for (window, tile) in visible.iter().zip(layout.arrange(bounds.size, visible.len())) {
+        for (window, tile) in visible
+            .iter()
+            .zip(layout.arrange(bounds.size, visible.len()))
+        {
             if let Some(toplevel) = window.toplevel() {
                 toplevel.with_pending_state(|state| {
                     state.size = Some(tile.size);
@@ -167,7 +176,8 @@ impl Desktop {
                     state.states.set(xdg_toplevel::State::TiledBottom);
                 });
             }
-            self.space.map_element(window.clone(), tile.loc + bounds.loc, false);
+            self.space
+                .map_element(window.clone(), tile.loc + bounds.loc, false);
         }
 
         let focus = self.focus_by_tag[self.tag]
@@ -204,13 +214,18 @@ impl Desktop {
             .as_ref()
             .and_then(|focus| windows.iter().position(|window| window == focus));
         if let Some(first) = windows.first() {
-            let next = current.and_then(|index| windows.get(index + 1)).unwrap_or(first);
+            let next = current
+                .and_then(|index| windows.get(index + 1))
+                .unwrap_or(first);
             self.focus(Some(next.clone()));
         }
     }
 
     pub(crate) fn close_focused(&self) {
-        if let Some(toplevel) = self.focus_by_tag[self.tag].as_ref().and_then(Window::toplevel) {
+        if let Some(toplevel) = self.focus_by_tag[self.tag]
+            .as_ref()
+            .and_then(Window::toplevel)
+        {
             toplevel.send_close();
         }
     }

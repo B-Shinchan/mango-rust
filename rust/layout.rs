@@ -71,7 +71,10 @@ mod tests {
     #[test]
     fn monocle_gives_each_window_the_same_geometry() {
         let single = Layout::Tile.arrange((1280, 800).into(), 1)[0];
-        assert_eq!(Layout::Monocle.arrange((1280, 800).into(), 3), vec![single; 3]);
+        assert_eq!(
+            Layout::Monocle.arrange((1280, 800).into(), 3),
+            vec![single; 3]
+        );
     }
 
     #[test]
