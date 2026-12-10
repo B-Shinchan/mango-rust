@@ -1,4 +1,5 @@
 mod arrangement;
+mod tag_navigation;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "xwayland")]

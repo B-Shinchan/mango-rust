@@ -3,6 +3,12 @@ use crate::common::types::{MAX_TAGS, tag_mask};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TagSet(u32);
 
+#[derive(Clone, Copy)]
+pub(crate) enum TagDirection {
+    Previous,
+    Next,
+}
+
 impl TagSet {
     pub(crate) const FIRST: Self = Self(1);
 
@@ -41,6 +47,22 @@ impl TagSet {
         self.0 & !tag_mask(count as u32) == 0
     }
 
+    pub(crate) fn shift(
+        self,
+        direction: TagDirection,
+        count: usize,
+        last: usize,
+        wrap: bool,
+    ) -> Option<Self> {
+        let mask = match direction {
+            TagDirection::Previous if wrap && self.0 == 1 => 1 << (last - 1),
+            TagDirection::Previous => self.0 >> 1,
+            TagDirection::Next if wrap && self.first() + 1 >= last => 1,
+            TagDirection::Next => (self.0 << 1) & tag_mask(count as u32),
+        };
+        (mask != 0 && mask != self.0).then_some(Self(mask))
+    }
+
     pub(crate) fn toggle(self, other: Self) -> Self {
         let mask = self.0 ^ other.0;
         if mask == 0 { self } else { Self(mask) }
@@ -49,7 +71,7 @@ impl TagSet {
 
 #[cfg(test)]
 mod tests {
-    use super::TagSet;
+    use super::{TagDirection, TagSet};
 
     #[test]
     fn toggling_matches_windows_on_any_visible_tag() {
@@ -79,5 +101,28 @@ mod tests {
         assert_eq!(tags.numbers().collect::<Vec<_>>(), [1, 16, 31]);
         assert!(TagSet::parse("0").is_none());
         assert!(TagSet::parse("32").is_none());
+    }
+
+    #[test]
+    fn shifting_preserves_multi_tag_views_and_wraps_at_the_configured_limit() {
+        let view = TagSet::parse("2|4").unwrap();
+        assert_eq!(
+            view.shift(TagDirection::Previous, 5, 5, false),
+            TagSet::parse("1|3")
+        );
+        assert_eq!(
+            view.shift(TagDirection::Next, 5, 5, false),
+            TagSet::parse("3|5")
+        );
+        let highest = TagSet::single(30);
+        assert_eq!(highest.shift(TagDirection::Next, 31, 31, false), None);
+        assert_eq!(
+            highest.shift(TagDirection::Next, 31, 31, true),
+            Some(TagSet::FIRST)
+        );
+        assert_eq!(
+            TagSet::FIRST.shift(TagDirection::Previous, 31, 31, true),
+            Some(highest)
+        );
     }
 }

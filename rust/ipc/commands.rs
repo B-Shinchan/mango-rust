@@ -11,7 +11,7 @@ use crate::{
     desktop::{ClientWindow, Desktop},
     layout::{Layout, dwindle::SplitDirectionMode, scroll::StackDirection},
     output_navigation::{MonitorTarget, cardinal_direction},
-    tags::TagSet,
+    tags::{TagDirection, TagSet},
     window_state::{AxisChange, Presentation},
 };
 
@@ -39,6 +39,7 @@ pub(super) enum Query {
 
 pub(super) enum Action {
     View(TagSet, bool),
+    ViewAdjacent(TagDirection, bool),
     Retag(TagSet, bool),
     Layout(Layout),
     FocusStack(bool),
@@ -242,6 +243,14 @@ impl Action {
                     _ => Self::Retag(tags, true),
                 }
             }
+            ["viewtoleft"] => Self::ViewAdjacent(TagDirection::Previous, false),
+            ["viewtoright"] => Self::ViewAdjacent(TagDirection::Next, false),
+            ["viewtoleft_have_client" | "viewprev_have_client"] => {
+                Self::ViewAdjacent(TagDirection::Previous, true)
+            }
+            ["viewtoright_have_client" | "viewnext_have_client"] => {
+                Self::ViewAdjacent(TagDirection::Next, true)
+            }
             ["setlayout", name] => {
                 Self::Layout(Layout::from_name(name).ok_or("unsupported layout")?)
             }
@@ -310,6 +319,9 @@ impl Action {
             }
             Self::View(tags, false) => desktop.set_view(tags),
             Self::View(tags, true) => desktop.toggle_view(tags),
+            Self::ViewAdjacent(direction, occupied_only) => {
+                desktop.view_adjacent_tags(direction, occupied_only);
+            }
             Self::Retag(tags, toggle) => desktop.retag_focused(tags, toggle),
             Self::Layout(layout) => desktop.set_layout(layout),
             Self::FocusStack(backwards) => desktop.cycle_focus(backwards),

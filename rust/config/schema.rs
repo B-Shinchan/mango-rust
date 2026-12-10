@@ -281,7 +281,11 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("circle_layout", DEFER_WM, GlobalValueKind::StringList),
     opt!("new_is_master", DEFER_WM, GlobalValueKind::BoolInt),
     opt!("tag_num", OptionHandling::Applied),
-    opt!("tag_gather", DEFER_WM, GlobalValueKind::BoolInt),
+    opt!(
+        "tag_gather",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!(
         "center_master_overspread",
         DEFER_WM,
@@ -315,7 +319,11 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("xwayland_persistence", DEFER_WM, GlobalValueKind::BoolInt),
     opt!("xwayland_ignore_scale", DEFER_WM, GlobalValueKind::BoolInt),
     opt!("sync_obj_enable", DEFER_OUTPUT, GlobalValueKind::BoolInt),
-    opt!("tag_carousel", DEFER_WM, GlobalValueKind::BoolInt),
+    opt!(
+        "tag_carousel",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!("allow_tearing", DEFER_OUTPUT),
     opt!("hdr_depth", DEFER_OUTPUT),
     opt!(
@@ -783,6 +791,16 @@ fn apply_layout_option(
                 errors,
             ) {
                 layout.tag_count = count as usize;
+            }
+        }
+        "tag_carousel" => {
+            if let Some(value) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.tag_carousel = value;
+            }
+        }
+        "tag_gather" => {
+            if let Some(value) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.tag_gather = value;
             }
         }
         "gap_inner_horizontal" => {

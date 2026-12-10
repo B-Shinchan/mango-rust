@@ -30,6 +30,8 @@ pub enum ConfigSourceKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutConfig {
     pub tag_count: usize,
+    pub tag_carousel: bool,
+    pub tag_gather: bool,
     pub gap_inner_horizontal: i32,
     pub gap_inner_vertical: i32,
     pub gap_outer_horizontal: i32,
@@ -61,6 +63,8 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             tag_count: 9,
+            tag_carousel: false,
+            tag_gather: false,
             gap_inner_horizontal: 5,
             gap_inner_vertical: 5,
             gap_outer_horizontal: 10,
