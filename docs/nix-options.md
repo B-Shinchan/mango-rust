@@ -57,7 +57,7 @@ package
 *Default:*
 
 ```nix
-<derivation mango-nightly>
+<derivation mango-0.1.0-alpha.1>
 ```
 
 *Declared by:*
@@ -131,7 +131,7 @@ package
 *Default:*
 
 ```nix
-<derivation mango-nightly>
+<derivation mango-0.1.0-alpha.1>
 ```
 
 *Declared by:*
