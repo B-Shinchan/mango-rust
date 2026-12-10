@@ -1,5 +1,0 @@
-{
-  "name": "Mango",
-  "description": "Interactive web simulator for the Mango Wayland tiling compositor with all 14 layouts, multi-tag workspaces, mmsg IPC console, and config validator.",
-  "requestFramePermissions": []
-}
