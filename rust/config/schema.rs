@@ -42,8 +42,6 @@ pub(crate) struct GlobalOptionSpec {
 
 const DEFER_ANIMATION: OptionHandling =
     OptionHandling::Deferred("window/layer/tag animations are not implemented yet");
-const DEFER_SCROLLER: OptionHandling =
-    OptionHandling::Deferred("scroller layout engine is not implemented yet");
 const DEFER_WM: OptionHandling =
     OptionHandling::Deferred("advanced focus/workspace/scratchpad/bar behavior is pending");
 const DEFER_RENDER: OptionHandling =
@@ -217,40 +215,43 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         GlobalValueKind::CurveOrEasing
     ),
     // Scroller
-    opt!("scroller_structs", DEFER_SCROLLER),
-    opt!("scroller_default_proportion", DEFER_SCROLLER),
-    opt!("scroller_default_proportion_single", DEFER_SCROLLER),
+    opt!("scroller_structs", OptionHandling::Applied),
+    opt!("scroller_default_proportion", OptionHandling::Applied),
+    opt!(
+        "scroller_default_proportion_single",
+        OptionHandling::Applied
+    ),
     opt!(
         "scroller_ignore_proportion_single",
-        DEFER_SCROLLER,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "scroller_focus_center",
-        DEFER_SCROLLER,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "scroller_prefer_center",
-        DEFER_SCROLLER,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "scroller_prefer_overspread",
-        DEFER_SCROLLER,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "scroller_proportion_preset",
-        DEFER_SCROLLER,
+        OptionHandling::Applied,
         GlobalValueKind::StringList
     ),
     opt!(
         "edge_scroller_pointer_focus",
-        DEFER_SCROLLER,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
-    opt!("edge_scroller_focus_allow_speed", DEFER_SCROLLER),
+    opt!("edge_scroller_focus_allow_speed", OptionHandling::Applied),
     // Dwindle
     opt!("dwindle_vertical_split", OptionHandling::Applied),
     opt!("dwindle_horizontal_split", OptionHandling::Applied),
@@ -810,6 +811,83 @@ fn apply_layout_option(
                 layout.default_master_count = v as usize;
             }
         }
+        "scroller_structs" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 1000, file, line, raw_line, errors) {
+                layout.scroller_structs = v;
+            }
+        }
+        "scroller_default_proportion" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, 0.1, 1.0, file, line, raw_line, errors)
+            {
+                layout.scroller_default_proportion = v;
+            }
+        }
+        "scroller_default_proportion_single" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, 0.1, 1.0, file, line, raw_line, errors)
+            {
+                layout.scroller_default_proportion_single = v;
+            }
+        }
+        "scroller_ignore_proportion_single" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.scroller_ignore_proportion_single = v;
+            }
+        }
+        "scroller_focus_center" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.scroller_focus_center = v;
+            }
+        }
+        "scroller_prefer_center" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.scroller_prefer_center = v;
+            }
+        }
+        "scroller_prefer_overspread" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.scroller_prefer_overspread = v;
+            }
+        }
+        "scroller_proportion_preset" => {
+            let mut presets = Vec::new();
+            let mut valid = true;
+            for item in trimmed.split(',') {
+                let token = item.trim();
+                if token.is_empty() {
+                    errors.record_error(
+                        Some(file),
+                        line,
+                        Some(raw_line),
+                        "empty float element in 'scroller_proportion_preset'",
+                    );
+                    valid = false;
+                    break;
+                }
+                if let Some(v) =
+                    parse_ranged_f32(key, token, 0.1, 1.0, file, line, raw_line, errors)
+                {
+                    presets.push(v);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                layout.scroller_proportion_preset = presets;
+            }
+        }
+        "edge_scroller_pointer_focus" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.edge_scroller_pointer_focus = v;
+            }
+        }
+        "edge_scroller_focus_allow_speed" => {
+            if let Some(v) =
+                parse_ranged_f32(key, trimmed, 0.0, 1000.0, file, line, raw_line, errors)
+            {
+                layout.edge_scroller_focus_allow_speed = v;
+            }
+        }
         "dwindle_vertical_split" => {
             if let Some(v) = parse_ranged_i32(key, trimmed, 0, 2, file, line, raw_line, errors) {
                 layout.dwindle_vertical_split = v;
@@ -1060,13 +1138,6 @@ pub(crate) fn parse_tag_rule_pairs(
             "layout_name" => {
                 if let Some(desc) = LayoutDescriptor::by_name(val) {
                     rule.layout_name = Some(desc.name.to_owned());
-                    if crate::layout::Layout::from_name(desc.name).is_none() {
-                        deferred_notes.push(DeferredNote {
-                            key: "tag_rule.layout_name(scroller)",
-                            line,
-                            reason: "scroller layout engines are not implemented yet",
-                        });
-                    }
                 } else {
                     errors.record_error(
                         Some(file),
@@ -1165,24 +1236,48 @@ pub(crate) fn parse_tag_rule_pairs(
                     has_error = true;
                 }
             }
-            "scroller_default_proportion" | "scroller_default_proportion_single" => {
-                if parse_ranged_f32(key, val, 0.0, 1.0, file, line, raw_line, errors).is_some() {
-                    deferred_notes.push(DeferredNote {
-                        key: "tag_rule.scroller_proportion",
-                        line,
-                        reason: "scroller layout engine is not implemented yet",
-                    });
+            "scroller_default_proportion" => {
+                if let Some(v) = parse_ranged_f32(
+                    "tag_rule.scroller_default_proportion",
+                    val,
+                    0.0,
+                    1.0,
+                    file,
+                    line,
+                    raw_line,
+                    errors,
+                ) {
+                    rule.scroller_default_proportion = Some(v);
+                } else {
+                    has_error = true;
+                }
+            }
+            "scroller_default_proportion_single" => {
+                if let Some(v) = parse_ranged_f32(
+                    "tag_rule.scroller_default_proportion_single",
+                    val,
+                    0.0,
+                    1.0,
+                    file,
+                    line,
+                    raw_line,
+                    errors,
+                ) {
+                    rule.scroller_default_proportion_single = Some(v);
                 } else {
                     has_error = true;
                 }
             }
             "scroller_ignore_proportion_single" => {
-                if parse_strict_bool(key, val, file, line, raw_line, errors).is_some() {
-                    deferred_notes.push(DeferredNote {
-                        key: "tag_rule.scroller_ignore_proportion_single",
-                        line,
-                        reason: "scroller layout engine is not implemented yet",
-                    });
+                if let Some(v) = parse_strict_bool(
+                    "tag_rule.scroller_ignore_proportion_single",
+                    val,
+                    file,
+                    line,
+                    raw_line,
+                    errors,
+                ) {
+                    rule.scroller_ignore_proportion_single = Some(v);
                 } else {
                     has_error = true;
                 }

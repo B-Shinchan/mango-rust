@@ -27,7 +27,7 @@ pub enum ConfigSourceKind {
 }
 
 /// Runtime layout and gap parameters matching Mango `0.19.13` (`config.*` defaults).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayoutConfig {
     pub gap_inner_horizontal: i32,
     pub gap_inner_vertical: i32,
@@ -37,6 +37,16 @@ pub struct LayoutConfig {
     pub default_master_factor: f32,
     pub default_master_count: usize,
     pub monocle_no_gap: bool,
+    pub scroller_structs: i32,
+    pub scroller_default_proportion: f32,
+    pub scroller_default_proportion_single: f32,
+    pub scroller_ignore_proportion_single: bool,
+    pub scroller_focus_center: bool,
+    pub scroller_prefer_center: bool,
+    pub scroller_prefer_overspread: bool,
+    pub scroller_proportion_preset: Vec<f32>,
+    pub edge_scroller_pointer_focus: bool,
+    pub edge_scroller_focus_allow_speed: f32,
     pub dwindle_vertical_split: i32,
     pub dwindle_horizontal_split: i32,
     pub dwindle_preserve_split: bool,
@@ -57,6 +67,16 @@ impl Default for LayoutConfig {
             default_master_factor: 0.55,
             default_master_count: 1,
             monocle_no_gap: false,
+            scroller_structs: 20,
+            scroller_default_proportion: 0.9,
+            scroller_default_proportion_single: 1.0,
+            scroller_ignore_proportion_single: true,
+            scroller_focus_center: false,
+            scroller_prefer_center: false,
+            scroller_prefer_overspread: true,
+            scroller_proportion_preset: Vec::new(),
+            edge_scroller_pointer_focus: true,
+            edge_scroller_focus_allow_speed: 0.0,
             dwindle_vertical_split: 1,
             dwindle_horizontal_split: 1,
             dwindle_preserve_split: false,
@@ -76,6 +96,9 @@ pub struct TagRuleConfig {
     pub layout_name: Option<String>,
     pub master_count: Option<usize>,
     pub master_factor: Option<f32>,
+    pub scroller_default_proportion: Option<f32>,
+    pub scroller_default_proportion_single: Option<f32>,
+    pub scroller_ignore_proportion_single: Option<bool>,
     pub monitor_name: Option<String>,
     pub monitor_make: Option<String>,
     pub monitor_model: Option<String>,
@@ -94,12 +117,15 @@ pub struct MonitorMatch<'a> {
     pub serial: Option<&'a str>,
 }
 
-/// Effective layout, master count, and master factor resolved for one tag slot.
+/// Effective layout, master, and scroller defaults resolved for one tag slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedTagSettings {
     pub layout: Layout,
     pub master_count: usize,
     pub master_factor: f32,
+    pub scroller_default_proportion: f32,
+    pub scroller_default_proportion_single: f32,
+    pub scroller_ignore_proportion_single: bool,
 }
 
 /// Parsed valid option/rule/binding that cannot yet be applied by the Rust runtime.
@@ -169,6 +195,9 @@ impl MangoConfig {
             layout: Layout::default(),
             master_count: self.layout.default_master_count,
             master_factor: self.layout.default_master_factor,
+            scroller_default_proportion: self.layout.scroller_default_proportion,
+            scroller_default_proportion_single: self.layout.scroller_default_proportion_single,
+            scroller_ignore_proportion_single: self.layout.scroller_ignore_proportion_single,
         };
         if !(1..=TAG_COUNT).contains(&tag_number) {
             return resolved;
@@ -188,6 +217,19 @@ impl MangoConfig {
             }
             if let Some(factor) = rule.master_factor {
                 resolved.master_factor = factor;
+            }
+            if let Some(prop) = rule.scroller_default_proportion
+                && prop > 0.0
+            {
+                resolved.scroller_default_proportion = prop;
+            }
+            if let Some(prop) = rule.scroller_default_proportion_single
+                && prop > 0.0
+            {
+                resolved.scroller_default_proportion_single = prop;
+            }
+            if let Some(ignore) = rule.scroller_ignore_proportion_single {
+                resolved.scroller_ignore_proportion_single = ignore;
             }
         }
         resolved
@@ -240,7 +282,7 @@ impl fmt::Display for LayoutConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "gappih={} gappiv={} gappoh={} gappov={} smart_gaps={} mfact={:.2} nmaster={} monocle_no_gap={} dwindle_ratio={:.2}",
+            "gappih={} gappiv={} gappoh={} gappov={} smart_gaps={} mfact={:.2} nmaster={} monocle_no_gap={} scroller_prop={:.2} dwindle_ratio={:.2}",
             self.gap_inner_horizontal,
             self.gap_inner_vertical,
             self.gap_outer_horizontal,
@@ -249,6 +291,7 @@ impl fmt::Display for LayoutConfig {
             self.default_master_factor,
             self.default_master_count,
             self.monocle_no_gap,
+            self.scroller_default_proportion,
             self.dwindle_split_ratio
         )
     }

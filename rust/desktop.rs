@@ -25,9 +25,18 @@ use crate::{
     layout::{
         Layout, compute_effective_area,
         dwindle::{DwindleTree, SplitDirectionMode},
+        scroll::{ScrollOrientation, ScrollerState, StackDirection, TagScrollerDefaults},
     },
     tags::{TAG_COUNT, TagSet},
 };
+
+fn scroller_orientation(layout: Layout) -> Option<ScrollOrientation> {
+    match layout {
+        Layout::Scroller => Some(ScrollOrientation::Horizontal),
+        Layout::VerticalScroller => Some(ScrollOrientation::Vertical),
+        _ => None,
+    }
+}
 
 pub(crate) type DmabufValidator = Box<dyn FnMut(&Dmabuf) -> bool>;
 
@@ -37,9 +46,11 @@ pub(crate) struct OutputState {
     pub(crate) layouts: [Layout; TAG_COUNT],
     pub(crate) master_counts: [usize; TAG_COUNT],
     pub(crate) master_factors: [f32; TAG_COUNT],
+    pub(crate) scroller_defaults: [TagScrollerDefaults; TAG_COUNT],
     pub(crate) focus_by_tag: [Option<Window>; TAG_COUNT],
     pub(crate) prev_focus_by_tag: [Option<Window>; TAG_COUNT],
     pub(crate) dwindle_trees: [Option<DwindleTree>; TAG_COUNT],
+    pub(crate) scroller_states: [Option<ScrollerState>; TAG_COUNT],
 }
 
 impl OutputState {
@@ -57,9 +68,18 @@ impl OutputState {
                     .resolve_tag_settings(index + 1, monitor)
                     .master_factor
             }),
+            scroller_defaults: std::array::from_fn(|index| {
+                let resolved = config.resolve_tag_settings(index + 1, monitor);
+                TagScrollerDefaults {
+                    default_proportion: resolved.scroller_default_proportion,
+                    default_proportion_single: resolved.scroller_default_proportion_single,
+                    ignore_proportion_single: resolved.scroller_ignore_proportion_single,
+                }
+            }),
             focus_by_tag: std::array::from_fn(|_| None),
             prev_focus_by_tag: std::array::from_fn(|_| None),
             dwindle_trees: std::array::from_fn(|_| None),
+            scroller_states: std::array::from_fn(|_| None),
         }
     }
 
@@ -178,18 +198,22 @@ impl OutputRegistry {
         }
     }
 
-    pub(crate) fn remove_dwindle_client(&mut self, client_id: u64, cfg: &LayoutConfig) {
-        for tree in self.default_state.dwindle_trees.iter_mut().flatten() {
-            tree.remove(client_id, cfg);
-        }
-        for state in self.outputs.values_mut() {
+    pub(crate) fn remove_client_layout_states(&mut self, client_id: u64, cfg: &LayoutConfig) {
+        let clear_state = |state: &mut OutputState| {
             for tree in state.dwindle_trees.iter_mut().flatten() {
                 tree.remove(client_id, cfg);
             }
+            for scroller in state.scroller_states.iter_mut().flatten() {
+                scroller.remove_client(client_id);
+            }
+        };
+        clear_state(&mut self.default_state);
+        for state in self.outputs.values_mut() {
+            clear_state(state);
         }
     }
 
-    pub(crate) fn prune_dwindle_client_untagged(
+    pub(crate) fn prune_client_untagged_states(
         &mut self,
         output_name: Option<&str>,
         client_id: u64,
@@ -197,11 +221,14 @@ impl OutputRegistry {
         cfg: &LayoutConfig,
     ) {
         let state = self.state_for_mut(output_name);
-        for (idx, tree_slot) in state.dwindle_trees.iter_mut().enumerate() {
-            if !tags.intersects(TagSet::single(idx))
-                && let Some(tree) = tree_slot
-            {
-                tree.remove(client_id, cfg);
+        for idx in 0..TAG_COUNT {
+            if !tags.intersects(TagSet::single(idx)) {
+                if let Some(tree) = &mut state.dwindle_trees[idx] {
+                    tree.remove(client_id, cfg);
+                }
+                if let Some(scroller) = &mut state.scroller_states[idx] {
+                    scroller.remove_client(client_id);
+                }
             }
         }
     }
@@ -385,7 +412,7 @@ impl Desktop {
             self.space.unmap_elem(&window);
             self.output_states.forget_focus(&window);
             self.output_states
-                .remove_dwindle_client(client_id, &self.config.layout);
+                .remove_client_layout_states(client_id, &self.config.layout);
             self.relayout();
         } else if !toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
@@ -418,7 +445,7 @@ impl Desktop {
         self.space.unmap_elem(&entry.window);
         self.output_states.forget_focus(&entry.window);
         self.output_states
-            .remove_dwindle_client(entry.id, &self.config.layout);
+            .remove_client_layout_states(entry.id, &self.config.layout);
         self.relayout();
     }
 
@@ -504,7 +531,16 @@ impl Desktop {
         let mut active_focus: Option<Window> = None;
 
         for (out_name, bounds) in mapped_outputs {
-            let (view, tag_index, layout, mcount, mfact, state_focus, state_prev_focus) = {
+            let (
+                view,
+                tag_index,
+                layout,
+                mcount,
+                mfact,
+                scroll_defaults,
+                state_focus,
+                state_prev_focus,
+            ) = {
                 let state = self.state_for_name(Some(&out_name));
                 let idx = state.view.first();
                 (
@@ -513,6 +549,7 @@ impl Desktop {
                     state.layouts[idx],
                     state.master_counts[idx],
                     state.master_factors[idx],
+                    state.scroller_defaults[idx],
                     state.focus_by_tag[idx].clone(),
                     state.prev_focus_by_tag[idx].clone(),
                 )
@@ -553,9 +590,26 @@ impl Desktop {
                 .collect();
             let visible: Vec<_> = visible_entries.iter().map(|(_, w, _)| w.clone()).collect();
 
-            let mut layout_config = self.config.layout;
+            let mut layout_config = self.config.layout.clone();
             layout_config.default_master_count = mcount;
             layout_config.default_master_factor = mfact;
+
+            let vis_pairs: Vec<(u64, Rectangle<i32, Logical>)> = visible_entries
+                .iter()
+                .map(|&(id, _, rect)| (id, rect))
+                .collect();
+            let focus_id = state_focus.as_ref().and_then(|win| {
+                visible_entries
+                    .iter()
+                    .find(|(_, w, _)| w == win)
+                    .map(|(id, _, _)| *id)
+            });
+            let prev_id = state_prev_focus.as_ref().and_then(|win| {
+                visible_entries
+                    .iter()
+                    .find(|(_, w, _)| w == win)
+                    .map(|(id, _, _)| *id)
+            });
 
             let assigned_rects: Vec<(u64, Rectangle<i32, Logical>)> = if layout == Layout::Dwindle {
                 let eff = compute_effective_area(
@@ -570,22 +624,6 @@ impl Desktop {
                     cursor.x - f64::from(bounds.loc.x),
                     cursor.y - f64::from(bounds.loc.y),
                 ));
-                let vis_pairs: Vec<(u64, Rectangle<i32, Logical>)> = visible_entries
-                    .iter()
-                    .map(|&(id, _, rect)| (id, rect))
-                    .collect();
-                let focus_id = state_focus.as_ref().and_then(|win| {
-                    visible_entries
-                        .iter()
-                        .find(|(_, w, _)| w == win)
-                        .map(|(id, _, _)| *id)
-                });
-                let prev_id = state_prev_focus.as_ref().and_then(|win| {
-                    visible_entries
-                        .iter()
-                        .find(|(_, w, _)| w == win)
-                        .map(|(id, _, _)| *id)
-                });
                 let tree = self
                     .output_states
                     .state_for_mut(Some(&out_name))
@@ -600,6 +638,23 @@ impl Desktop {
                     prev_id,
                     local_cursor,
                     &layout_config,
+                )
+            } else if let Some(axis) = scroller_orientation(layout) {
+                let local_bounds = Rectangle::new((0, 0).into(), bounds.size);
+                let scroller = self
+                    .output_states
+                    .state_for_mut(Some(&out_name))
+                    .scroller_states[tag_index]
+                    .get_or_insert_with(ScrollerState::new);
+                scroller.sync_and_arrange(
+                    axis,
+                    local_bounds,
+                    local_bounds,
+                    &vis_pairs,
+                    focus_id,
+                    prev_id,
+                    &layout_config,
+                    scroll_defaults,
                 )
             } else {
                 visible_entries
@@ -674,10 +729,17 @@ impl Desktop {
         {
             self.output_states.set_active(owner);
         }
-        let state = self.active_state_mut();
-        let tag_idx = state.view.first();
-        state.set_focus(tag_idx, focus.clone());
-        self.apply_seat_focus(focus);
+        let is_scroller = {
+            let state = self.active_state_mut();
+            let tag_idx = state.view.first();
+            state.set_focus(tag_idx, focus.clone());
+            scroller_orientation(state.layouts[tag_idx]).is_some()
+        };
+        if is_scroller {
+            self.relayout();
+        } else {
+            self.apply_seat_focus(focus);
+        }
     }
 
     pub(crate) fn cycle_focus(&mut self, backwards: bool) {
@@ -685,11 +747,32 @@ impl Desktop {
             return;
         };
         let state = self.state_for_name(Some(&active_name));
-        let windows: Vec<_> = self
+        let tag_idx = state.view.first();
+        let mut windows: Vec<_> = self
             .visible_for(&active_name, state.view)
             .cloned()
             .collect();
-        let current = state.focus_by_tag[state.view.first()]
+        if scroller_orientation(state.layouts[tag_idx]).is_some()
+            && let Some(scroller) = &state.scroller_states[tag_idx]
+        {
+            let order = scroller.strip_order();
+            let mut ordered: Vec<Window> = order
+                .into_iter()
+                .filter_map(|id| {
+                    self.windows
+                        .iter()
+                        .find(|entry| entry.id == id && windows.contains(&entry.window))
+                        .map(|entry| entry.window.clone())
+                })
+                .collect();
+            for win in &windows {
+                if !ordered.contains(win) {
+                    ordered.push(win.clone());
+                }
+            }
+            windows = ordered;
+        }
+        let current = state.focus_by_tag[tag_idx]
             .as_ref()
             .and_then(|focus| windows.iter().position(|window| window == focus));
         let next = if backwards {
@@ -735,13 +818,13 @@ impl Desktop {
             return;
         };
         let active_name = self.active_output_name();
-        let layout_cfg = self.config.layout;
+        let layout_cfg = self.config.layout.clone();
         if let Some(entry) = self.windows.iter_mut().find(|entry| entry.window == window) {
             entry.tags = if toggle { entry.tags.toggle(tag) } else { tag };
             let client_id = entry.id;
             let new_tags = entry.tags;
             let owner = entry.output_name.clone().or(active_name);
-            self.output_states.prune_dwindle_client_untagged(
+            self.output_states.prune_client_untagged_states(
                 owner.as_deref(),
                 client_id,
                 new_tags,
@@ -762,18 +845,49 @@ impl Desktop {
         self.relayout();
     }
 
-    fn focused_client_id(&self) -> Option<u64> {
+    fn focused_client_id_and_geom(&self) -> Option<(u64, Rectangle<i32, Logical>)> {
         let focused = self.focused()?;
         self.windows
             .iter()
             .find(|entry| &entry.window == focused)
-            .map(|entry| entry.id)
+            .map(|entry| (entry.id, entry.geometry))
+    }
+
+    fn focused_client_id(&self) -> Option<u64> {
+        self.focused_client_id_and_geom().map(|(id, _)| id)
     }
 
     pub(crate) fn resize_focused_step(&mut self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
         }
+        let Some((client_id, client_geom)) = self.focused_client_id_and_geom() else {
+            return;
+        };
+        let name = self.active_output_name();
+        let changed = {
+            let state = self.output_states.state_for_mut(name.as_deref());
+            let tag_idx = state.view.first();
+            let layout = state.layouts[tag_idx];
+            if layout == Layout::Dwindle {
+                state.dwindle_trees[tag_idx]
+                    .as_mut()
+                    .is_some_and(|tree| tree.resize_step(client_id, dx, dy))
+            } else if let Some(axis) = scroller_orientation(layout) {
+                let ignore_single = state.scroller_defaults[tag_idx].ignore_proportion_single;
+                state.scroller_states[tag_idx].as_mut().is_some_and(|st| {
+                    st.resize_step(client_id, axis, client_geom, dx, dy, ignore_single)
+                })
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.relayout();
+        }
+    }
+
+    pub(crate) fn set_proportion(&mut self, proportion: f32) {
         let Some(client_id) = self.focused_client_id() else {
             return;
         };
@@ -781,12 +895,58 @@ impl Desktop {
         let changed = {
             let state = self.output_states.state_for_mut(name.as_deref());
             let tag_idx = state.view.first();
-            if state.layouts[tag_idx] != Layout::Dwindle {
+            if scroller_orientation(state.layouts[tag_idx]).is_none() {
                 return;
             }
-            state.dwindle_trees[tag_idx]
+            let ignore_single = state.scroller_defaults[tag_idx].ignore_proportion_single;
+            state.scroller_states[tag_idx]
                 .as_mut()
-                .is_some_and(|tree| tree.resize_step(client_id, dx, dy))
+                .is_some_and(|st| st.set_proportion(client_id, proportion, ignore_single))
+        };
+        if changed {
+            self.relayout();
+        }
+    }
+
+    pub(crate) fn switch_proportion_preset(&mut self) {
+        if self.config.layout.scroller_proportion_preset.is_empty() {
+            return;
+        }
+        let Some(client_id) = self.focused_client_id() else {
+            return;
+        };
+        let presets = self.config.layout.scroller_proportion_preset.clone();
+        let name = self.active_output_name();
+        let changed = {
+            let state = self.output_states.state_for_mut(name.as_deref());
+            let tag_idx = state.view.first();
+            if scroller_orientation(state.layouts[tag_idx]).is_none() {
+                return;
+            }
+            let ignore_single = state.scroller_defaults[tag_idx].ignore_proportion_single;
+            state.scroller_states[tag_idx]
+                .as_mut()
+                .is_some_and(|st| st.switch_proportion_preset(client_id, &presets, ignore_single))
+        };
+        if changed {
+            self.relayout();
+        }
+    }
+
+    pub(crate) fn scroller_stack(&mut self, dir: StackDirection) {
+        let Some(client_id) = self.focused_client_id() else {
+            return;
+        };
+        let name = self.active_output_name();
+        let changed = {
+            let state = self.output_states.state_for_mut(name.as_deref());
+            let tag_idx = state.view.first();
+            let Some(axis) = scroller_orientation(state.layouts[tag_idx]) else {
+                return;
+            };
+            state.scroller_states[tag_idx]
+                .as_mut()
+                .is_some_and(|st| st.stack_in_direction(client_id, axis, dir))
         };
         if changed {
             self.relayout();
@@ -1005,5 +1165,73 @@ tag_rule=monitor_name:^HDMI-A-2$,id:1,layout_name:monocle,master_count:2,master_
             h_rects.iter().find(|(id, _)| *id == 1).unwrap().1.size.w,
             1325
         );
+    }
+
+    #[test]
+    fn scroller_states_and_proportions_stay_isolated_per_output_and_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("scroller-multi.conf");
+        fs::write(
+            &cfg_path,
+            "\
+scroller_default_proportion=0.8
+tag_rule=monitor_name:^HDMI-A-1$,id:1,layout_name:scroller,scroller_default_proportion:0.6,scroller_default_proportion_single:0.9,scroller_ignore_proportion_single:0
+tag_rule=monitor_name:^DP-1$,id:1,layout_name:vertical_scroller,scroller_default_proportion:0.5,scroller_ignore_proportion_single:1
+",
+        )
+        .unwrap();
+        let cfg = MangoConfig::load(Some(&cfg_path)).unwrap();
+        let mut registry = OutputRegistry::new(&cfg);
+        let h = synthetic_output("HDMI-A-1", 0);
+        let d = synthetic_output("DP-1", 1920);
+        registry.register_output(&cfg, &h);
+        registry.register_output(&cfg, &d);
+
+        let bounds = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        {
+            let h_state = registry.state_for_mut(Some("HDMI-A-1"));
+            assert_eq!(h_state.layouts[0], Layout::Scroller);
+            let h_defaults = h_state.scroller_defaults[0];
+            assert!((h_defaults.default_proportion - 0.6).abs() < 1e-6);
+            assert!((h_defaults.default_proportion_single - 0.9).abs() < 1e-6);
+            assert!(!h_defaults.ignore_proportion_single);
+
+            let sc = h_state.scroller_states[0].get_or_insert_with(ScrollerState::new);
+            let r1 = sc.sync_and_arrange(
+                ScrollOrientation::Horizontal,
+                bounds,
+                bounds,
+                &[(1, Rectangle::default()), (2, Rectangle::default())],
+                Some(1),
+                None,
+                &cfg.layout,
+                h_defaults,
+            );
+            assert_eq!(r1[0].1.size.w, ((1920 - 40 - 5) as f32 * 0.6) as i32);
+            assert!(sc.set_proportion(1, 0.45, h_defaults.ignore_proportion_single));
+        }
+
+        // Tag 2 on HDMI-A-1 and Tag 1 on DP-1 remain isolated.
+        assert!(registry.state_for(Some("HDMI-A-1")).scroller_states[1].is_none());
+        {
+            let d_state = registry.state_for_mut(Some("DP-1"));
+            assert_eq!(d_state.layouts[0], Layout::VerticalScroller);
+            let d_defaults = d_state.scroller_defaults[0];
+            assert!((d_defaults.default_proportion - 0.5).abs() < 1e-6);
+            assert!(d_defaults.ignore_proportion_single);
+
+            let sc = d_state.scroller_states[0].get_or_insert_with(ScrollerState::new);
+            let r = sc.sync_and_arrange(
+                ScrollOrientation::Vertical,
+                bounds,
+                bounds,
+                &[(10, Rectangle::default())],
+                Some(10),
+                None,
+                &cfg.layout,
+                d_defaults,
+            );
+            assert_eq!(r[0].1.size.h, ((1080 - 40 - 5) as f32 * 0.5) as i32);
+        }
     }
 }

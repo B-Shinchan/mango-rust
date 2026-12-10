@@ -8,7 +8,7 @@ use smithay::{
 
 use crate::{
     desktop::{ClientWindow, Desktop},
-    layout::{Layout, dwindle::SplitDirectionMode},
+    layout::{Layout, dwindle::SplitDirectionMode, scroll::StackDirection},
     tags::{TAG_COUNT, TagSet},
 };
 
@@ -39,6 +39,9 @@ pub(super) enum Action {
     Layout(Layout),
     FocusStack(bool),
     ResizeWin(i32, i32),
+    SetProportion(f32),
+    SwitchProportionPreset,
+    ScrollerStack(StackDirection),
     DwindleSplitDir(SplitDirectionMode),
     DwindleToggleCurrentSplit,
     Close,
@@ -209,6 +212,23 @@ impl Action {
                 let dx = dx.parse::<i32>().map_err(|_| "invalid resize delta")?;
                 Self::ResizeWin(dx, 0)
             }
+            ["set_proportion", proportion] => {
+                let p = proportion
+                    .parse::<f32>()
+                    .map_err(|_| "invalid proportion")?;
+                Self::SetProportion(p)
+            }
+            ["switch_proportion_preset"] => Self::SwitchProportionPreset,
+            ["scroller_stack", direction] => {
+                let dir = match direction.to_ascii_lowercase().as_str() {
+                    "left" => StackDirection::Left,
+                    "right" => StackDirection::Right,
+                    "up" => StackDirection::Up,
+                    "down" => StackDirection::Down,
+                    _ => return Err("invalid stack direction"),
+                };
+                Self::ScrollerStack(dir)
+            }
             ["dwindle_toggle_split_direction"] => Self::DwindleSplitDir(SplitDirectionMode::Toggle),
             ["dwindle_split_horizontal"] => Self::DwindleSplitDir(SplitDirectionMode::Horizontal),
             ["dwindle_split_vertical"] => Self::DwindleSplitDir(SplitDirectionMode::Vertical),
@@ -226,6 +246,9 @@ impl Action {
             Self::Layout(layout) => desktop.set_layout(layout),
             Self::FocusStack(backwards) => desktop.cycle_focus(backwards),
             Self::ResizeWin(dx, dy) => desktop.resize_focused_step(dx, dy),
+            Self::SetProportion(proportion) => desktop.set_proportion(proportion),
+            Self::SwitchProportionPreset => desktop.switch_proportion_preset(),
+            Self::ScrollerStack(dir) => desktop.scroller_stack(dir),
             Self::DwindleSplitDir(mode) => desktop.dwindle_set_split_direction(mode),
             Self::DwindleToggleCurrentSplit => desktop.dwindle_toggle_current_split(),
             Self::Close => desktop.close_focused(),

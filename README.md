@@ -2,9 +2,9 @@
 
 Mango Rust is an early port of the [Mango Wayland compositor](https://mangowm.github.io/docs/wm/). It runs as a window inside an existing Linux graphical session. The port uses Rust and [Smithay](https://github.com/Smithay/smithay), with system libraries for graphics and keyboard support.
 
-The compositor supports native Wayland application windows, keyboard and pointer input, per-output state isolation, nine tags, and twelve per-tag layouts (`tile`, `right_tile`, `vertical_tile`, `center_tile`, `deck`, `vertical_deck`, `monocle`, `grid`, `vertical_grid`, `fair`, `vertical_fair`, and `dwindle`). It also loads `.conf` and `.toml` configuration files (`-c FILE`, `-p` validation, `XDG_CONFIG_HOME`, `HOME`, `/etc/mango`) for layout/gap/`dwindle_*`/`tag_rule` settings.
+The compositor supports native Wayland application windows, keyboard and pointer input, per-output state isolation, nine tags, and all fourteen per-tag layouts (`tile`, `scroller`, `grid`, `monocle`, `deck`, `center_tile`, `right_tile`, `vertical_scroller`, `vertical_tile`, `vertical_grid`, `vertical_deck`, `dwindle`, `fair`, and `vertical_fair`). It also loads `.conf` and `.toml` configuration files (`-c FILE`, `-p` validation, `XDG_CONFIG_HOME`, `HOME`, `/etc/mango`) for layout/gap/`scroller_*`/`dwindle_*`/`tag_rule` settings.
 
-These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, and per-(output, tag) persistent `dwindle` split trees. Remaining layouts (`scroller`, `vertical_scroller`), tab bars, floating/fullscreen, configurable bindings, and visual effects are still in progress. A view and a window can each span multiple tags; a combined view uses the active tag's layout.
+These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, per-(output, tag) persistent `dwindle` split trees, and per-(output, tag) `scroller` / `vertical_scroller` strip and stack state. Tab bars, floating/fullscreen, configurable bindings, and visual effects are still in progress. A view and a window can each span multiple tags; a combined view uses the active tag's layout.
 
 ## Build and try it
 
@@ -43,10 +43,10 @@ target/debug/mmsg dispatch view,2
 target/debug/mmsg dispatch setlayout,monocle
 ```
 
-The server implements version, pointer, monitor, tag, layout, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `tag`, `toggletag`, `setlayout`, `focusstack`, `resizewin`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, and `killclient`. Full upstream IPC parity, `mangonag`, configurable keybindings, XWayland, and remaining subsystems are tracked in [docs/port-inventory.md](docs/port-inventory.md).
+The server implements version, pointer, monitor, tag, layout, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `tag`, `toggletag`, `setlayout`, `focusstack`, `resizewin`, `set_proportion`, `switch_proportion_preset`, `scroller_stack`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, and `killclient`. Full upstream IPC parity, `mangonag`, configurable keybindings, XWayland, and remaining subsystems are tracked in [docs/port-inventory.md](docs/port-inventory.md).
 
 ## Port status
 
-While the native DRM/KMS/libseat/libinput backend compiles and passes unit tests, live hardware DRM scanout, physical input, hotplug, and VT switching remain unverified until tested on an independent active TTY (separate from an active compositor session). Remaining port subsystems — starting with horizontal/vertical scroller, window/rule management, layer shell, XWayland, rendering effects, and `mangonag` — are inventoried in [docs/port-inventory.md](docs/port-inventory.md).
+While the native DRM/KMS/libseat/libinput backend compiles and passes unit tests, live hardware DRM scanout, physical input, hotplug, and VT switching remain unverified until tested on an independent active TTY (separate from an active compositor session). Remaining port subsystems — starting with window/rule management, layer shell, XWayland, animations/rendering effects, and `mangonag` — are inventoried in [docs/port-inventory.md](docs/port-inventory.md).
 
 The C implementation is available on [Mango's original branch](https://github.com/B-Shinchan/mango-rust/tree/main). The project carries Mango's GPL-3.0-or-later license. The nested server draws on Smithay's Smallvil example, whose [MIT notice](rust/LICENSE-SMALLVIL) is included.

@@ -162,8 +162,9 @@ try:
         raise AssertionError("Expected three mapped Wayland windows")
 
     layouts = {
-        "grid": 2, "deck": 4, "center_tile": 5, "right_tile": 6, "vertical_tile": 8,
-        "vertical_grid": 9, "vertical_deck": 10, "dwindle": 11, "fair": 12, "vertical_fair": 13,
+        "scroller": 1, "grid": 2, "deck": 4, "center_tile": 5, "right_tile": 6,
+        "vertical_scroller": 7, "vertical_tile": 8, "vertical_grid": 9,
+        "vertical_deck": 10, "dwindle": 11, "fair": 12, "vertical_fair": 13,
     }
     listed = {layout["name"] for layout in call("get", "layouts")["layouts"]}
     assert layouts.keys() <= listed
@@ -176,6 +177,12 @@ try:
             for client in clients
         ]
         match name:
+            case "scroller":
+                assert master[0] < first[0] < second[0]
+                assert master[1] == first[1] == second[1]
+            case "vertical_scroller":
+                assert master[1] < first[1] < second[1]
+                assert master[0] == first[0] == second[0]
             case "grid":
                 assert master[1] == first[1] < second[1]
                 assert master[0] < second[0] < first[0]
@@ -550,3 +557,201 @@ PY
 }
 
 verify_dwindle_transitions
+
+verify_scroller_transitions() {
+    local orient="$1"
+    local cfg_dir
+    cfg_dir="$(mktemp -d)"
+    cfg_runtime_dirs+=("$cfg_dir")
+    local comp_log="$cfg_dir/compositor.log"
+    local cfg_rt="$cfg_dir/rt"
+    mkdir -p "$cfg_rt"
+    local cfg_file="$cfg_dir/scroller.toml"
+
+    if [ "$orient" = "scroller" ]; then
+        cat >"$cfg_file" <<'EOF'
+[global]
+gap_inner_horizontal = 10
+gap_inner_vertical = 10
+gap_outer_horizontal = 10
+gap_outer_vertical = 10
+scroller_structs = 24
+scroller_default_proportion = 0.6
+scroller_default_proportion_single = 0.8
+scroller_ignore_proportion_single = 0
+scroller_prefer_overspread = 1
+scroller_proportion_preset = [0.5, 0.8]
+
+[[rule.tag_rule]]
+id = 1
+layout_name = "scroller"
+EOF
+    else
+        cfg_file="$cfg_dir/vertical-scroller.conf"
+        cat >"$cfg_file" <<'EOF'
+gap_inner_horizontal=10
+gap_inner_vertical=10
+gap_outer_horizontal=10
+gap_outer_vertical=10
+scroller_structs=24
+scroller_default_proportion=0.55
+scroller_default_proportion_single=0.85
+scroller_ignore_proportion_single=0
+scroller_prefer_overspread=1
+scroller_proportion_preset=0.5,0.85
+tag_rule=id:1,layout_name:vertical_scroller
+EOF
+    fi
+
+    "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
+    local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
+    if [ -n "$host_wayland_display" ]; then
+        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+    fi
+    env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
+    local sub_pid=$!
+    extra_pids+=("$sub_pid")
+
+    local sub_sock=""
+    for _ in {1..80}; do
+        sub_sock="$(sed -n 's/^WAYLAND_DISPLAY=//p' "$comp_log")"
+        if [ -n "$sub_sock" ] && [ -S "$cfg_rt/$sub_sock" ]; then
+            break
+        fi
+        kill -0 "$sub_pid"
+        sleep 0.1
+    done
+    [ -n "$sub_sock" ]
+    local sub_ipc
+    sub_ipc="$(sed -n 's/^MANGO_INSTANCE_SIGNATURE=//p' "$comp_log")"
+    [ -S "$sub_ipc" ]
+
+    timeout 25 python3 - "$mmsg_bin" "$sub_ipc" "$cfg_rt" "$sub_sock" "$client_bin" "$orient" <<'PY'
+import json
+import os
+import subprocess
+import sys
+import time
+
+mmsg, ipc_path, rt_dir, wl_sock, client_bin, orient = sys.argv[1:]
+env = {**os.environ, "MANGO_INSTANCE_SIGNATURE": ipc_path}
+cenv = {**os.environ, "XDG_RUNTIME_DIR": rt_dir, "WAYLAND_DISPLAY": wl_sock}
+
+def call(*args):
+    return json.loads(subprocess.check_output([mmsg, *args], env=env, timeout=2))
+
+def wait_clients(n):
+    for _ in range(80):
+        clients = call("get", "all-clients")["clients"]
+        if len(clients) == n and all(c["width"] > 0 and c["height"] > 0 for c in clients):
+            return {c["id"]: c for c in clients}
+        time.sleep(0.1)
+    raise AssertionError(f"Expected {n} mapped clients")
+
+procs = []
+try:
+    mon = call("get", "all-monitors")["monitors"][0]
+    tags = call("get", "tags", mon["name"])["tags"]
+    expected_sym = "S" if orient == "scroller" else "VS"
+    assert tags[0]["layout"] == expected_sym, tags
+
+    # 1. C1 opens -> uses scroller_default_proportion_single centered!
+    procs.append(subprocess.Popen([client_bin], env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    c1_map = wait_clients(1)
+    id1 = next(iter(c1_map))
+    if orient == "scroller":
+        exp_single = int((mon["width"] - 20) * 0.8)
+        assert c1_map[id1]["width"] == exp_single, (c1_map[id1], exp_single)
+        assert c1_map[id1]["x"] == (mon["width"] - exp_single) // 2
+    else:
+        exp_single = int((mon["height"] - 20) * 0.85)
+        assert c1_map[id1]["height"] == exp_single, (c1_map[id1], exp_single)
+        assert c1_map[id1]["y"] == (mon["height"] - exp_single) // 2
+
+    # 2. C2 opens -> inserted AFTER C1, uses scroller_default_proportion, scrolls viewport!
+    procs.append(subprocess.Popen([client_bin], env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    c2_map = wait_clients(2)
+    id2 = next(cid for cid in c2_map if cid != id1)
+    if orient == "scroller":
+        max_main = mon["width"] - 48 - 10
+        assert c2_map[id2]["width"] == int(max_main * 0.6)
+        assert c2_map[id1]["x"] < c2_map[id2]["x"]
+        assert c2_map[id2]["x"] >= 24 and c2_map[id2]["x"] + c2_map[id2]["width"] <= mon["width"] - 24
+    else:
+        max_main = mon["height"] - 48 - 10
+        assert c2_map[id2]["height"] == int(max_main * 0.55)
+        assert c2_map[id1]["y"] < c2_map[id2]["y"]
+        assert c2_map[id2]["y"] >= 24 and c2_map[id2]["y"] + c2_map[id2]["height"] <= mon["height"] - 24
+
+    # 3. Verify set_proportion + switch_proportion_preset on multi-stack strip, then stack/unstack & resize!
+    assert call("dispatch", "set_proportion,0.4") == {"success": True}
+    after_prop = wait_clients(2)
+    if orient == "scroller":
+        assert after_prop[id2]["width"] == int(max_main * 0.4), (after_prop[id2], max_main)
+    else:
+        assert after_prop[id2]["height"] == int(max_main * 0.4), (after_prop[id2], max_main)
+
+    assert call("dispatch", "switch_proportion_preset") == {"success": True}
+    after_preset = wait_clients(2)
+    if orient == "scroller":
+        assert after_preset[id2]["width"] == int(max_main * 0.5), (after_preset[id2], max_main)
+    else:
+        assert after_preset[id2]["height"] == int(max_main * 0.5), (after_preset[id2], max_main)
+
+    stack_dir = "left" if orient == "scroller" else "up"
+    unstack_dir = "right" if orient == "scroller" else "down"
+    assert call("dispatch", f"scroller_stack,{stack_dir}") == {"success": True}
+    stacked = wait_clients(2)
+    if orient == "scroller":
+        assert stacked[id1]["x"] == stacked[id2]["x"] and stacked[id1]["y"] < stacked[id2]["y"]
+        assert call("dispatch", "resizewin,+0,+40") == {"success": True}
+        resized_stack = wait_clients(2)
+        assert resized_stack[id2]["height"] < stacked[id2]["height"], (stacked[id2], resized_stack[id2])
+    else:
+        assert stacked[id1]["y"] == stacked[id2]["y"] and stacked[id1]["x"] < stacked[id2]["x"]
+        assert call("dispatch", "resizewin,+40,+0") == {"success": True}
+        resized_stack = wait_clients(2)
+        assert resized_stack[id2]["width"] < stacked[id2]["width"], (stacked[id2], resized_stack[id2])
+
+    assert call("dispatch", f"scroller_stack,{unstack_dir}") == {"success": True}
+    unstacked = wait_clients(2)
+    if orient == "scroller":
+        assert unstacked[id1]["x"] < unstacked[id2]["x"]
+    else:
+        assert unstacked[id1]["y"] < unstacked[id2]["y"]
+
+    # 4. Focus move brings previously offscreen C1 back inside viewport margins.
+    assert call("dispatch", "focusstack,prev") == {"success": True}
+    focused = wait_clients(2)
+    assert call("get", "focusing-client")["id"] == id1
+    if orient == "scroller":
+        assert focused[id1]["x"] >= 24
+    else:
+        assert focused[id1]["y"] >= 24
+
+    # 5. Close C2 -> C1 returns cleanly to single_proportion centered!
+    procs[1].terminate()
+    procs[1].wait(timeout=2)
+    after_close = wait_clients(1)
+    if orient == "scroller":
+        assert after_close[id1]["width"] == int((mon["width"] - 20) * 0.8)
+    else:
+        assert after_close[id1]["height"] == int((mon["height"] - 20) * 0.85)
+
+    # 6. Retag C1 to tag 2 and verify clean switch back to tag 1.
+    assert call("dispatch", "tag,2") == {"success": True}
+    assert call("dispatch", "view,1") == {"success": True}
+    assert wait_clients(1)[id1]["is_visible"] is False
+finally:
+    for p in procs:
+        if p.poll() is None:
+            p.terminate()
+            p.wait(timeout=2)
+PY
+
+    kill "$sub_pid" 2>/dev/null || true
+    wait "$sub_pid" 2>/dev/null || true
+}
+
+verify_scroller_transitions scroller
+verify_scroller_transitions vertical_scroller

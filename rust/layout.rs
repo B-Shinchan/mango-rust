@@ -1,20 +1,24 @@
 pub mod dwindle;
 mod grid;
+pub mod scroll;
 
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use crate::config::LayoutConfig;
 use dwindle::DwindleTree;
+use scroll::{ScrollOrientation, stateless_arrange as scroll_stateless_arrange};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Layout {
     #[default]
     Tile,
+    Scroller,
     Grid,
     Monocle,
     Deck,
     CenterTile,
     RightTile,
+    VerticalScroller,
     VerticalTile,
     VerticalGrid,
     VerticalDeck,
@@ -24,13 +28,15 @@ pub enum Layout {
 }
 
 impl Layout {
-    pub(crate) const SUPPORTED: [Self; 12] = [
+    pub(crate) const SUPPORTED: [Self; 14] = [
         Self::Tile,
+        Self::Scroller,
         Self::Grid,
         Self::Monocle,
         Self::Deck,
         Self::CenterTile,
         Self::RightTile,
+        Self::VerticalScroller,
         Self::VerticalTile,
         Self::VerticalGrid,
         Self::VerticalDeck,
@@ -50,12 +56,14 @@ impl Layout {
     pub(crate) fn ipc_fields(self) -> (usize, &'static str, &'static str) {
         // Indices and names come from Mango 0.19.13's `layouts[]` table.
         match self {
-            Self::Tile => (1, "T", "tile"),
+            Self::Tile => (0, "T", "tile"),
+            Self::Scroller => (1, "S", "scroller"),
             Self::Grid => (2, "G", "grid"),
             Self::Monocle => (3, "M", "monocle"),
             Self::Deck => (4, "D", "deck"),
             Self::CenterTile => (5, "CT", "center_tile"),
             Self::RightTile => (6, "RT", "right_tile"),
+            Self::VerticalScroller => (7, "VS", "vertical_scroller"),
             Self::VerticalTile => (8, "VT", "vertical_tile"),
             Self::VerticalGrid => (9, "VG", "vertical_grid"),
             Self::VerticalDeck => (10, "VD", "vertical_deck"),
@@ -78,6 +86,20 @@ impl Layout {
         if count == 0 || size.w <= 0 || size.h <= 0 {
             return Vec::new();
         }
+        match self {
+            Self::Scroller => {
+                return scroll_stateless_arrange(
+                    ScrollOrientation::Horizontal,
+                    size,
+                    count,
+                    config,
+                );
+            }
+            Self::VerticalScroller => {
+                return scroll_stateless_arrange(ScrollOrientation::Vertical, size, count, config);
+            }
+            _ => {}
+        }
         let vertical = matches!(
             self,
             Self::VerticalTile | Self::VerticalGrid | Self::VerticalDeck | Self::VerticalFair
@@ -98,6 +120,7 @@ impl Layout {
         let nmaster = config.default_master_count.max(1);
 
         let mut tiles = match self {
+            Self::Scroller | Self::VerticalScroller => unreachable!("handled above"),
             Self::Monocle => vec![area; count],
             Self::Tile | Self::RightTile | Self::VerticalTile => tile(
                 area,
@@ -573,15 +596,56 @@ mod tests {
                 for height in 1..=24 {
                     let tiles = layout.arrange((width, height).into(), 20);
                     assert_eq!(tiles.len(), 20);
-                    for tile in tiles {
-                        assert!(tile.loc.x >= 0 && tile.loc.y >= 0);
+                    for (idx, tile) in tiles.iter().enumerate() {
                         assert!(tile.size.w > 0 && tile.size.h > 0);
-                        assert!(tile.loc.x + tile.size.w <= width);
-                        assert!(tile.loc.y + tile.size.h <= height);
+                        match layout {
+                            Layout::Scroller => {
+                                assert!(tile.loc.y >= 0 && tile.loc.y + tile.size.h <= height);
+                                if idx == 0 {
+                                    assert!(tile.loc.x >= 0 && tile.loc.x + tile.size.w <= width);
+                                }
+                            }
+                            Layout::VerticalScroller => {
+                                assert!(tile.loc.x >= 0 && tile.loc.x + tile.size.w <= width);
+                                if idx == 0 {
+                                    assert!(tile.loc.y >= 0 && tile.loc.y + tile.size.h <= height);
+                                }
+                            }
+                            _ => {
+                                assert!(tile.loc.x >= 0 && tile.loc.y >= 0);
+                                assert!(tile.loc.x + tile.size.w <= width);
+                                assert!(tile.loc.y + tile.size.h <= height);
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn scroller_and_vertical_scroller_ipc_metadata_and_stateless_fallback() {
+        assert_eq!(Layout::Tile.ipc_fields(), (0, "T", "tile"));
+        assert_eq!(Layout::from_name("scroller"), Some(Layout::Scroller));
+        assert_eq!(Layout::Scroller.ipc_fields(), (1, "S", "scroller"));
+        assert_eq!(
+            Layout::from_name("vertical_scroller"),
+            Some(Layout::VerticalScroller)
+        );
+        assert_eq!(
+            Layout::VerticalScroller.ipc_fields(),
+            (7, "VS", "vertical_scroller")
+        );
+
+        let horiz = Layout::Scroller.arrange((1280, 800).into(), 3);
+        assert_eq!(horiz.len(), 3);
+        assert!(horiz[0].loc.x < horiz[1].loc.x && horiz[1].loc.x < horiz[2].loc.x);
+        assert_eq!(horiz[0].loc.y, horiz[1].loc.y);
+
+        let vert = Layout::VerticalScroller.arrange((1280, 800).into(), 3);
+        assert_eq!(vert.len(), 3);
+        assert!(vert[0].loc.y < vert[1].loc.y && vert[1].loc.y < vert[2].loc.y);
+        assert_eq!(vert[0].loc.x, vert[1].loc.x);
     }
 
     #[test]

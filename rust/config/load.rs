@@ -1282,7 +1282,14 @@ mod tests {
         );
 
         assert_eq!(conf.layout, toml_cfg.layout);
-        assert_eq!(conf.layout, crate::config::LayoutConfig::default());
+        assert_eq!(
+            conf.layout,
+            crate::config::LayoutConfig {
+                scroller_default_proportion: 0.8,
+                scroller_proportion_preset: vec![0.5, 0.8, 1.0],
+                ..crate::config::LayoutConfig::default()
+            }
+        );
         for tag in 1..=9 {
             assert_eq!(
                 conf.resolve_tag_settings(tag, None),
@@ -1472,18 +1479,18 @@ layout_name = \"tile\"
         let err = MangoConfig::load(Some(Path::new("/nonexistent/mango/config.conf"))).unwrap_err();
         assert!(err.to_string().contains("/nonexistent/mango/config.conf"));
 
-        // Scroller/dwindle in tag_rule are valid upstream syntax, tracked as unapplied without error.
+        // Non-layout options (e.g. window_rule) are valid upstream syntax tracked as unapplied without error.
         let dir = tempfile::tempdir().unwrap();
-        let scroller_conf = dir.path().join("scroller.conf");
-        fs::write(&scroller_conf, "tag_rule=id:1,layout_name:scroller\n").unwrap();
-        let loaded = MangoConfig::load_for_check(Some(&scroller_conf)).unwrap();
+        let deferred_conf = dir.path().join("deferred.conf");
+        fs::write(&deferred_conf, "tag_rule=id:1,no_hide:1\n").unwrap();
+        let loaded = MangoConfig::load_for_check(Some(&deferred_conf)).unwrap();
         assert!(!loaded.errors.has_errors());
         assert_eq!(loaded.resolve_tag_settings(1, None).layout, Layout::Tile);
         assert!(
             loaded
                 .unapplied_options
                 .iter()
-                .any(|item| item.key.contains("scroller"))
+                .any(|item| item.key.contains("no_hide"))
         );
     }
 
@@ -1676,5 +1683,96 @@ dwindle_horizontal_split=3
         let report = bad.errors.format_detailed_report();
         assert!(report.contains("dwindle_split_ratio"));
         assert!(report.contains("dwindle_horizontal_split"));
+    }
+
+    #[test]
+    fn scroller_options_and_tag_rule_apply_identically_in_conf_and_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf_path = dir.path().join("scroller.conf");
+        let toml_path = dir.path().join("scroller.toml");
+
+        fs::write(
+            &conf_path,
+            "\
+scroller_structs=24
+scroller_default_proportion=0.6
+scroller_default_proportion_single=0.8
+scroller_ignore_proportion_single=0
+scroller_focus_center=1
+scroller_prefer_center=1
+scroller_prefer_overspread=0
+scroller_proportion_preset=0.5,0.8,1.0
+edge_scroller_pointer_focus=0
+edge_scroller_focus_allow_speed=12.5
+tag_rule=id:1,layout_name:scroller,scroller_default_proportion:0.65,scroller_default_proportion_single:0.85,scroller_ignore_proportion_single:0
+tag_rule=id:2,layout_name:vertical_scroller
+",
+        )
+        .unwrap();
+
+        fs::write(
+            &toml_path,
+            "\
+[global]
+scroller_structs = 24
+scroller_default_proportion = 0.6
+scroller_default_proportion_single = 0.8
+scroller_ignore_proportion_single = 0
+scroller_focus_center = 1
+scroller_prefer_center = 1
+scroller_prefer_overspread = 0
+scroller_proportion_preset = [0.5, 0.8, 1.0]
+edge_scroller_pointer_focus = 0
+edge_scroller_focus_allow_speed = 12.5
+
+[[rule.tag_rule]]
+id = 1
+layout_name = \"scroller\"
+scroller_default_proportion = 0.65
+scroller_default_proportion_single = 0.85
+scroller_ignore_proportion_single = 0
+
+[[rule.tag_rule]]
+id = 2
+layout_name = \"vertical_scroller\"
+",
+        )
+        .unwrap();
+
+        let conf_cfg = MangoConfig::load(Some(&conf_path)).unwrap();
+        let toml_cfg = MangoConfig::load(Some(&toml_path)).unwrap();
+        assert!(!conf_cfg.errors.has_errors());
+        assert!(!toml_cfg.errors.has_errors());
+        assert_eq!(conf_cfg.layout, toml_cfg.layout);
+        assert!(conf_cfg.unapplied_options.is_empty());
+        assert!(toml_cfg.unapplied_options.is_empty());
+
+        let t1 = conf_cfg.resolve_tag_settings(1, None);
+        assert_eq!(t1, toml_cfg.resolve_tag_settings(1, None));
+        assert_eq!(t1.layout, Layout::Scroller);
+        assert!((t1.scroller_default_proportion - 0.65).abs() < 1e-6);
+        assert!((t1.scroller_default_proportion_single - 0.85).abs() < 1e-6);
+        assert!(!t1.scroller_ignore_proportion_single);
+        assert_eq!(
+            conf_cfg.resolve_tag_settings(2, None).layout,
+            Layout::VerticalScroller
+        );
+
+        let bad_scroller = dir.path().join("bad-scroller.conf");
+        fs::write(
+            &bad_scroller,
+            "\
+scroller_default_proportion=1.5
+scroller_structs=-1
+scroller_proportion_preset=0.5,oops
+",
+        )
+        .unwrap();
+        let bad = MangoConfig::load_for_check(Some(&bad_scroller)).unwrap();
+        assert!(bad.errors.has_errors());
+        let report = bad.errors.format_detailed_report();
+        assert!(report.contains("scroller_default_proportion"));
+        assert!(report.contains("scroller_structs"));
+        assert!(report.contains("scroller_proportion_preset"));
     }
 }
