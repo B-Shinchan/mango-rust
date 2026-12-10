@@ -8,14 +8,14 @@ assignees: ""
 
 ## Checklist
 
-- [ ] I have tested this on the latest mango version (main branch) and the required wlroots / 我已使用最新版本测试过此问题
+- [ ] I reproduced this on the latest Rust build from `main`.
 
 ## Info
 
-mango version(mango -v):
-wlroots version:
+- Rust port commit and `mango --version`
+- Distribution and how you built or installed Mango
+- Backend, GPU, and display setup
 
-## Crash track
-1. you need to build mango by enabling the asan flag.
-```bash
-meson build -Dprefix=/usr -Dasan=true
+## Reproduction
+
+Include the steps, expected behavior, and relevant output from a debug run using `RUST_BACKTRACE=1 mango -d`.
