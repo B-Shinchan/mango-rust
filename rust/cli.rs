@@ -23,7 +23,6 @@ enum Options {
         config_path: Option<PathBuf>,
         debug: bool,
         command: Vec<OsString>,
-        startup_cmd: Option<String>,
         readiness_fd: Option<i32>,
     },
 }
@@ -162,10 +161,16 @@ fn parse_options_from(args: impl IntoIterator<Item = OsString>) -> io::Result<Op
         return Ok(Options::CheckConfig { config_path, debug });
     }
 
-    let final_command = if let Some(cmd) = startup_cmd.as_ref()
-        && command.is_empty()
-    {
-        vec![OsString::from("sh"), OsString::from("-c"), OsString::from(cmd)]
+    if startup_cmd.is_some() && !command.is_empty() {
+        return Err(usage_error());
+    }
+
+    let final_command = if let Some(cmd) = startup_cmd {
+        vec![
+            OsString::from("sh"),
+            OsString::from("-c"),
+            OsString::from(cmd),
+        ]
     } else {
         command
     };
@@ -175,7 +180,6 @@ fn parse_options_from(args: impl IntoIterator<Item = OsString>) -> io::Result<Op
         config_path,
         debug,
         command: final_command,
-        startup_cmd,
         readiness_fd,
     })
 }
@@ -233,7 +237,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             config_path,
             debug,
             command,
-            startup_cmd: _,
             readiness_fd,
         } => {
             init_logging(debug);
@@ -292,7 +295,6 @@ mod tests {
                 config_path: None,
                 debug: false,
                 command: Vec::new(),
-                startup_cmd: None,
                 readiness_fd: None,
             }
         );
@@ -303,7 +305,6 @@ mod tests {
                 config_path: None,
                 debug: false,
                 command: os_args(&["foot", "--title", "hi"]),
-                startup_cmd: None,
                 readiness_fd: None,
             }
         );
@@ -314,7 +315,6 @@ mod tests {
                 config_path: None,
                 debug: false,
                 command: os_args(&["sh", "-c", "waybar &"]),
-                startup_cmd: Some("waybar &".into()),
                 readiness_fd: Some(4),
             }
         );
@@ -329,7 +329,6 @@ mod tests {
                 config_path: None,
                 debug: true,
                 command: os_args(&["alacritty"]),
-                startup_cmd: None,
                 readiness_fd: None,
             }
         );
@@ -340,7 +339,6 @@ mod tests {
                 config_path: Some(PathBuf::from("/tmp/mango.conf")),
                 debug: false,
                 command: Vec::new(),
-                startup_cmd: None,
                 readiness_fd: None,
             }
         );
@@ -361,6 +359,7 @@ mod tests {
         assert!(parse_options_from(os_args(&["mango", "-h", "--native"])).is_err());
         assert!(parse_options_from(os_args(&["mango", "-c"])).is_err());
         assert!(parse_options_from(os_args(&["mango", "-s"])).is_err());
+        assert!(parse_options_from(os_args(&["mango", "-s", "foot", "--", "alacritty"])).is_err());
         assert!(parse_options_from(os_args(&["mango", "-r", "2"])).is_err());
         assert!(parse_options_from(os_args(&["mango", "-p", "--nested"])).is_err());
     }

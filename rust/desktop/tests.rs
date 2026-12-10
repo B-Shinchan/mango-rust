@@ -301,3 +301,32 @@ fn switch_layout_and_runtime_gaps_and_setoption_update_desktop_state() {
     desktop.set_option("xkb_rules_layout", "de").unwrap();
     assert_eq!(desktop.keyboard_layout_abbr(), "de");
 }
+
+#[test]
+fn set_option_gap_updates_all_outputs_and_slot_reset_preserves_monitor_rules() {
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new(display.handle()).unwrap();
+    desktop.config.tag_rules.push(crate::config::TagRuleConfig {
+        id: Some(2),
+        layout_name: Some("monocle".into()),
+        monitor_name: Some("^DP-1$".into()),
+        ..Default::default()
+    });
+    let left = synthetic_output("HDMI-A-1", 0);
+    let right = synthetic_output("DP-1", 1920);
+    desktop.space.map_output(&left, (0, 0));
+    desktop.space.map_output(&right, (1920, 0));
+    desktop.apply_tag_rules_for_output(&left);
+    desktop.apply_tag_rules_for_output(&right);
+
+    desktop.set_option("gap_outer_horizontal", "24").unwrap();
+    assert_eq!(desktop.output_states.state_for(Some("HDMI-A-1")).gaps.0, 24);
+    assert_eq!(desktop.output_states.state_for(Some("DP-1")).gaps.0, 24);
+
+    let monitor = desktop.monitor_match_for_output_name("DP-1").unwrap();
+    let config_snapshot = desktop.config.clone();
+    let dp_state = desktop.output_states.state_for_mut(Some("DP-1"));
+    dp_state.layouts[1] = Layout::Grid;
+    dp_state.reset_slot(1, &config_snapshot, Some(monitor.as_match()));
+    assert_eq!(dp_state.layouts[1], Layout::Monocle);
+}

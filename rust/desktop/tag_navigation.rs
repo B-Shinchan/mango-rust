@@ -1,4 +1,4 @@
-use super::Desktop;
+use super::{Desktop, OwnedMonitorMatch};
 use crate::{
     common::types::MAX_TAGS,
     output_navigation::MonitorTarget,
@@ -215,11 +215,13 @@ impl Desktop {
         }
 
         let config_snapshot = self.config.clone();
+        let monitor = self.monitor_match_for_output_name(&output_name);
+        let mon_ref = monitor.as_ref().map(OwnedMonitorMatch::as_match);
         let state = self.output_states.state_for_mut(Some(&output_name));
         state.view = state.view.remap(&map);
         state.prev_view = state.prev_view.remap(&map);
         for tag_num in (target..count).rev() {
-            state.move_slot(tag_num, tag_num - 1, &config_snapshot, None);
+            state.move_slot(tag_num, tag_num - 1, &config_snapshot, mon_ref);
         }
         state.prev_view = state.view;
         state.view = TagSet::single(target - 1);
@@ -266,17 +268,19 @@ impl Desktop {
         }
 
         let config_snapshot = self.config.clone();
+        let monitor = self.monitor_match_for_output_name(output_name);
+        let mon_ref = monitor.as_ref().map(OwnedMonitorMatch::as_match);
         let state = self.output_states.state_for_mut(Some(output_name));
         state.view = state.view.remap(&map);
         state.prev_view = state.prev_view.remap(&map);
         for (src_idx, &dst_num) in map.iter().enumerate().take(count) {
             if dst_num > 0 && dst_num - 1 != src_idx {
-                state.move_slot(dst_num - 1, src_idx, &config_snapshot, None);
+                state.move_slot(dst_num - 1, src_idx, &config_snapshot, mon_ref);
             }
         }
         let k = next - 1;
         for slot_idx in k..count {
-            state.reset_slot(slot_idx, &config_snapshot, None);
+            state.reset_slot(slot_idx, &config_snapshot, mon_ref);
         }
     }
 }

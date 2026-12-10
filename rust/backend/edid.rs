@@ -47,19 +47,23 @@ impl Identity {
         let product = u16::from_le_bytes([block[10], block[11]]);
         let number = u32::from_le_bytes(block[12..16].try_into().ok()?);
         let text = |code| {
-            block[54..126].chunks_exact(18).find_map(|descriptor| {
-                if descriptor[..5] != [0, 0, 0, code, 0] {
-                    return None;
-                }
-                let value = descriptor[5..]
-                    .split(|byte| *byte == b'\n' || *byte == 0)
-                    .next()?;
-                if !value.iter().all(|byte| (b' '..=b'~').contains(byte)) {
-                    return None;
-                }
-                let value = std::str::from_utf8(value).ok()?.trim();
-                (!value.is_empty()).then(|| value.to_owned())
-            })
+            block[54..126]
+                .as_chunks::<18>()
+                .0
+                .iter()
+                .find_map(|descriptor| {
+                    if descriptor[..5] != [0, 0, 0, code, 0] {
+                        return None;
+                    }
+                    let value = descriptor[5..]
+                        .split(|byte| *byte == b'\n' || *byte == 0)
+                        .next()?;
+                    if !value.iter().all(|byte| (b' '..=b'~').contains(byte)) {
+                        return None;
+                    }
+                    let value = std::str::from_utf8(value).ok()?.trim();
+                    (!value.is_empty()).then(|| value.to_owned())
+                })
         };
         Some(Self {
             make,

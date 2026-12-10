@@ -97,7 +97,10 @@ fn split_trailing_client_target(rest: &str) -> Result<(&str, Option<u64>), &'sta
     if let Some((before, suffix)) = trimmed.rsplit_once(|c: char| c.is_ascii_whitespace())
         && let Some(id_str) = suffix.trim().strip_prefix("client,")
     {
-        let id = id_str.trim().parse::<u64>().map_err(|_| "invalid client id")?;
+        let id = id_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "invalid client id")?;
         return Ok((before.trim(), Some(id)));
     }
     Ok((trimmed, None))
@@ -382,7 +385,10 @@ impl Query {
 impl Action {
     fn parse(tokens: &[&str]) -> Result<Self, &'static str> {
         Ok(match tokens {
-            ["view" | "toggleview" | "tag" | "toggletag" | "comboview" | "tagsilent", tags] => {
+            [
+                "view" | "toggleview" | "tag" | "toggletag" | "comboview" | "tagsilent",
+                tags,
+            ] => {
                 let tags = parse_tags_arg(tags)?;
                 match tokens[0] {
                     "view" => Self::View(tags, false),
@@ -823,7 +829,10 @@ mod tests {
         ));
         assert!(matches!(
             Request::parse("dispatch exchange_client,right"),
-            Ok(Request::Dispatch(Action::ExchangeClient(Direction::Right), None))
+            Ok(Request::Dispatch(
+                Action::ExchangeClient(Direction::Right),
+                None
+            ))
         ));
         assert!(matches!(
             Request::parse("dispatch exchange_stack_client,prev"),

@@ -176,6 +176,37 @@ impl OutputState {
     }
 }
 
+pub(super) struct OwnedMonitorMatch {
+    name: String,
+    make: Option<String>,
+    model: Option<String>,
+    serial: Option<String>,
+}
+
+impl OwnedMonitorMatch {
+    pub(super) fn from_output(output: &Output) -> Self {
+        let props = output.physical_properties();
+        Self {
+            name: output.name(),
+            make: (!props.make.is_empty()).then_some(props.make),
+            model: (!props.model.is_empty()).then_some(props.model),
+            serial: output
+                .user_data()
+                .get::<OutputSerial>()
+                .map(|serial| serial.0.clone()),
+        }
+    }
+
+    pub(super) fn as_match(&self) -> MonitorMatch<'_> {
+        MonitorMatch {
+            name: &self.name,
+            make: self.make.as_deref(),
+            model: self.model.as_deref(),
+            serial: self.serial.as_deref(),
+        }
+    }
+}
+
 /// Per-output tag, layout, master, and focus state isolated across outputs.
 pub(crate) struct OutputRegistry {
     outputs: BTreeMap<String, OutputState>,
@@ -193,21 +224,20 @@ impl OutputRegistry {
     }
 
     pub(crate) fn register_output(&mut self, config: &MangoConfig, output: &Output) {
-        let props = output.physical_properties();
-        let name = output.name();
-        let mon = MonitorMatch {
-            name: &name,
-            make: (!props.make.is_empty()).then_some(props.make.as_str()),
-            model: (!props.model.is_empty()).then_some(props.model.as_str()),
-            serial: output
-                .user_data()
-                .get::<OutputSerial>()
-                .map(|serial| serial.0.as_str()),
-        };
-        let state = OutputState::from_config(config, Some(mon));
-        self.outputs.entry(name.clone()).or_insert(state);
+        let mon = OwnedMonitorMatch::from_output(output);
+        let state = OutputState::from_config(config, Some(mon.as_match()));
+        self.outputs.entry(mon.name.clone()).or_insert(state);
         if self.active_output.is_none() {
-            self.active_output = Some(name);
+            self.active_output = Some(mon.name);
+        }
+    }
+
+    pub(crate) fn reset_all_gaps(&mut self, defaults: (i32, i32, i32, i32)) {
+        self.default_state.gaps = defaults;
+        self.default_state.enable_gaps = true;
+        for state in self.outputs.values_mut() {
+            state.gaps = defaults;
+            state.enable_gaps = true;
         }
     }
 
@@ -643,12 +673,23 @@ impl Desktop {
         }
     }
 
-    pub(super) fn insert_mapped_client(&mut self, mut entry: ClientWindow) {
+    pub(super) fn monitor_match_for_output_name(&self, name: &str) -> Option<OwnedMonitorMatch> {
+        self.space
+            .outputs()
+            .find(|output| output.name() == name)
+            .map(OwnedMonitorMatch::from_output)
+    }
+
+    pub(super) fn insert_mapped_client(&mut self, entry: ClientWindow) {
         let tag_num = entry.tags.first() + 1;
-        let resolved = self.config.resolve_tag_settings(tag_num, None);
-        if resolved.open_as_floating && !entry.floating {
-            entry.floating = true;
-        }
+        let monitor = entry
+            .output_name
+            .as_deref()
+            .and_then(|name| self.monitor_match_for_output_name(name));
+        let open_as_floating = self
+            .config
+            .resolve_tag_settings(tag_num, monitor.as_ref().map(OwnedMonitorMatch::as_match))
+            .open_as_floating;
         if let Some(out_name) = entry.output_name.as_ref() {
             let label = window_label(&entry.window);
             if !label.is_empty() {
@@ -658,10 +699,18 @@ impl Desktop {
         let owner = entry.output_name.clone();
         let tag_idx = entry.tags.first();
         let window = entry.window.clone();
-        if self.config.layout.new_is_master {
+        let insert_idx = if self.config.layout.new_is_master {
             self.windows.insert(0, entry);
+            0
         } else {
             self.windows.push(entry);
+            self.windows.len() - 1
+        };
+        if open_as_floating
+            && !self.windows[insert_idx].floating
+            && !self.make_floating(insert_idx, true)
+        {
+            self.windows[insert_idx].floating = true;
         }
         self.output_states
             .state_for_mut(owner.as_deref())
@@ -845,10 +894,22 @@ impl Desktop {
         let work = self.layers.arrange(&output, bounds);
         let entry = &mut self.windows[index];
         let previous = entry.float_geometry;
-        let fallback = if entry.tiled_geometry.size.w > 0 {
+        let natural = entry.window.geometry();
+        let fallback = if entry.tiled_geometry.size.w > 0 && entry.tiled_geometry.size.h > 0 {
             entry.tiled_geometry
-        } else {
+        } else if entry.geometry.size.w > 0 && entry.geometry.size.h > 0 {
             entry.geometry
+        } else if natural.size.w > 0 && natural.size.h > 0 {
+            Rectangle::new(work.loc, natural.size)
+        } else {
+            Rectangle::new(
+                work.loc,
+                (
+                    (work.size.w.saturating_mul(6) / 10).max(1),
+                    (work.size.h.saturating_mul(6) / 10).max(1),
+                )
+                    .into(),
+            )
         };
         let mut geometry = previous.unwrap_or(fallback);
         let mut recenter = center && previous.is_none();
@@ -1931,9 +1992,7 @@ impl Desktop {
             return;
         };
         let same_output = self.windows[src_idx].output_name == self.windows[dst_idx].output_name;
-        if same_output
-            && let Some(out_name) = self.windows[src_idx].output_name.clone()
-        {
+        if same_output && let Some(out_name) = self.windows[src_idx].output_name.clone() {
             let tag_idx = self.view_for(&out_name).first();
             if self.layout_for(&out_name, tag_idx) == Layout::Dwindle {
                 let src_id = self.windows[src_idx].id;
@@ -2047,7 +2106,10 @@ impl Desktop {
             return;
         };
         let client_id = self.windows[index].id;
-        let head_id = self.output_states.state_for(Some(&out_name)).scroller_states[tag_idx]
+        let head_id = self
+            .output_states
+            .state_for(Some(&out_name))
+            .scroller_states[tag_idx]
             .as_ref()
             .and_then(|st| st.stack_head_id(client_id))
             .unwrap_or(client_id);
@@ -2147,7 +2209,13 @@ impl Desktop {
         self.relayout();
     }
 
-    pub(crate) fn adjust_gaps(&mut self, oh_delta: i32, ov_delta: i32, ih_delta: i32, iv_delta: i32) {
+    pub(crate) fn adjust_gaps(
+        &mut self,
+        oh_delta: i32,
+        ov_delta: i32,
+        ih_delta: i32,
+        iv_delta: i32,
+    ) {
         let state = self.active_state_mut();
         state.gaps.0 = (state.gaps.0 + oh_delta).max(0);
         state.gaps.1 = (state.gaps.1 + ov_delta).max(0);
@@ -2175,6 +2243,17 @@ impl Desktop {
         self.relayout();
     }
 
+    fn reset_all_output_gaps(&mut self) {
+        let defaults = (
+            self.config.layout.gap_outer_horizontal,
+            self.config.layout.gap_outer_vertical,
+            self.config.layout.gap_inner_horizontal,
+            self.config.layout.gap_inner_vertical,
+        );
+        self.output_states.reset_all_gaps(defaults);
+        self.relayout();
+    }
+
     pub(crate) fn reload_config(
         &mut self,
         explicit_path: Option<&std::path::Path>,
@@ -2187,7 +2266,7 @@ impl Desktop {
             return Err(loaded.errors.format_detailed_report());
         }
         self.config = loaded;
-        self.reset_gaps();
+        self.reset_all_output_gaps();
         Ok(())
     }
 
@@ -2200,7 +2279,7 @@ impl Desktop {
                 | "gap_outer_horizontal"
                 | "gap_outer_vertical"
         ) {
-            self.reset_gaps();
+            self.reset_all_output_gaps();
         } else {
             self.relayout();
         }
@@ -2225,6 +2304,7 @@ impl Desktop {
             cmd.args(args);
             cmd
         };
+        child.env_remove("WAYLAND_SOCKET");
         if let Some(socket) = &self.wayland_socket {
             child.env("WAYLAND_DISPLAY", socket);
         }
@@ -2236,7 +2316,11 @@ impl Desktop {
         } else {
             child.env_remove("DISPLAY");
         }
-        let _ = child.spawn();
+        if let Ok(mut spawned) = child.spawn() {
+            std::thread::spawn(move || {
+                let _ = spawned.wait();
+            });
+        }
     }
 
     pub(crate) fn spawn_on_empty(&mut self, command: &str, tags: TagSet) {
@@ -2460,17 +2544,15 @@ impl Desktop {
 
 fn window_label(window: &Window) -> String {
     if let Some(toplevel) = window.toplevel() {
-        let (title, app_id) = smithay::wayland::compositor::with_states(
-            toplevel.wl_surface(),
-            |states| {
+        let (title, app_id) =
+            smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
                 states
                     .data_map
                     .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
                     .and_then(|data| data.lock().ok())
                     .map(|attrs| (attrs.title.clone(), attrs.app_id.clone()))
                     .unwrap_or_default()
-            },
-        );
+            });
         if let Some(t) = title.filter(|s| !s.is_empty()) {
             return t;
         }
