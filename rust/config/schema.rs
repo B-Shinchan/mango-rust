@@ -44,8 +44,6 @@ const DEFER_ANIMATION: OptionHandling =
     OptionHandling::Deferred("window/layer/tag animations are not implemented yet");
 const DEFER_SCROLLER: OptionHandling =
     OptionHandling::Deferred("scroller layout engine is not implemented yet");
-const DEFER_DWINDLE: OptionHandling =
-    OptionHandling::Deferred("dwindle layout engine is not implemented yet");
 const DEFER_WM: OptionHandling =
     OptionHandling::Deferred("advanced focus/workspace/scratchpad/bar behavior is pending");
 const DEFER_RENDER: OptionHandling =
@@ -254,13 +252,29 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     ),
     opt!("edge_scroller_focus_allow_speed", DEFER_SCROLLER),
     // Dwindle
-    opt!("dwindle_vertical_split", DEFER_DWINDLE),
-    opt!("dwindle_horizontal_split", DEFER_DWINDLE),
-    opt!("dwindle_preserve_split", DEFER_DWINDLE),
-    opt!("dwindle_smart_split", DEFER_DWINDLE),
-    opt!("dwindle_drop_simple_split", DEFER_DWINDLE),
-    opt!("dwindle_manual_split", DEFER_DWINDLE),
-    opt!("dwindle_split_ratio", DEFER_DWINDLE),
+    opt!("dwindle_vertical_split", OptionHandling::Applied),
+    opt!("dwindle_horizontal_split", OptionHandling::Applied),
+    opt!(
+        "dwindle_preserve_split",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "dwindle_smart_split",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "dwindle_drop_simple_split",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "dwindle_manual_split",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!("dwindle_split_ratio", OptionHandling::Applied),
     // Window / workspace management
     opt!("circle_layout", DEFER_WM, GlobalValueKind::StringList),
     opt!("new_is_master", DEFER_WM, GlobalValueKind::BoolInt),
@@ -796,6 +810,43 @@ fn apply_layout_option(
                 layout.default_master_count = v as usize;
             }
         }
+        "dwindle_vertical_split" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 2, file, line, raw_line, errors) {
+                layout.dwindle_vertical_split = v;
+            }
+        }
+        "dwindle_horizontal_split" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 2, file, line, raw_line, errors) {
+                layout.dwindle_horizontal_split = v;
+            }
+        }
+        "dwindle_preserve_split" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.dwindle_preserve_split = v;
+            }
+        }
+        "dwindle_smart_split" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.dwindle_smart_split = v;
+            }
+        }
+        "dwindle_drop_simple_split" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.dwindle_drop_simple_split = v;
+            }
+        }
+        "dwindle_manual_split" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.dwindle_manual_split = v;
+            }
+        }
+        "dwindle_split_ratio" => {
+            if let Some(v) =
+                parse_ranged_f32(key, trimmed, 0.05, 0.95, file, line, raw_line, errors)
+            {
+                layout.dwindle_split_ratio = v;
+            }
+        }
         _ => {}
     }
 }
@@ -1011,9 +1062,9 @@ pub(crate) fn parse_tag_rule_pairs(
                     rule.layout_name = Some(desc.name.to_owned());
                     if crate::layout::Layout::from_name(desc.name).is_none() {
                         deferred_notes.push(DeferredNote {
-                            key: "tag_rule.layout_name(scroller/dwindle)",
+                            key: "tag_rule.layout_name(scroller)",
                             line,
-                            reason: "scroller and dwindle layout engines are not implemented yet",
+                            reason: "scroller layout engines are not implemented yet",
                         });
                     }
                 } else {

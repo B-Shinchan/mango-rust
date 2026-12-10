@@ -8,7 +8,7 @@ use smithay::{
 
 use crate::{
     desktop::{ClientWindow, Desktop},
-    layout::Layout,
+    layout::{Layout, dwindle::SplitDirectionMode},
     tags::{TAG_COUNT, TagSet},
 };
 
@@ -38,6 +38,9 @@ pub(super) enum Action {
     Retag(TagSet, bool),
     Layout(Layout),
     FocusStack(bool),
+    ResizeWin(i32, i32),
+    DwindleSplitDir(SplitDirectionMode),
+    DwindleToggleCurrentSplit,
     Close,
 }
 
@@ -197,6 +200,19 @@ impl Action {
             }
             ["focusstack", direction] => Self::FocusStack(!direction.eq_ignore_ascii_case("next")),
             ["focusstack"] => Self::FocusStack(true),
+            ["resizewin", dx, dy] => {
+                let dx = dx.parse::<i32>().map_err(|_| "invalid resize delta")?;
+                let dy = dy.parse::<i32>().map_err(|_| "invalid resize delta")?;
+                Self::ResizeWin(dx, dy)
+            }
+            ["resizewin", dx] => {
+                let dx = dx.parse::<i32>().map_err(|_| "invalid resize delta")?;
+                Self::ResizeWin(dx, 0)
+            }
+            ["dwindle_toggle_split_direction"] => Self::DwindleSplitDir(SplitDirectionMode::Toggle),
+            ["dwindle_split_horizontal"] => Self::DwindleSplitDir(SplitDirectionMode::Horizontal),
+            ["dwindle_split_vertical"] => Self::DwindleSplitDir(SplitDirectionMode::Vertical),
+            ["dwindle_toggle_current_split"] => Self::DwindleToggleCurrentSplit,
             ["killclient"] => Self::Close,
             _ => return Err("unknown function"),
         })
@@ -209,6 +225,9 @@ impl Action {
             Self::Retag(tags, toggle) => desktop.retag_focused(tags, toggle),
             Self::Layout(layout) => desktop.set_layout(layout),
             Self::FocusStack(backwards) => desktop.cycle_focus(backwards),
+            Self::ResizeWin(dx, dy) => desktop.resize_focused_step(dx, dy),
+            Self::DwindleSplitDir(mode) => desktop.dwindle_set_split_direction(mode),
+            Self::DwindleToggleCurrentSplit => desktop.dwindle_toggle_current_split(),
             Self::Close => desktop.close_focused(),
         }
         json!({ "success": true })

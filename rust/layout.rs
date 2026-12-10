@@ -1,8 +1,10 @@
+pub mod dwindle;
 mod grid;
 
-use smithay::utils::{Logical, Rectangle, Size};
+use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use crate::config::LayoutConfig;
+use dwindle::DwindleTree;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Layout {
@@ -16,12 +18,13 @@ pub enum Layout {
     VerticalTile,
     VerticalGrid,
     VerticalDeck,
+    Dwindle,
     Fair,
     VerticalFair,
 }
 
 impl Layout {
-    pub(crate) const SUPPORTED: [Self; 11] = [
+    pub(crate) const SUPPORTED: [Self; 12] = [
         Self::Tile,
         Self::Grid,
         Self::Monocle,
@@ -31,6 +34,7 @@ impl Layout {
         Self::VerticalTile,
         Self::VerticalGrid,
         Self::VerticalDeck,
+        Self::Dwindle,
         Self::Fair,
         Self::VerticalFair,
     ];
@@ -55,6 +59,7 @@ impl Layout {
             Self::VerticalTile => (8, "VT", "vertical_tile"),
             Self::VerticalGrid => (9, "VG", "vertical_grid"),
             Self::VerticalDeck => (10, "VD", "vertical_deck"),
+            Self::Dwindle => (11, "DW", "dwindle"),
             Self::Fair => (12, "F", "fair"),
             Self::VerticalFair => (13, "VF", "vertical_fair"),
         }
@@ -77,51 +82,18 @@ impl Layout {
             self,
             Self::VerticalTile | Self::VerticalGrid | Self::VerticalDeck | Self::VerticalFair
         );
-        let arranged_size = if vertical {
-            Size::from((size.h, size.w))
-        } else {
-            size
-        };
-
-        let zero_gaps = config.smart_gaps && count == 1;
-        let (mut outer_h, mut outer_v, inner_h, inner_v) = if zero_gaps {
-            (0, 0, 0, 0)
-        } else {
-            (
-                config.gap_outer_horizontal.max(0),
-                config.gap_outer_vertical.max(0),
-                config.gap_inner_horizontal.max(0),
-                config.gap_inner_vertical.max(0),
-            )
-        };
-        if self == Self::Monocle && config.monocle_no_gap {
-            outer_h = 0;
-            outer_v = 0;
-        }
-
-        let (outer_x, outer_y, trailing_y, inner_main, inner_cross) = if vertical {
-            let ox = outer_v.min((arranged_size.w - 1) / 2);
-            let oy = outer_h.min((arranged_size.h - 1) / 2);
-            let ty = if self == Self::VerticalTile {
-                inner_h.min(oy)
-            } else {
-                oy
-            };
-            (ox, oy, ty, inner_v, inner_h)
-        } else {
-            let ox = outer_h.min((arranged_size.w - 1) / 2);
-            let oy = outer_v.min((arranged_size.h - 1) / 2);
-            (ox, oy, oy, inner_h, inner_v)
-        };
-
-        let area = Rectangle::new(
-            (outer_x, outer_y).into(),
-            (
-                arranged_size.w - 2 * outer_x,
-                arranged_size.h - outer_y - trailing_y,
-            )
-                .into(),
+        let eff = compute_effective_area(
+            size,
+            count,
+            config,
+            self == Self::Monocle && config.monocle_no_gap,
+            vertical,
+            self == Self::VerticalTile,
         );
+        let arranged_size = eff.arranged_size;
+        let area = eff.area;
+        let inner_main = eff.inner_main;
+        let inner_cross = eff.inner_cross;
         let mfact = config.default_master_factor.clamp(0.1, 0.9);
         let nmaster = config.default_master_count.max(1);
 
@@ -151,6 +123,31 @@ impl Layout {
             Self::Grid | Self::VerticalGrid => {
                 grid::grid(arranged_size, area, count, inner_main, inner_cross)
             }
+            Self::Dwindle => {
+                let mut tree = DwindleTree::new();
+                for id in 0..count as u64 {
+                    let prev_focus = id.checked_sub(1);
+                    let prev_rect = prev_focus
+                        .and_then(|anchor| {
+                            tree.assign(area, inner_main, inner_cross)
+                                .into_iter()
+                                .find(|(cid, _)| *cid == anchor)
+                                .map(|(_, rect)| rect)
+                        })
+                        .unwrap_or_default();
+                    tree.insert_with_config(
+                        id,
+                        prev_focus,
+                        prev_rect,
+                        Point::default(),
+                        config.dwindle_split_ratio,
+                        config,
+                    );
+                }
+                let mut rects = tree.assign(area, inner_main, inner_cross);
+                rects.sort_by_key(|(id, _)| *id);
+                rects.into_iter().map(|(_, rect)| rect).collect()
+            }
             Self::Fair | Self::VerticalFair => {
                 grid::fair(arranged_size, area, count, inner_main, inner_cross)
             }
@@ -169,6 +166,76 @@ impl Layout {
             }
         }
         tiles
+    }
+}
+
+/// Effective drawable box and inner gaps after outer gaps, `smart_gaps`, and axis rotation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EffectiveArea {
+    pub(crate) arranged_size: Size<i32, Logical>,
+    pub(crate) area: Rectangle<i32, Logical>,
+    pub(crate) inner_main: i32,
+    pub(crate) inner_cross: i32,
+}
+
+pub(crate) fn compute_effective_area(
+    size: Size<i32, Logical>,
+    count: usize,
+    config: &LayoutConfig,
+    no_outer_gap: bool,
+    vertical: bool,
+    vertical_tile_trailing_gap: bool,
+) -> EffectiveArea {
+    let arranged_size = if vertical {
+        Size::from((size.h, size.w))
+    } else {
+        size
+    };
+
+    let zero_gaps = config.smart_gaps && count == 1;
+    let (mut outer_h, mut outer_v, inner_h, inner_v) = if zero_gaps {
+        (0, 0, 0, 0)
+    } else {
+        (
+            config.gap_outer_horizontal.max(0),
+            config.gap_outer_vertical.max(0),
+            config.gap_inner_horizontal.max(0),
+            config.gap_inner_vertical.max(0),
+        )
+    };
+    if no_outer_gap {
+        outer_h = 0;
+        outer_v = 0;
+    }
+
+    let (outer_x, outer_y, trailing_y, inner_main, inner_cross) = if vertical {
+        let ox = outer_v.min((arranged_size.w - 1) / 2);
+        let oy = outer_h.min((arranged_size.h - 1) / 2);
+        let ty = if vertical_tile_trailing_gap {
+            inner_h.min(oy)
+        } else {
+            oy
+        };
+        (ox, oy, ty, inner_v, inner_h)
+    } else {
+        let ox = outer_h.min((arranged_size.w - 1) / 2);
+        let oy = outer_v.min((arranged_size.h - 1) / 2);
+        (ox, oy, oy, inner_h, inner_v)
+    };
+
+    let area = Rectangle::new(
+        (outer_x, outer_y).into(),
+        (
+            arranged_size.w - 2 * outer_x,
+            arranged_size.h - outer_y - trailing_y,
+        )
+            .into(),
+    );
+    EffectiveArea {
+        arranged_size,
+        area,
+        inner_main,
+        inner_cross,
     }
 }
 
@@ -469,6 +536,7 @@ mod tests {
             default_master_factor: 0.6,
             default_master_count: 1,
             monocle_no_gap: false,
+            ..LayoutConfig::default()
         };
         // smart_gaps removes all gaps when a single tiled client is visible.
         assert_eq!(
@@ -514,6 +582,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dwindle_ipc_metadata_and_stateless_fallback_geometry() {
+        assert_eq!(Layout::from_name("dwindle"), Some(Layout::Dwindle));
+        assert_eq!(Layout::Dwindle.ipc_fields(), (11, "DW", "dwindle"));
+        let rects = Layout::Dwindle.arrange((1280, 800).into(), 3);
+        assert_eq!(rects.len(), 3);
+        // First window fills left half, second and third split right half vertically.
+        assert_eq!(rects[0].loc.x, 10);
+        assert_eq!(rects[0].size.h, 780);
+        assert_eq!(rects[1].loc.x, rects[2].loc.x);
+        assert!(rects[1].loc.y < rects[2].loc.y);
     }
 
     #[test]

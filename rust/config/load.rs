@@ -1598,4 +1598,83 @@ tag_rule=id:0,layout_name:tile
                 .any(|item| item.key.contains("tag_rule.id(0|10..=31)"))
         );
     }
+
+    #[test]
+    fn dwindle_options_and_tag_rule_apply_identically_in_conf_and_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf_path = dir.path().join("dwindle.conf");
+        let toml_path = dir.path().join("dwindle.toml");
+
+        fs::write(
+            &conf_path,
+            "\
+dwindle_vertical_split=2
+dwindle_horizontal_split=0
+dwindle_preserve_split=1
+dwindle_smart_split=1
+dwindle_drop_simple_split=0
+dwindle_manual_split=1
+dwindle_split_ratio=0.65
+tag_rule=id:1,layout_name:dwindle
+",
+        )
+        .unwrap();
+
+        fs::write(
+            &toml_path,
+            "\
+[global]
+dwindle_vertical_split = 2
+dwindle_horizontal_split = 0
+dwindle_preserve_split = 1
+dwindle_smart_split = 1
+dwindle_drop_simple_split = 0
+dwindle_manual_split = 1
+dwindle_split_ratio = 0.65
+
+[[rule.tag_rule]]
+id = 1
+layout_name = \"dwindle\"
+",
+        )
+        .unwrap();
+
+        let conf_cfg = MangoConfig::load(Some(&conf_path)).unwrap();
+        let toml_cfg = MangoConfig::load(Some(&toml_path)).unwrap();
+        assert!(!conf_cfg.errors.has_errors());
+        assert!(!toml_cfg.errors.has_errors());
+        assert_eq!(conf_cfg.layout, toml_cfg.layout);
+        assert!(conf_cfg.unapplied_options.is_empty());
+        assert!(toml_cfg.unapplied_options.is_empty());
+        assert_eq!(conf_cfg.layout.dwindle_vertical_split, 2);
+        assert_eq!(conf_cfg.layout.dwindle_horizontal_split, 0);
+        assert!(conf_cfg.layout.dwindle_preserve_split);
+        assert!(conf_cfg.layout.dwindle_smart_split);
+        assert!(!conf_cfg.layout.dwindle_drop_simple_split);
+        assert!(conf_cfg.layout.dwindle_manual_split);
+        assert!((conf_cfg.layout.dwindle_split_ratio - 0.65).abs() < 1e-6);
+        assert_eq!(
+            conf_cfg.resolve_tag_settings(1, None).layout,
+            Layout::Dwindle
+        );
+        assert_eq!(
+            toml_cfg.resolve_tag_settings(1, None).layout,
+            Layout::Dwindle
+        );
+
+        let bad_dwindle = dir.path().join("bad-dwindle.conf");
+        fs::write(
+            &bad_dwindle,
+            "\
+dwindle_split_ratio=1.5
+dwindle_horizontal_split=3
+",
+        )
+        .unwrap();
+        let bad = MangoConfig::load_for_check(Some(&bad_dwindle)).unwrap();
+        assert!(bad.errors.has_errors());
+        let report = bad.errors.format_detailed_report();
+        assert!(report.contains("dwindle_split_ratio"));
+        assert!(report.contains("dwindle_horizontal_split"));
+    }
 }

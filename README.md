@@ -2,16 +2,16 @@
 
 Mango Rust is an early port of the [Mango Wayland compositor](https://mangowm.github.io/docs/wm/). It runs as a window inside an existing Linux graphical session. The port uses Rust and [Smithay](https://github.com/Smithay/smithay), with system libraries for graphics and keyboard support.
 
-The nested compositor supports native Wayland application windows, keyboard and pointer input, nine tags, and eleven per-tag layouts. Use `tile`, `right_tile`, or `vertical_tile` to split the master and stack areas. Use `center_tile` to keep the master centered and alternate stack windows on either side. Use `deck` or `vertical_deck` to overlap windows in the stack area, or `monocle` to overlap all windows. The `grid` and `vertical_grid` layouts center incomplete rows or columns. The `fair` and `vertical_fair` layouts distribute extra windows across the final columns or rows.
+The compositor supports native Wayland application windows, keyboard and pointer input, per-output state isolation, nine tags, and twelve per-tag layouts (`tile`, `right_tile`, `vertical_tile`, `center_tile`, `deck`, `vertical_deck`, `monocle`, `grid`, `vertical_grid`, `fair`, `vertical_fair`, and `dwindle`). It also loads `.conf` and `.toml` configuration files (`-c FILE`, `-p` validation, `XDG_CONFIG_HOME`, `HOME`, `/etc/mango`) for layout/gap/`dwindle_*`/`tag_rule` settings.
 
-These layouts use Mango 0.19.13's default geometry. Tab bars, per-tag sizing options, and saved window ratios are pending. A view and a window can each span multiple tags. A combined view uses the layout of its lowest-numbered tag.
+These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, and per-(output, tag) persistent `dwindle` split trees. Remaining layouts (`scroller`, `vertical_scroller`), tab bars, floating/fullscreen, configurable bindings, and visual effects are still in progress. A view and a window can each span multiple tags; a combined view uses the active tag's layout.
 
 ## Build and try it
 
-Install Rust 1.90 or newer, a C linker, `pkg-config`, and the development packages for Wayland, EGL, and xkbcommon. On NixOS, use the included development shell.
+Install Rust 1.90 or newer, a C linker, `pkg-config`, and the development packages for Wayland, EGL, GBM, DRM, udev, libinput, libseat, and xkbcommon. On NixOS, use the included flake development shell or build the package directly:
 
 ```sh
-nix-shell rust/shell.nix
+nix develop
 cargo build --locked
 cargo run --locked -- -- foot
 ```
@@ -43,10 +43,10 @@ target/debug/mmsg dispatch view,2
 target/debug/mmsg dispatch setlayout,monocle
 ```
 
-The nested server implements version, pointer, monitor, tag, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `tag`, `toggletag`, `setlayout`, `focusstack`, and `killclient`. Window queries report the nested compositor's client fields, and the full upstream IPC schema and dispatcher still need to be ported.
+The server implements version, pointer, monitor, tag, layout, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `tag`, `toggletag`, `setlayout`, `focusstack`, `resizewin`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, and `killclient`. Full upstream IPC parity, `mangonag`, configurable keybindings, XWayland, and remaining subsystems are tracked in [docs/port-inventory.md](docs/port-inventory.md).
 
 ## Port status
 
-The next desktop-session work includes DRM/KMS and libinput, multiple outputs, XWayland, and layer shell for panels. Mango configuration and reload, the remaining IPC commands, `mangonag`, scratchpads, additional layouts, and visual effects still need to be ported. Hardware and desktop-login testing are required before this can serve as a NixOS session.
+While the native DRM/KMS/libseat/libinput backend compiles and passes unit tests, live hardware DRM scanout, physical input, hotplug, and VT switching remain unverified until tested on an independent active TTY (separate from an active compositor session). Remaining port subsystems — starting with horizontal/vertical scroller, window/rule management, layer shell, XWayland, rendering effects, and `mangonag` — are inventoried in [docs/port-inventory.md](docs/port-inventory.md).
 
 The C implementation is available on [Mango's original branch](https://github.com/B-Shinchan/mango-rust/tree/main). The project carries Mango's GPL-3.0-or-later license. The nested server draws on Smithay's Smallvil example, whose [MIT notice](rust/LICENSE-SMALLVIL) is included.

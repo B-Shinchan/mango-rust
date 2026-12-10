@@ -21,8 +21,11 @@ use smithay::{
 };
 
 use crate::{
-    config::{MangoConfig, MonitorMatch},
-    layout::Layout,
+    config::{LayoutConfig, MangoConfig, MonitorMatch},
+    layout::{
+        Layout, compute_effective_area,
+        dwindle::{DwindleTree, SplitDirectionMode},
+    },
     tags::{TAG_COUNT, TagSet},
 };
 
@@ -35,6 +38,8 @@ pub(crate) struct OutputState {
     pub(crate) master_counts: [usize; TAG_COUNT],
     pub(crate) master_factors: [f32; TAG_COUNT],
     pub(crate) focus_by_tag: [Option<Window>; TAG_COUNT],
+    pub(crate) prev_focus_by_tag: [Option<Window>; TAG_COUNT],
+    pub(crate) dwindle_trees: [Option<DwindleTree>; TAG_COUNT],
 }
 
 impl OutputState {
@@ -53,6 +58,17 @@ impl OutputState {
                     .master_factor
             }),
             focus_by_tag: std::array::from_fn(|_| None),
+            prev_focus_by_tag: std::array::from_fn(|_| None),
+            dwindle_trees: std::array::from_fn(|_| None),
+        }
+    }
+
+    pub(crate) fn set_focus(&mut self, tag_idx: usize, focus: Option<Window>) {
+        if self.focus_by_tag[tag_idx] != focus {
+            if let Some(prev) = self.focus_by_tag[tag_idx].take() {
+                self.prev_focus_by_tag[tag_idx] = Some(prev);
+            }
+            self.focus_by_tag[tag_idx] = focus;
         }
     }
 }
@@ -144,16 +160,48 @@ impl OutputRegistry {
     }
 
     pub(crate) fn forget_focus(&mut self, window: &Window) {
-        for focus in &mut self.default_state.focus_by_tag {
-            if focus.as_ref() == Some(window) {
-                *focus = None;
-            }
-        }
-        for state in self.outputs.values_mut() {
+        let clear_state = |state: &mut OutputState| {
             for focus in &mut state.focus_by_tag {
                 if focus.as_ref() == Some(window) {
                     *focus = None;
                 }
+            }
+            for prev in &mut state.prev_focus_by_tag {
+                if prev.as_ref() == Some(window) {
+                    *prev = None;
+                }
+            }
+        };
+        clear_state(&mut self.default_state);
+        for state in self.outputs.values_mut() {
+            clear_state(state);
+        }
+    }
+
+    pub(crate) fn remove_dwindle_client(&mut self, client_id: u64, cfg: &LayoutConfig) {
+        for tree in self.default_state.dwindle_trees.iter_mut().flatten() {
+            tree.remove(client_id, cfg);
+        }
+        for state in self.outputs.values_mut() {
+            for tree in state.dwindle_trees.iter_mut().flatten() {
+                tree.remove(client_id, cfg);
+            }
+        }
+    }
+
+    pub(crate) fn prune_dwindle_client_untagged(
+        &mut self,
+        output_name: Option<&str>,
+        client_id: u64,
+        tags: TagSet,
+        cfg: &LayoutConfig,
+    ) {
+        let state = self.state_for_mut(output_name);
+        for (idx, tree_slot) in state.dwindle_trees.iter_mut().enumerate() {
+            if !tags.intersects(TagSet::single(idx))
+                && let Some(tree) = tree_slot
+            {
+                tree.remove(client_id, cfg);
             }
         }
     }
@@ -333,8 +381,11 @@ impl Desktop {
             entry.mapped = false;
             toplevel.reset_initial_configure_sent();
             let window = entry.window.clone();
+            let client_id = entry.id;
             self.space.unmap_elem(&window);
             self.output_states.forget_focus(&window);
+            self.output_states
+                .remove_dwindle_client(client_id, &self.config.layout);
             self.relayout();
         } else if !toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
@@ -349,7 +400,7 @@ impl Desktop {
             self.windows.insert(0, entry);
             self.output_states
                 .state_for_mut(active_name.as_deref())
-                .focus_by_tag[view.first()] = Some(window);
+                .set_focus(view.first(), Some(window));
             self.relayout();
         }
     }
@@ -366,6 +417,8 @@ impl Desktop {
         let entry = self.windows.remove(index);
         self.space.unmap_elem(&entry.window);
         self.output_states.forget_focus(&entry.window);
+        self.output_states
+            .remove_dwindle_client(entry.id, &self.config.layout);
         self.relayout();
     }
 
@@ -447,16 +500,30 @@ impl Desktop {
         }
 
         let active_name = self.active_output_name().unwrap_or(first_output);
+        let cursor = self.pointer_location();
         let mut active_focus: Option<Window> = None;
 
         for (out_name, bounds) in mapped_outputs {
-            let state = self.state_for_name(Some(&out_name)).clone();
+            let (view, tag_index, layout, mcount, mfact, state_focus, state_prev_focus) = {
+                let state = self.state_for_name(Some(&out_name));
+                let idx = state.view.first();
+                (
+                    state.view,
+                    idx,
+                    state.layouts[idx],
+                    state.master_counts[idx],
+                    state.master_factors[idx],
+                    state.focus_by_tag[idx].clone(),
+                    state.prev_focus_by_tag[idx].clone(),
+                )
+            };
+
             let hidden: Vec<_> = self
                 .windows
                 .iter()
                 .filter(|entry| {
                     entry.output_name.as_deref() == Some(out_name.as_str())
-                        && (!entry.mapped || !state.view.intersects(entry.tags))
+                        && (!entry.mapped || !view.intersects(entry.tags))
                 })
                 .map(|entry| entry.window.clone())
                 .collect();
@@ -470,45 +537,105 @@ impl Desktop {
                 }
             }
 
-            let visible: Vec<_> = self.visible_for(&out_name, state.view).cloned().collect();
-            let tag_index = state.view.first();
-            let layout = state.layouts[tag_index];
-            let mut layout_config = self.config.layout;
-            layout_config.default_master_count = state.master_counts[tag_index];
-            layout_config.default_master_factor = state.master_factors[tag_index];
-
-            for (entry, tile) in self
+            let visible_entries: Vec<(u64, Window, Rectangle<i32, Logical>)> = self
                 .windows
-                .iter_mut()
+                .iter()
                 .filter(|entry| {
                     entry.mapped
                         && entry.output_name.as_deref() == Some(out_name.as_str())
-                        && state.view.intersects(entry.tags)
+                        && view.intersects(entry.tags)
                 })
-                .zip(layout.arrange_with_config(bounds.size, visible.len(), &layout_config))
-            {
-                if let Some(toplevel) = entry.window.toplevel() {
-                    toplevel.with_pending_state(|pending| {
-                        pending.size = Some(tile.size);
-                        pending.states.set(xdg_toplevel::State::TiledLeft);
-                        pending.states.set(xdg_toplevel::State::TiledRight);
-                        pending.states.set(xdg_toplevel::State::TiledTop);
-                        pending.states.set(xdg_toplevel::State::TiledBottom);
-                    });
+                .map(|entry| {
+                    let local_rect =
+                        Rectangle::new(entry.geometry.loc - bounds.loc, entry.geometry.size);
+                    (entry.id, entry.window.clone(), local_rect)
+                })
+                .collect();
+            let visible: Vec<_> = visible_entries.iter().map(|(_, w, _)| w.clone()).collect();
+
+            let mut layout_config = self.config.layout;
+            layout_config.default_master_count = mcount;
+            layout_config.default_master_factor = mfact;
+
+            let assigned_rects: Vec<(u64, Rectangle<i32, Logical>)> = if layout == Layout::Dwindle {
+                let eff = compute_effective_area(
+                    bounds.size,
+                    visible_entries.len(),
+                    &layout_config,
+                    false,
+                    false,
+                    false,
+                );
+                let local_cursor = Point::from((
+                    cursor.x - f64::from(bounds.loc.x),
+                    cursor.y - f64::from(bounds.loc.y),
+                ));
+                let vis_pairs: Vec<(u64, Rectangle<i32, Logical>)> = visible_entries
+                    .iter()
+                    .map(|&(id, _, rect)| (id, rect))
+                    .collect();
+                let focus_id = state_focus.as_ref().and_then(|win| {
+                    visible_entries
+                        .iter()
+                        .find(|(_, w, _)| w == win)
+                        .map(|(id, _, _)| *id)
+                });
+                let prev_id = state_prev_focus.as_ref().and_then(|win| {
+                    visible_entries
+                        .iter()
+                        .find(|(_, w, _)| w == win)
+                        .map(|(id, _, _)| *id)
+                });
+                let tree = self
+                    .output_states
+                    .state_for_mut(Some(&out_name))
+                    .dwindle_trees[tag_index]
+                    .get_or_insert_with(DwindleTree::new);
+                tree.sync_and_arrange(
+                    eff.area,
+                    eff.inner_main,
+                    eff.inner_cross,
+                    &vis_pairs,
+                    focus_id,
+                    prev_id,
+                    local_cursor,
+                    &layout_config,
+                )
+            } else {
+                visible_entries
+                    .iter()
+                    .map(|(id, _, _)| *id)
+                    .zip(layout.arrange_with_config(
+                        bounds.size,
+                        visible_entries.len(),
+                        &layout_config,
+                    ))
+                    .collect()
+            };
+
+            for (id, tile) in assigned_rects {
+                if let Some(entry) = self.windows.iter_mut().find(|entry| entry.id == id) {
+                    if let Some(toplevel) = entry.window.toplevel() {
+                        toplevel.with_pending_state(|pending| {
+                            pending.size = Some(tile.size);
+                            pending.states.set(xdg_toplevel::State::TiledLeft);
+                            pending.states.set(xdg_toplevel::State::TiledRight);
+                            pending.states.set(xdg_toplevel::State::TiledTop);
+                            pending.states.set(xdg_toplevel::State::TiledBottom);
+                        });
+                    }
+                    entry.geometry = Rectangle::new(tile.loc + bounds.loc, tile.size);
+                    self.space
+                        .map_element(entry.window.clone(), entry.geometry.loc, false);
                 }
-                entry.geometry = Rectangle::new(tile.loc + bounds.loc, tile.size);
-                self.space
-                    .map_element(entry.window.clone(), entry.geometry.loc, false);
             }
 
-            let out_focus = state.focus_by_tag[tag_index]
-                .as_ref()
+            let out_focus = state_focus
                 .filter(|window| visible.contains(window))
-                .cloned()
                 .or_else(|| visible.first().cloned());
 
             if let Some(out_state) = self.output_states.get_mut(&out_name) {
-                out_state.focus_by_tag[tag_index] = out_focus.clone();
+                out_state.set_focus(tag_index, out_focus.clone());
             }
             if out_name == active_name {
                 active_focus = out_focus;
@@ -549,7 +676,7 @@ impl Desktop {
         }
         let state = self.active_state_mut();
         let tag_idx = state.view.first();
-        state.focus_by_tag[tag_idx] = focus.clone();
+        state.set_focus(tag_idx, focus.clone());
         self.apply_seat_focus(focus);
     }
 
@@ -607,12 +734,23 @@ impl Desktop {
         let Some(window) = state.focus_by_tag[state.view.first()].clone() else {
             return;
         };
+        let active_name = self.active_output_name();
+        let layout_cfg = self.config.layout;
         if let Some(entry) = self.windows.iter_mut().find(|entry| entry.window == window) {
             entry.tags = if toggle { entry.tags.toggle(tag) } else { tag };
+            let client_id = entry.id;
+            let new_tags = entry.tags;
+            let owner = entry.output_name.clone().or(active_name);
+            self.output_states.prune_dwindle_client_untagged(
+                owner.as_deref(),
+                client_id,
+                new_tags,
+                &layout_cfg,
+            );
             if !toggle {
                 let state = self.active_state_mut();
                 state.view = tag;
-                state.focus_by_tag[tag.first()] = Some(window);
+                state.set_focus(tag.first(), Some(window));
             }
             self.relayout();
         }
@@ -622,6 +760,69 @@ impl Desktop {
         let name = self.active_output_name();
         self.output_states.set_layout(name.as_deref(), layout);
         self.relayout();
+    }
+
+    fn focused_client_id(&self) -> Option<u64> {
+        let focused = self.focused()?;
+        self.windows
+            .iter()
+            .find(|entry| &entry.window == focused)
+            .map(|entry| entry.id)
+    }
+
+    pub(crate) fn resize_focused_step(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let Some(client_id) = self.focused_client_id() else {
+            return;
+        };
+        let name = self.active_output_name();
+        let changed = {
+            let state = self.output_states.state_for_mut(name.as_deref());
+            let tag_idx = state.view.first();
+            if state.layouts[tag_idx] != Layout::Dwindle {
+                return;
+            }
+            state.dwindle_trees[tag_idx]
+                .as_mut()
+                .is_some_and(|tree| tree.resize_step(client_id, dx, dy))
+        };
+        if changed {
+            self.relayout();
+        }
+    }
+
+    pub(crate) fn dwindle_set_split_direction(&mut self, mode: SplitDirectionMode) {
+        let Some(client_id) = self.focused_client_id() else {
+            return;
+        };
+        let name = self.active_output_name();
+        let state = self.output_states.state_for_mut(name.as_deref());
+        let tag_idx = state.view.first();
+        if state.layouts[tag_idx] == Layout::Dwindle
+            && let Some(tree) = &mut state.dwindle_trees[tag_idx]
+        {
+            tree.set_split_direction(client_id, mode);
+        }
+    }
+
+    pub(crate) fn dwindle_toggle_current_split(&mut self) {
+        let Some(client_id) = self.focused_client_id() else {
+            return;
+        };
+        let name = self.active_output_name();
+        let changed = {
+            let state = self.output_states.state_for_mut(name.as_deref());
+            let tag_idx = state.view.first();
+            state.layouts[tag_idx] == Layout::Dwindle
+                && state.dwindle_trees[tag_idx]
+                    .as_mut()
+                    .is_some_and(|tree| tree.toggle_current_split(client_id))
+        };
+        if changed {
+            self.relayout();
+        }
     }
 
     pub(crate) fn surface_under(
@@ -725,5 +926,84 @@ tag_rule=monitor_name:^HDMI-A-2$,id:1,layout_name:monocle,master_count:2,master_
         assert_eq!(registry.layout_for("HDMI-A-1", 0), Layout::Grid);
         assert_eq!(registry.master_settings_for("HDMI-A-1", 0), (3, 0.65));
         assert_eq!(registry.view_for("HDMI-A-1"), TagSet::single(1));
+    }
+
+    #[test]
+    fn dwindle_trees_and_resizes_stay_isolated_per_output_and_tag() {
+        let cfg = MangoConfig::default();
+        let mut registry = OutputRegistry::new(&cfg);
+        let first = synthetic_output("HDMI-A-1", 0);
+        let second = synthetic_output("DP-1", 1920);
+        registry.register_output(&cfg, &first);
+        registry.register_output(&cfg, &second);
+
+        let area = Rectangle::new((10, 10).into(), (1900, 1060).into());
+        // Populate (HDMI-A-1, tag 1) and resize it to 0.7ish (+380px on 1900px split).
+        {
+            let tree = registry.state_for_mut(Some("HDMI-A-1")).dwindle_trees[0]
+                .get_or_insert_with(DwindleTree::new);
+            let r1 = tree.sync_and_arrange(
+                area,
+                10,
+                10,
+                &[(1, Rectangle::default())],
+                Some(1),
+                None,
+                Point::default(),
+                &cfg.layout,
+            );
+            let _ = tree.sync_and_arrange(
+                area,
+                10,
+                10,
+                &[(2, Rectangle::default()), (1, r1[0].1)],
+                Some(2),
+                Some(1),
+                Point::default(),
+                &cfg.layout,
+            );
+            assert!(tree.resize_step(1, 380, 0));
+        }
+
+        // Tag 2 on HDMI-A-1 and Tag 1 on DP-1 remain completely untouched and default 0.50 split.
+        assert!(
+            registry.state_for(Some("HDMI-A-1")).dwindle_trees[1].is_none(),
+            "tag 2 must keep its own dwindle slot"
+        );
+        {
+            let dp_tree = registry.state_for_mut(Some("DP-1")).dwindle_trees[0]
+                .get_or_insert_with(DwindleTree::new);
+            let r1 = dp_tree.sync_and_arrange(
+                area,
+                10,
+                10,
+                &[(10, Rectangle::default())],
+                Some(10),
+                None,
+                Point::default(),
+                &cfg.layout,
+            );
+            let r2 = dp_tree.sync_and_arrange(
+                area,
+                10,
+                10,
+                &[(11, Rectangle::default()), (10, r1[0].1)],
+                Some(11),
+                Some(10),
+                Point::default(),
+                &cfg.layout,
+            );
+            assert_eq!(r2.iter().find(|(id, _)| *id == 10).unwrap().1.size.w, 945);
+        }
+
+        // Verify HDMI-A-1 tag 1 retained its resized width (~1325px).
+        let h_tree = registry.state_for_mut(Some("HDMI-A-1")).dwindle_trees[0]
+            .as_mut()
+            .unwrap();
+        let h_rects = h_tree.assign(area, 10, 10);
+        assert_eq!(
+            h_rects.iter().find(|(id, _)| *id == 1).unwrap().1.size.w,
+            1325
+        );
     }
 }

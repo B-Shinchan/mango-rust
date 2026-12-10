@@ -37,6 +37,13 @@ pub struct LayoutConfig {
     pub default_master_factor: f32,
     pub default_master_count: usize,
     pub monocle_no_gap: bool,
+    pub dwindle_vertical_split: i32,
+    pub dwindle_horizontal_split: i32,
+    pub dwindle_preserve_split: bool,
+    pub dwindle_smart_split: bool,
+    pub dwindle_drop_simple_split: bool,
+    pub dwindle_manual_split: bool,
+    pub dwindle_split_ratio: f32,
 }
 
 impl Default for LayoutConfig {
@@ -50,6 +57,13 @@ impl Default for LayoutConfig {
             default_master_factor: 0.55,
             default_master_count: 1,
             monocle_no_gap: false,
+            dwindle_vertical_split: 1,
+            dwindle_horizontal_split: 1,
+            dwindle_preserve_split: false,
+            dwindle_smart_split: false,
+            dwindle_drop_simple_split: true,
+            dwindle_manual_split: false,
+            dwindle_split_ratio: 0.5,
         }
     }
 }
@@ -226,7 +240,7 @@ impl fmt::Display for LayoutConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "gappih={} gappiv={} gappoh={} gappov={} smart_gaps={} mfact={:.2} nmaster={} monocle_no_gap={}",
+            "gappih={} gappiv={} gappoh={} gappov={} smart_gaps={} mfact={:.2} nmaster={} monocle_no_gap={} dwindle_ratio={:.2}",
             self.gap_inner_horizontal,
             self.gap_inner_vertical,
             self.gap_outer_horizontal,
@@ -234,7 +248,8 @@ impl fmt::Display for LayoutConfig {
             self.smart_gaps,
             self.default_master_factor,
             self.default_master_count,
-            self.monocle_no_gap
+            self.monocle_no_gap,
+            self.dwindle_split_ratio
         )
     }
 }

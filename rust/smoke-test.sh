@@ -163,7 +163,7 @@ try:
 
     layouts = {
         "grid": 2, "deck": 4, "center_tile": 5, "right_tile": 6, "vertical_tile": 8,
-        "vertical_grid": 9, "vertical_deck": 10, "fair": 12, "vertical_fair": 13,
+        "vertical_grid": 9, "vertical_deck": 10, "dwindle": 11, "fair": 12, "vertical_fair": 13,
     }
     listed = {layout["name"] for layout in call("get", "layouts")["layouts"]}
     assert layouts.keys() <= listed
@@ -204,6 +204,11 @@ try:
                 assert first == second and master[0] < first[0]
             case "vertical_deck":
                 assert first == second and master[1] < first[1]
+            case "dwindle":
+                # Batch switch keeps clients[0] focused while clients[1] and clients[2] insert,
+                # so both split clients[0]: (master / second) on the left, first full-height right.
+                assert master[0] == second[0] < first[0]
+                assert master[1] < second[1] and first[3] > master[3]
 finally:
     for process in extra_clients:
         if process.poll() is None:
@@ -407,3 +412,141 @@ verify_configured_geometry conf
 verify_configured_geometry toml
 verify_configured_geometry toml_root
 verify_configured_geometry extensionless_commented_toml
+
+verify_dwindle_transitions() {
+    local cfg_dir
+    cfg_dir="$(mktemp -d)"
+    cfg_runtime_dirs+=("$cfg_dir")
+    local comp_log="$cfg_dir/compositor.log"
+    local cfg_rt="$cfg_dir/rt"
+    mkdir -p "$cfg_rt"
+    local cfg_file="$cfg_dir/dwindle.toml"
+    cat >"$cfg_file" <<'EOF'
+[global]
+gap_inner_horizontal = 10
+gap_inner_vertical = 10
+gap_outer_horizontal = 10
+gap_outer_vertical = 10
+dwindle_split_ratio = 0.6
+
+[[rule.tag_rule]]
+id = 1
+layout_name = "dwindle"
+EOF
+    "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
+    local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
+    if [ -n "$host_wayland_display" ]; then
+        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+    fi
+    env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
+    local sub_pid=$!
+    extra_pids+=("$sub_pid")
+
+    local sub_sock=""
+    for _ in {1..80}; do
+        sub_sock="$(sed -n 's/^WAYLAND_DISPLAY=//p' "$comp_log")"
+        if [ -n "$sub_sock" ] && [ -S "$cfg_rt/$sub_sock" ]; then
+            break
+        fi
+        kill -0 "$sub_pid"
+        sleep 0.1
+    done
+    [ -n "$sub_sock" ]
+    local sub_ipc
+    sub_ipc="$(sed -n 's/^MANGO_INSTANCE_SIGNATURE=//p' "$comp_log")"
+    [ -S "$sub_ipc" ]
+
+    timeout 25 python3 - "$mmsg_bin" "$sub_ipc" "$cfg_rt" "$sub_sock" "$client_bin" <<'PY'
+import json
+import os
+import subprocess
+import sys
+import time
+
+mmsg, ipc_path, rt_dir, wl_sock, client_bin = sys.argv[1:]
+env = {**os.environ, "MANGO_INSTANCE_SIGNATURE": ipc_path}
+cenv = {**os.environ, "XDG_RUNTIME_DIR": rt_dir, "WAYLAND_DISPLAY": wl_sock}
+
+def call(*args):
+    return json.loads(subprocess.check_output([mmsg, *args], env=env, timeout=2))
+
+def wait_clients(n):
+    for _ in range(80):
+        clients = call("get", "all-clients")["clients"]
+        if len(clients) == n and all(c["width"] > 0 and c["height"] > 0 for c in clients):
+            return {c["id"]: c for c in clients}
+        time.sleep(0.1)
+    raise AssertionError(f"Expected {n} mapped clients")
+
+procs = []
+try:
+    mon = call("get", "all-monitors")["monitors"][0]
+    tags = call("get", "tags", mon["name"])["tags"]
+    assert tags[0]["layout"] == "DW", tags
+
+    # 1. C1 opens alone.
+    procs.append(subprocess.Popen([client_bin], env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    c1_map = wait_clients(1)
+    id1 = next(iter(c1_map))
+    assert c1_map[id1]["width"] == mon["width"] - 20, c1_map[id1]
+
+    # 2. C2 opens while C1 is focused -> horizontal split with dwindle_split_ratio=0.6.
+    procs.append(subprocess.Popen([client_bin], env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    c2_map = wait_clients(2)
+    id2 = next(cid for cid in c2_map if cid != id1)
+    area_w = mon["width"] - 20
+    expected_w1 = int(area_w * 0.6) - 5
+    assert c2_map[id1]["width"] == expected_w1, (c2_map[id1], expected_w1)
+    assert c2_map[id2]["x"] > c2_map[id1]["x"] and c2_map[id2]["height"] == mon["height"] - 20
+
+    # 3. C3 opens while C2 is focused -> splits C2 vertically.
+    assert call("get", "focusing-client")["id"] == id2
+    procs.append(subprocess.Popen([client_bin], env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    c3_map = wait_clients(3)
+    id3 = next(cid for cid in c3_map if cid not in (id1, id2))
+    assert c3_map[id1]["width"] == expected_w1
+    assert c3_map[id2]["x"] == c3_map[id3]["x"] and c3_map[id2]["y"] < c3_map[id3]["y"]
+
+    # 4. Resize active window (id3): grow horizontally (-/+ splits) and shrink C3?
+    # Note: id3 is focused; focus id2 first so resizing +100,-50 shifts H parent +100 and V parent -50.
+    while call("get", "focusing-client")["id"] != id2:
+        assert call("dispatch", "focusstack,next") == {"success": True}
+    before2 = wait_clients(3)[id2]
+    before1 = wait_clients(3)[id1]
+    assert call("dispatch", "resizewin,+100,-50") == {"success": True}
+    after_resize = wait_clients(3)
+    assert after_resize[id1]["width"] > before1["width"], (before1, after_resize[id1])
+    assert after_resize[id2]["height"] < before2["height"], (before2, after_resize[id2])
+
+    # 5. Toggle current split flips (id2, id3) from vertical to horizontal.
+    assert call("dispatch", "dwindle_toggle_current_split") == {"success": True}
+    toggled = wait_clients(3)
+    assert toggled[id2]["y"] == toggled[id3]["y"] and toggled[id2]["x"] < toggled[id3]["x"]
+
+    # 6. Close C3 -> C2 promotes back to right half full height.
+    procs[2].terminate()
+    procs[2].wait(timeout=2)
+    after_close = wait_clients(2)
+    assert after_close[id2]["height"] == mon["height"] - 20
+
+    # 7. Move focused C2 to tag 2 -> tag 2 shows C2 full area, tag 1 shows C1 full area.
+    while call("get", "focusing-client")["id"] != id2:
+        assert call("dispatch", "focusstack,next") == {"success": True}
+    assert call("dispatch", "tag,2") == {"success": True}
+    on_tag2 = wait_clients(2)
+    assert on_tag2[id2]["width"] == mon["width"] - 20
+    assert call("dispatch", "view,1") == {"success": True}
+    on_tag1 = wait_clients(2)
+    assert on_tag1[id1]["width"] == mon["width"] - 20
+finally:
+    for p in procs:
+        if p.poll() is None:
+            p.terminate()
+            p.wait(timeout=2)
+PY
+
+    kill "$sub_pid" 2>/dev/null || true
+    wait "$sub_pid" 2>/dev/null || true
+}
+
+verify_dwindle_transitions
