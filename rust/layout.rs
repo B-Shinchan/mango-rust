@@ -1,3 +1,5 @@
+mod grid;
+
 use smithay::utils::{Logical, Rectangle, Size};
 
 const OUTER_GAP: i32 = 10;
@@ -7,32 +9,44 @@ const INNER_GAP: i32 = 5;
 pub(crate) enum Layout {
     #[default]
     Tile,
+    Grid,
     Monocle,
     Deck,
     RightTile,
     VerticalTile,
+    VerticalGrid,
     VerticalDeck,
+    Fair,
+    VerticalFair,
 }
 
 impl Layout {
-    pub(crate) const SUPPORTED: [Self; 6] = [
+    pub(crate) const SUPPORTED: [Self; 10] = [
         Self::Tile,
+        Self::Grid,
         Self::Monocle,
         Self::Deck,
         Self::RightTile,
         Self::VerticalTile,
+        Self::VerticalGrid,
         Self::VerticalDeck,
+        Self::Fair,
+        Self::VerticalFair,
     ];
 
     // Indices come from Mango's layout table and stay stable as layouts are ported.
     pub(crate) fn ipc_fields(self) -> (usize, &'static str, &'static str) {
         match self {
             Self::Tile => (0, "T", "tile"),
+            Self::Grid => (2, "G", "grid"),
             Self::Monocle => (3, "M", "monocle"),
             Self::Deck => (4, "K", "deck"),
             Self::RightTile => (6, "RT", "right_tile"),
             Self::VerticalTile => (8, "VT", "vertical_tile"),
+            Self::VerticalGrid => (9, "VG", "vertical_grid"),
             Self::VerticalDeck => (10, "VK", "vertical_deck"),
+            Self::Fair => (12, "F", "fair"),
+            Self::VerticalFair => (13, "VF", "vertical_fair"),
         }
     }
 
@@ -45,8 +59,10 @@ impl Layout {
             return Vec::new();
         }
 
-        // Work in master/stack coordinates and transpose layouts that split top to bottom.
-        let vertical = matches!(self, Self::VerticalTile | Self::VerticalDeck);
+        let vertical = matches!(
+            self,
+            Self::VerticalTile | Self::VerticalGrid | Self::VerticalDeck | Self::VerticalFair
+        );
         let size = if vertical {
             (size.h, size.w).into()
         } else {
@@ -68,6 +84,8 @@ impl Layout {
         let mut tiles = match self {
             Self::Monocle => vec![area; count],
             Self::Deck | Self::VerticalDeck => deck(area, count),
+            Self::Grid | Self::VerticalGrid => grid::grid(size, area, count),
+            Self::Fair | Self::VerticalFair => grid::fair(size, area, count),
             Self::Tile | Self::RightTile | Self::VerticalTile => {
                 if count == 1 {
                     vec![area]
@@ -111,13 +129,7 @@ fn tile(
     };
 
     let rows = count - tiles.len();
-    let gap = if rows > 1 {
-        (i64::from(area.size.h) - rows as i64)
-            .div_euclid(rows as i64 - 1)
-            .clamp(0, i64::from(INNER_GAP)) as i32
-    } else {
-        0
-    };
+    let gap = inner_gap(area.size.h, rows);
     let mut top = area.loc.y;
     let mut remaining = i64::from(area.size.h) - i64::from(gap) * (rows as i64 - 1);
     for row in 0..rows {
@@ -130,6 +142,14 @@ fn tile(
         remaining -= i64::from(row_height);
     }
     tiles
+}
+
+fn inner_gap(length: i32, count: usize) -> i32 {
+    if count <= 1 {
+        return 0;
+    }
+    let count = count as i64;
+    ((i64::from(length) - count) / (count - 1)).clamp(0, i64::from(INNER_GAP)) as i32
 }
 
 fn deck(area: Rectangle<i32, Logical>, count: usize) -> Vec<Rectangle<i32, Logical>> {
@@ -210,6 +230,55 @@ mod tests {
         );
         assert_eq!(geometry(Layout::VerticalDeck, 1), [(10, 10, 1260, 780)]);
         assert_eq!(Layout::Deck.arrange((1281, 800).into(), 2)[0].size.w, 694);
+    }
+
+    #[test]
+    fn grid_centers_partial_rows_and_preserves_small_window_count_rules() {
+        assert_eq!(geometry(Layout::Grid, 1), [(73, 49, 1134, 702)]);
+        assert_eq!(
+            geometry(Layout::Grid, 2),
+            [(10, 156, 627, 507), (642, 156, 627, 507)]
+        );
+        assert_eq!(
+            geometry(Layout::Grid, 5),
+            [
+                (10, 10, 416, 387),
+                (431, 10, 416, 387),
+                (853, 10, 416, 387),
+                (220, 402, 416, 387),
+                (642, 402, 416, 387)
+            ]
+        );
+        assert_eq!(
+            geometry(Layout::VerticalGrid, 3),
+            [
+                (10, 10, 627, 387),
+                (10, 402, 627, 387),
+                (642, 206, 627, 387)
+            ]
+        );
+    }
+
+    #[test]
+    fn fair_fills_each_column_with_extra_windows_in_the_last_columns() {
+        assert_eq!(
+            geometry(Layout::Fair, 5),
+            [
+                (10, 10, 416, 780),
+                (431, 10, 416, 387),
+                (431, 402, 416, 387),
+                (853, 10, 416, 387),
+                (853, 402, 416, 387)
+            ]
+        );
+        assert_eq!(
+            geometry(Layout::VerticalFair, 3),
+            [
+                (10, 10, 1260, 387),
+                (10, 402, 627, 387),
+                (642, 402, 627, 387)
+            ]
+        );
     }
 
     fn geometry(layout: Layout, count: usize) -> Vec<(i32, i32, i32, i32)> {

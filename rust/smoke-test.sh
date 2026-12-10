@@ -145,7 +145,10 @@ try:
     else:
         raise AssertionError("Expected three mapped Wayland windows")
 
-    layouts = {"deck": 4, "right_tile": 6, "vertical_tile": 8, "vertical_deck": 10}
+    layouts = {
+        "grid": 2, "deck": 4, "right_tile": 6, "vertical_tile": 8,
+        "vertical_grid": 9, "vertical_deck": 10, "fair": 12, "vertical_fair": 13,
+    }
     listed = {layout["name"] for layout in call("get", "layouts")["layouts"]}
     assert layouts.keys() <= listed
     for name, index in layouts.items():
@@ -157,6 +160,20 @@ try:
             for client in clients
         ]
         match name:
+            case "grid":
+                assert master[1] == first[1] < second[1]
+                assert master[0] < second[0] < first[0]
+            case "vertical_grid":
+                assert master[0] == first[0] < second[0]
+                assert master[1] < second[1] < first[1]
+            case "fair":
+                assert master[0] < first[0] == second[0]
+                assert master[1] == first[1] < second[1]
+                assert master[3] > first[3]
+            case "vertical_fair":
+                assert master[1] < first[1] == second[1]
+                assert master[0] == first[0] < second[0]
+                assert master[2] > first[2]
             case "right_tile":
                 assert master[0] > first[0] == second[0]
                 assert first[1] < second[1]
