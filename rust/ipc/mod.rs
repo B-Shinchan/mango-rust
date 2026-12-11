@@ -22,7 +22,8 @@ use commands::{Query, Request};
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 4095;
-const MAX_PENDING_BYTES: usize = 256 * 1024;
+/// Maximum buffered IPC reply size, including the newline.
+pub const MAX_REPLY_BYTES: usize = 256 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -297,7 +298,7 @@ impl Connection {
         // Keep memory bounded when a subscriber stops reading.
         self.pending.drain(..self.sent);
         self.sent = 0;
-        if self.pending.len() + message.len() >= MAX_PENDING_BYTES {
+        if self.pending.len() + message.len() >= MAX_REPLY_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.pending.extend(message);

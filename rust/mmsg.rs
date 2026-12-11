@@ -1,10 +1,12 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::{ffi::OsStrExt, net::UnixStream},
     process::ExitCode,
 };
+
+use mango_core::ipc::MAX_REPLY_BYTES;
 
 const USAGE: &str = "Usage: mmsg <command> [args...]";
 const HELP: &str = r#"
@@ -72,14 +74,28 @@ fn request_bytes(first: &OsStr, args: impl IntoIterator<Item = OsString>) -> io:
     Ok(request)
 }
 
-fn exchange(mut socket: UnixStream, request: &[u8], mut output: impl Write) -> io::Result<()> {
+fn exchange(mut socket: UnixStream, request: &[u8], output: impl Write) -> io::Result<()> {
     socket.write_all(request)?;
-    let mut socket = BufReader::new(socket);
+    copy_replies(BufReader::new(socket), output)
+}
+
+fn copy_replies(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
         line.clear();
-        if socket.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
+        match input
+            .by_ref()
+            .take(MAX_REPLY_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)?
+        {
+            0 => return Ok(()),
+            len if len > MAX_REPLY_BYTES => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPC reply too long",
+                ));
+            }
+            _ => {}
         }
         match output.write_all(&line).and_then(|()| output.flush()) {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
@@ -128,12 +144,12 @@ fn main() -> ExitCode {
 mod tests {
     use std::{
         ffi::OsStr,
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Cursor, Write},
         os::unix::net::UnixStream,
         thread,
     };
 
-    use super::{MAX_REQUEST_BYTES, exchange, request_bytes};
+    use super::{MAX_REPLY_BYTES, MAX_REQUEST_BYTES, copy_replies, exchange, request_bytes};
 
     #[test]
     fn keeps_mango_dispatch_arguments_on_one_line() {
@@ -155,6 +171,21 @@ mod tests {
             MAX_REQUEST_BYTES
         );
         assert!(request_bytes(OsStr::new(&limit), ["next".into()]).is_err());
+    }
+
+    #[test]
+    fn reply_limit_applies_to_each_frame_and_rejects_an_oversized_reply() {
+        let mut frame = vec![b'a'; MAX_REPLY_BYTES];
+        *frame.last_mut().unwrap() = b'\n';
+        let mut output = Vec::new();
+        copy_replies(Cursor::new([&frame[..], &frame[..]].concat()), &mut output).unwrap();
+        assert_eq!(output.len(), 2 * MAX_REPLY_BYTES);
+
+        let oversized = vec![b'a'; MAX_REPLY_BYTES + 1];
+        output.clear();
+        let error = copy_replies(Cursor::new(oversized), &mut output).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(output.is_empty());
     }
 
     #[test]
