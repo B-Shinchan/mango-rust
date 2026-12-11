@@ -28,7 +28,7 @@ cleanup() {
         wait "$compositor_pid" 2>/dev/null || true
     fi
     if [ "$status" -ne 0 ]; then
-        cat "$runtime_dir/compositor.log" "$runtime_dir/client.log" 2>/dev/null || true
+        cat "$runtime_dir/compositor.log" "$runtime_dir/client.log" "$runtime_dir/x11.log" 2>/dev/null || true
         for dir in "${cfg_runtime_dirs[@]}"; do
             cat "$dir/compositor.log" 2>/dev/null || true
         done
@@ -80,6 +80,10 @@ if [ -x "$mangonag_bin" ]; then
     wait "$mangonag_pid"
 fi
 
+if [ "${MANGO_EXPECT_XWAYLAND:-0}" = 1 ] && ! command -v xterm >/dev/null 2>&1; then
+    echo "XWayland smoke testing requires xterm" >&2
+    exit 1
+fi
 if command -v xterm >/dev/null 2>&1; then
     x11_display="$(sed -n 's/^DISPLAY=//p' "$runtime_dir/compositor.log")"
     if [ -n "$x11_display" ]; then
@@ -114,14 +118,13 @@ if command -v xterm >/dev/null 2>&1; then
     fi
 fi
 
-client_bin="weston-simple-shm"
-if ! command -v "$client_bin" >/dev/null 2>&1; then
-    for candidate in weston-presentation-shm weston-flower; do
-        if command -v "$candidate" >/dev/null 2>&1; then
-            client_bin="$candidate"
-            break
-        fi
-    done
+if command -v weston-resizor >/dev/null 2>&1; then
+    client_bin=weston-resizor
+elif command -v weston-simple-shm >/dev/null 2>&1; then
+    client_bin=weston-simple-shm
+else
+    echo "Smoke testing requires weston-simple-shm or weston-resizor" >&2
+    exit 1
 fi
 
 WAYLAND_DEBUG=client "$client_bin" >"$runtime_dir/client.log" 2>&1 &
@@ -145,6 +148,7 @@ done
 timeout 15 python3 - "$mmsg_bin" "$client_bin" <<'PY'
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -231,6 +235,15 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
     with sock.makefile("rb") as reply:
         assert json.loads(reply.readline()) == call("get", "version")
         assert reply.readline() == b""
+
+for topic in ("monitor", "tags", "last_open_surface"):
+    name = "MangoSmokeMissingOutput"
+    assert call("get", topic, name) == {"error": "monitor not found"}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as subscriber:
+        subscriber.connect(os.environ["MANGO_INSTANCE_SIGNATURE"])
+        subscriber.sendall(f"watch {topic} {name}\n".encode())
+        assert call("dispatch", "view,1") == {"success": True}
+        assert not select.select([subscriber], [], [], 0.15)[0], topic
 
 with subprocess.Popen(
     [mmsg, "watch", "tags", monitor], stdout=subprocess.PIPE
@@ -371,15 +384,6 @@ grep -F "gap_inner_horizontal" "$runtime_dir/bad_conf.log" >/dev/null
 
 # Verify custom gap/master/tag_rule settings in BOTH .conf (-c) and .toml (XDG_CONFIG_HOME)
 # alter actual live Wayland client window geometry identically.
-client_bin="weston-simple-shm"
-if ! command -v "$client_bin" >/dev/null 2>&1; then
-    for candidate in weston-presentation-shm weston-flower; do
-        if command -v "$candidate" >/dev/null 2>&1; then
-            client_bin="$candidate"
-            break
-        fi
-    done
-fi
 
 verify_configured_geometry() {
     local mode="$1"

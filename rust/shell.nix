@@ -11,6 +11,7 @@ pkgs.mkShell {
     wayland-utils
     weston
     xauth
+    xterm
     xvfb-run
   ];
 

@@ -46,7 +46,7 @@ pub(crate) struct Server {
 enum Phase {
     Request(Vec<u8>),
     Reply,
-    Watch(Query, Value),
+    Watch(Query, Option<Value>),
 }
 
 struct Connection {
@@ -172,19 +172,17 @@ impl Server {
             };
             let mut dispatched = false;
             let value = match request {
-                Ok(Request::Get(query)) => query.read(desktop),
+                Ok(Request::Get(query)) => Some(query.read(desktop)),
                 Ok(Request::Watch(query)) => {
                     let value = query.watch(desktop);
-                    if value.get("error").is_none() {
-                        conn.phase = Phase::Watch(query, value.clone());
-                    }
+                    conn.phase = Phase::Watch(query, value.clone());
                     value
                 }
                 Ok(Request::Dispatch(action, target_client)) => {
                     dispatched = true;
-                    action.apply(desktop, target_client)
+                    Some(action.apply(desktop, target_client))
                 }
-                Err(error) => json!({ "error": error }),
+                Err(error) => Some(json!({ "error": error })),
             };
             if !matches!(conn.phase, Phase::Watch(..)) {
                 conn.phase = Phase::Reply;
@@ -192,10 +190,12 @@ impl Server {
                     handle.remove(token);
                 }
             }
-            if conn.queue(&value).is_err() {
-                self.disconnect(id, handle);
-            } else {
-                self.flush(id, handle);
+            if let Some(value) = value {
+                if conn.queue(&value).is_err() {
+                    self.disconnect(id, handle);
+                } else {
+                    self.flush(id, handle);
+                }
             }
             if dispatched {
                 changed = true;
@@ -220,8 +220,11 @@ impl Server {
                 continue;
             };
             let value = query.watch(desktop);
-            if value != *last {
-                *last = value.clone();
+            if value == *last {
+                continue;
+            }
+            *last = value.clone();
+            if let Some(value) = value {
                 if conn.queue(&value).is_ok() {
                     pending.push(id);
                 } else {

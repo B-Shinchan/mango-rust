@@ -373,12 +373,12 @@ impl Query {
         }
     }
 
-    pub(super) fn watch(&self, desktop: &Desktop) -> Value {
+    pub(super) fn watch(&self, desktop: &Desktop) -> Option<Value> {
         if matches!(self, Self::Focused) && desktop.focused().is_none() {
-            json!({ "id": null, "title": null, "appid": null })
-        } else {
-            self.read(desktop)
+            return Some(json!({ "id": null, "title": null, "appid": null }));
         }
+        let value = self.read(desktop);
+        value.get("error").is_none().then_some(value)
     }
 }
 
@@ -768,6 +768,57 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_output_watches_have_no_snapshot_while_the_output_is_absent() {
+        use smithay::{
+            output::{Mode, PhysicalProperties, Subpixel},
+            reexports::wayland_server::Display,
+        };
+
+        let display = Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new(display.handle()).unwrap();
+        let name = "DP-Test";
+        let queries = [
+            Query::Monitor(name.to_owned()),
+            Query::Tags(name.to_owned()),
+            Query::LastOpenSurface(Some(name.to_owned())),
+        ];
+        for query in &queries {
+            assert_eq!(query.read(&desktop), json!({"error": "monitor not found"}));
+            assert!(query.watch(&desktop).is_none());
+        }
+
+        let output = Output::new(
+            name.to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+            },
+        );
+        output.change_current_state(
+            Some(Mode {
+                size: (800, 600).into(),
+                refresh: 60_000,
+            }),
+            None,
+            None,
+            Some((0, 0).into()),
+        );
+        desktop.space.map_output(&output, (0, 0));
+        desktop.apply_tag_rules_for_output(&output);
+        for query in &queries {
+            assert_eq!(query.watch(&desktop), Some(query.read(&desktop)));
+        }
+
+        desktop.space.unmap_output(&output);
+        desktop.remove_output(&output);
+        for query in &queries {
+            assert!(query.watch(&desktop).is_none());
+        }
+    }
 
     #[test]
     fn parses_new_ipc_queries_and_watch_targets() {
