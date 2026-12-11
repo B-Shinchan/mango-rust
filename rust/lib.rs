@@ -1,5 +1,7 @@
 //! Core library modules for the Mango Wayland compositor port and companion tools.
 
+#![forbid(unsafe_code)]
+
 pub mod backend;
 pub mod cli;
 pub mod common;
