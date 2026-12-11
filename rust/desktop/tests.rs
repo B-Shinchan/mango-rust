@@ -639,11 +639,17 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
 
     use smithay::reexports::wayland_server::Display;
     use wayland_client::{
-        Connection, Dispatch, QueueHandle, delegate_noop,
+        Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
         globals::{GlobalListContents, registry_queue_init},
         protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
     };
-    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_protocols::{
+        ext::foreign_toplevel_list::v1::client::{
+            ext_foreign_toplevel_handle_v1 as foreign_handle,
+            ext_foreign_toplevel_list_v1 as foreign_list,
+        },
+        xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+    };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct WindowSnap {
@@ -652,6 +658,7 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
         floating: bool,
         tags: Vec<usize>,
         has_float_geometry: bool,
+        foreign_toplevel_id: String,
     }
 
     enum ServerCmd {
@@ -663,6 +670,52 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
     #[derive(Default)]
     struct Client {
         configured: usize,
+        toplevels: std::collections::HashMap<wayland_client::backend::ObjectId, ForeignWindow>,
+    }
+    #[derive(Default)]
+    struct ForeignWindow {
+        id: String,
+        title: String,
+        app_id: String,
+        done: usize,
+    }
+    impl Dispatch<foreign_list::ExtForeignToplevelListV1, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &foreign_list::ExtForeignToplevelListV1,
+            _: foreign_list::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+
+        wayland_client::event_created_child!(Client, foreign_list::ExtForeignToplevelListV1, [
+            foreign_list::EVT_TOPLEVEL_OPCODE => (foreign_handle::ExtForeignToplevelHandleV1, ()),
+        ]);
+    }
+    impl Dispatch<foreign_handle::ExtForeignToplevelHandleV1, ()> for Client {
+        fn event(
+            client: &mut Self,
+            handle: &foreign_handle::ExtForeignToplevelHandleV1,
+            event: foreign_handle::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let entry = client.toplevels.entry(handle.id()).or_default();
+            match event {
+                foreign_handle::Event::Identifier { identifier } => entry.id = identifier,
+                foreign_handle::Event::Title { title } => entry.title = title,
+                foreign_handle::Event::AppId { app_id } => entry.app_id = app_id,
+                foreign_handle::Event::Done => entry.done += 1,
+                foreign_handle::Event::Closed => {
+                    client.toplevels.remove(&handle.id());
+                    handle.destroy();
+                }
+                _ => {}
+            }
+        }
     }
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Client {
         fn event(
@@ -768,6 +821,7 @@ window_rule=title:broken,is_floating:1
                                 floating: entry.floating,
                                 tags: entry.tags.numbers().collect(),
                                 has_float_geometry: entry.float_geometry.is_some(),
+                                foreign_toplevel_id: entry.foreign_toplevel_id().unwrap(),
                             }
                         })
                         .collect();
@@ -832,7 +886,8 @@ window_rule=title:broken,is_floating:1
         (surface, xdg_surface, toplevel)
     };
 
-    let _w1 = spawn_mapped_window(Some("org.test.FloatApp"), Some("Player"));
+    let (surface, xdg_surface, toplevel) =
+        spawn_mapped_window(Some("org.test.FloatApp"), Some("Player"));
     let _w2 = spawn_mapped_window(Some("org.test.TaggedApp"), Some("Alpha Omega"));
     assert_eq!(current_tags(), TagSet::parse("2|3").unwrap());
     let _w3 = spawn_mapped_window(Some("org.test.TaggedApp"), Some("Other"));
@@ -898,6 +953,69 @@ window_rule=title:broken,is_floating:1
         .expect("reloaded OnceApp missing");
     assert!(once3.floating);
     assert_eq!(once3.tags, vec![2]);
+
+    // A list bound after mapping reports all existing windows and their current metadata.
+    let _list: foreign_list::ExtForeignToplevelListV1 = globals.bind(&handle, 1..=1, ()).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.toplevels.len(), after.len());
+    let id = &float_app.foreign_toplevel_id;
+    let find_handle = |client: &Client| {
+        client
+            .toplevels
+            .iter()
+            .find_map(|(handle, entry)| (entry.id == *id).then(|| handle.clone()))
+            .unwrap()
+    };
+    let original_handle = find_handle(&client);
+    let original = &client.toplevels[&original_handle];
+    assert_eq!(original.title, "Player");
+    assert_eq!(original.app_id, "org.test.FloatApp");
+    assert_eq!(original.done, 1);
+
+    toplevel.set_title("Renamed player".into());
+    toplevel.set_app_id("org.test.Renamed".into());
+    queue.roundtrip(&mut client).unwrap();
+    let renamed = &client.toplevels[&original_handle];
+    assert_eq!(renamed.id, *id);
+    assert_eq!(renamed.title, "Renamed player");
+    assert_eq!(renamed.app_id, "org.test.Renamed");
+    assert!(renamed.done > 1);
+
+    surface.attach(None, 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(!client.toplevels.contains_key(&original_handle));
+
+    let before = client.configured;
+    surface.commit();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.configured > before);
+    assert_eq!(client.toplevels.len(), after.len() - 1);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.toplevels.len(), after.len());
+    let remapped = client
+        .toplevels
+        .values()
+        .find(|entry| {
+            !after
+                .iter()
+                .any(|window| window.foreign_toplevel_id == entry.id)
+        })
+        .unwrap();
+    assert_eq!(remapped.done, 1);
+    assert!(
+        snapshot()
+            .iter()
+            .any(|window| window.foreign_toplevel_id == remapped.id)
+    );
+
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.toplevels.len(), after.len() - 1);
 
     drop(cmd_tx);
     server.join().unwrap();

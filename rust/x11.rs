@@ -66,7 +66,7 @@ mod enabled {
         wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
         xwayland::{
             X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
-            xwm::{Reorder, ResizeEdge, XwmId},
+            xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId},
         },
     };
 
@@ -170,6 +170,12 @@ mod enabled {
 
         fn destroyed_window(&mut self, _: XwmId, window: X11Surface) {
             self.remove_x11_surface(&window);
+        }
+
+        fn property_notify(&mut self, _: XwmId, window: X11Surface, property: WmWindowProperty) {
+            if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
+                self.update_x11_toplevel_metadata(&window);
+            }
         }
 
         fn configure_request(

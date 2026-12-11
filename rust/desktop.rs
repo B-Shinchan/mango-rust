@@ -6,6 +6,7 @@ mod session;
 mod tag_navigation;
 #[cfg(test)]
 mod tests;
+mod toplevel_list;
 mod window_commands;
 #[cfg(feature = "xwayland")]
 mod x11_windows;
@@ -34,6 +35,7 @@ use smithay::{
     wayland::{
         compositor::{CompositorState, get_parent},
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState},
+        foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListState},
         output::OutputManagerState,
         relative_pointer::RelativePointerManagerState,
         selection::data_device::DataDeviceState,
@@ -86,6 +88,7 @@ pub(crate) struct ClientWindow {
     float_geometry: Option<Rectangle<i32, Logical>>,
     tiled_geometry: Rectangle<i32, Logical>,
     mapped: bool,
+    foreign_toplevel: Option<ForeignToplevelHandle>,
 }
 
 impl ClientWindow {
@@ -101,6 +104,7 @@ pub(crate) struct Desktop {
     pub(crate) seat_state: SeatState<Self>,
     pub(crate) compositor: CompositorState,
     pub(crate) xdg_shell: XdgShellState,
+    foreign_toplevels: ForeignToplevelListState,
     pub(crate) layers: LayerShell,
     pub(crate) shm: ShmState,
     pub(crate) _output_manager: OutputManagerState,
@@ -171,6 +175,7 @@ impl Desktop {
                     xdg_toplevel::WmCapabilities::Minimize,
                 ],
             ),
+            foreign_toplevels: ForeignToplevelListState::new::<Self>(&display),
             layers: LayerShell::new(&display),
             shm: ShmState::new::<Self>(&display, Vec::new()),
             _output_manager: OutputManagerState::new_with_xdg_output::<Self>(&display),
@@ -309,6 +314,7 @@ impl Desktop {
             scratchpad: None,
             float_geometry: None,
             mapped: false,
+            foreign_toplevel: None,
         });
         self.next_window_id += 1;
     }
@@ -349,6 +355,7 @@ impl Desktop {
                 pending.size = None;
             });
             toplevel.reset_initial_configure_sent();
+            entry.close_foreign_toplevel(&mut self.foreign_toplevels);
             let window = entry.window.clone();
             let client_id = entry.id;
             if self.drag.is_some_and(|drag| drag.id == client_id) {
@@ -390,6 +397,8 @@ impl Desktop {
 
     pub(super) fn insert_mapped_client(&mut self, mut entry: ClientWindow) {
         let (app_id, title) = window_identifiers(&entry.window);
+        entry.foreign_toplevel =
+            Some(self.publish_foreign_toplevel(app_id.as_deref(), title.as_deref()));
         let mut rule_floating: Option<bool> = None;
         let mut rule_tags: Option<TagSet> = None;
         let mut open_silent = false;
@@ -597,7 +606,8 @@ impl Desktop {
     }
 
     fn remove_managed_window(&mut self, index: usize) {
-        let entry = self.windows.remove(index);
+        let mut entry = self.windows.remove(index);
+        entry.close_foreign_toplevel(&mut self.foreign_toplevels);
         if self.drag.is_some_and(|drag| drag.id == entry.id) {
             self.drag = None;
         }

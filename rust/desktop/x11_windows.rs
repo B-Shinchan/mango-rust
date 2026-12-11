@@ -69,6 +69,7 @@ impl Desktop {
             float_geometry: floating.then_some(geometry),
             tiled_geometry: Rectangle::default(),
             mapped: false,
+            foreign_toplevel: None,
         });
         self.next_window_id += 1;
         if buffered {
@@ -128,6 +129,7 @@ impl Desktop {
             } else if !buffered && self.windows[index].mapped {
                 let entry = &mut self.windows[index];
                 entry.mapped = false;
+                entry.close_foreign_toplevel(&mut self.foreign_toplevels);
                 self.space.unmap_elem(&entry.window);
                 self.output_states.forget_focus(&entry.window);
                 self.output_states
@@ -136,6 +138,12 @@ impl Desktop {
             }
         }
         true
+    }
+
+    pub(crate) fn update_x11_toplevel_metadata(&self, surface: &X11Surface) {
+        if let Some(index) = self.x11_window_index(surface) {
+            self.windows[index].update_foreign_toplevel();
+        }
     }
 
     pub(crate) fn place_override_redirect(

@@ -39,6 +39,8 @@ description: Control mangowm programmatically using mmsg.
 | `get all-tags` | Returns a JSON object containing the status of all tags. |
 | `get last_open_surface [<mon>]` | Returns the last focused surface name for a monitor,if the mon not set, it will get current monitor. |
 
+Client responses include `foreign_toplevel_id`, which matches the identifier announced by `ext_foreign_toplevel_list_v1` for the current mapping.
+
 *Example:*
 ```bash
 mmsg get monitor eDP-1

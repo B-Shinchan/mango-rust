@@ -356,6 +356,7 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
             .intersects(entry.tags);
     json!({
         "id": entry.id, "pid": pid, "title": title, "appid": appid,
+        "foreign_toplevel_id": entry.foreign_toplevel_id(),
         "monitor": monitor_name,
         "tags": if entry.minimized() { Vec::new() } else { entry.tags.numbers().collect::<Vec<_>>() },
         "is_xwayland": is_xwayland,
