@@ -579,12 +579,10 @@ impl NativeState {
                     .filter_map(|existing| self.desktop.space.output_geometry(existing))
                     .collect::<Vec<_>>(),
             );
-            let global_id = output.create_global::<Desktop>(&self.desktop.display);
             output.change_current_state(Some(wl_mode), Some(Transform::Normal), None, Some(origin));
             output.set_preferred(wl_mode);
-            self.desktop.space.map_output(&output, origin);
 
-            let init_result = {
+            let init_result = (|| -> Result<_, Box<dyn Error>> {
                 let mut gpu = self.gpu_manager.borrow_mut();
                 let mut renderer = if self.primary_node == render_node {
                     gpu.single_renderer(&render_node)?
@@ -596,7 +594,7 @@ impl NativeState {
                     NativeRenderElements<'_>,
                 > = DrmOutputRenderElements::new();
                 let backend = self.backends.get_mut(&node).expect("backend exists");
-                backend.drm_output_manager.initialize_output(
+                Ok(backend.drm_output_manager.initialize_output(
                     crtc_handle,
                     drm_mode,
                     &[conn_handle],
@@ -604,11 +602,13 @@ impl NativeState {
                     None,
                     &mut renderer,
                     &empty_elements,
-                )
-            };
+                )?)
+            })();
 
             match init_result {
                 Ok(drm_output) => {
+                    let global_id = output.create_global::<Desktop>(&self.desktop.display);
+                    self.desktop.space.map_output(&output, origin);
                     info!(
                         "initialized DRM output {} ({}x{}@{}mHz at {},{})",
                         name, wl_mode.size.w, wl_mode.size.h, wl_mode.refresh, origin.x, origin.y
@@ -633,8 +633,6 @@ impl NativeState {
                     layout_changed = true;
                 }
                 Err(err) => {
-                    self.desktop.space.unmap_output(&output);
-                    self.desktop.display.remove_global::<Desktop>(global_id);
                     warn!("failed initializing DRM output {name}: {err}");
                 }
             }
