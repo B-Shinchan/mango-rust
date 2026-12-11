@@ -267,6 +267,10 @@ fn mode_frame_duration(mode: Mode) -> Duration {
     Duration::from_nanos(1_000_000_000_000 / refresh_mhz)
 }
 
+fn connector_is_disconnected(listed: bool, state: Option<connector::State>) -> bool {
+    !listed || state == Some(connector::State::Disconnected)
+}
+
 fn device_is_primary_kms(dev: u64) -> Result<DrmNode, Box<dyn Error>> {
     let node = DrmNode::from_dev_id(dev)?;
     if node.ty() != NodeType::Primary {
@@ -445,12 +449,10 @@ impl NativeState {
             (res_handles, infos, backend.render_node)
         };
 
-        let mut connected_set = HashSet::new();
-        for (conn_handle, info) in &connector_infos {
-            if info.state() == connector::State::Connected {
-                connected_set.insert(*conn_handle);
-            }
-        }
+        let connector_states: HashMap<_, _> = connector_infos
+            .iter()
+            .map(|(connector, info)| (*connector, info.state()))
+            .collect();
 
         let mut layout_changed = false;
         let disconnected: Vec<(connector::Handle, crtc::Handle)> = self
@@ -460,7 +462,13 @@ impl NativeState {
                 backend
                     .connectors
                     .iter()
-                    .filter(|(conn, _)| !connected_set.contains(conn))
+                    .filter(|(connector, _)| {
+                        // A failed probe or unknown state can be temporary during resume.
+                        connector_is_disconnected(
+                            res_handles.connectors().contains(connector),
+                            connector_states.get(connector).copied(),
+                        )
+                    })
                     .map(|(&conn, &crtc)| (conn, crtc))
                     .collect()
             })
@@ -1201,6 +1209,17 @@ mod tests {
             connector_name(connector::Interface::EmbeddedDisplayPort, 1),
             "eDP-1"
         );
+    }
+
+    #[test]
+    fn transient_connector_probe_failure_preserves_the_mapped_output() {
+        use connector::State;
+
+        assert!(!connector_is_disconnected(true, None));
+        assert!(!connector_is_disconnected(true, Some(State::Unknown)));
+        assert!(!connector_is_disconnected(true, Some(State::Connected)));
+        assert!(connector_is_disconnected(true, Some(State::Disconnected)));
+        assert!(connector_is_disconnected(false, None));
     }
 
     #[test]
