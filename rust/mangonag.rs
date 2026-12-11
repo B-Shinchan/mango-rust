@@ -289,7 +289,7 @@ impl Nag {
         let (buffer, bytes) =
             self.pool
                 .create_buffer(pixel_width, pixel_height, stride, wl_shm::Format::Argb8888)?;
-        bytes.copy_from_slice(&canvas.data()?);
+        copy_panel_pixels(bytes, &canvas.data()?)?;
         if self.height != height {
             self.height = height;
             layer.set_size(0, height as u32);
@@ -302,6 +302,31 @@ impl Nag {
         buffer.attach_to(layer.wl_surface())?;
         layer.commit();
         Ok(())
+    }
+}
+
+fn copy_panel_pixels(slot: &mut [u8], pixels: &[u8]) -> io::Result<()> {
+    // SlotPool rounds the storage size up. The buffer uses only stride × height bytes.
+    let destination = slot.get_mut(..pixels.len()).ok_or_else(|| {
+        io::Error::other("shared-memory slot is too small for the rendered panel")
+    })?;
+    destination.copy_from_slice(pixels);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_panel_pixels;
+
+    #[test]
+    fn copies_panel_pixels_into_an_aligned_wayland_slot() {
+        let pixels = vec![42; 954 * 53 * 4];
+        let mut slot = vec![0; pixels.len().next_multiple_of(64)];
+
+        copy_panel_pixels(&mut slot, &pixels).unwrap();
+        assert_eq!(&slot[..pixels.len()], pixels.as_slice());
+        assert_eq!(&slot[pixels.len()..], &[0; 56]);
+        assert!(copy_panel_pixels(&mut slot[..pixels.len() - 1], &pixels).is_err());
     }
 }
 

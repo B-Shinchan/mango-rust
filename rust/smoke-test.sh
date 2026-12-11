@@ -4,6 +4,12 @@ set -euo pipefail
 compositor_bin="${1:?path to mango-rust required}"
 mmsg_bin="${2:?path to mmsg required}"
 host_wayland_display="${WAYLAND_DISPLAY:-}"
+if [[ -n "$host_wayland_display" && "$host_wayland_display" != /* ]]; then
+    host_wayland_display="${XDG_RUNTIME_DIR:?relative WAYLAND_DISPLAY requires XDG_RUNTIME_DIR}/$host_wayland_display"
+fi
+if [ -n "$host_wayland_display" ]; then
+    export WAYLAND_DISPLAY="$host_wayland_display"
+fi
 runtime_dir="$(mktemp -d)"
 export XDG_RUNTIME_DIR="$runtime_dir"
 empty_xdg_config="$(mktemp -d)"
