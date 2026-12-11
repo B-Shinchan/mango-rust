@@ -167,6 +167,9 @@ pub(crate) fn run_with_readiness(
         if desktop.should_quit() {
             return Ok(());
         }
+        if redraw_pending {
+            desktop.sync_taskbars();
+        }
         let now = Instant::now();
         if redraw_pending && now >= next_frame {
             draw(

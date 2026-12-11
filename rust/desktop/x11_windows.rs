@@ -130,6 +130,7 @@ impl Desktop {
                 let entry = &mut self.windows[index];
                 entry.mapped = false;
                 entry.close_foreign_toplevel(&mut self.foreign_toplevels);
+                self.taskbars.close(entry.id);
                 self.space.unmap_elem(&entry.window);
                 self.output_states.forget_focus(&entry.window);
                 self.output_states

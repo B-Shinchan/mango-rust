@@ -1173,6 +1173,7 @@ pub(crate) fn run_with_readiness(
         }
 
         if redraw_all {
+            state.desktop.sync_taskbars();
             state.render_all(&handle);
         }
     }

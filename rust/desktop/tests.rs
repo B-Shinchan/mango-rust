@@ -641,7 +641,10 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
     use wayland_client::{
         Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
         globals::{GlobalListContents, registry_queue_init},
-        protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+        protocol::{
+            wl_buffer, wl_compositor, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+            wl_surface,
+        },
     };
     use wayland_protocols::{
         ext::foreign_toplevel_list::v1::client::{
@@ -649,6 +652,10 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
             ext_foreign_toplevel_list_v1 as foreign_list,
         },
         xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+    };
+    use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+        zwlr_foreign_toplevel_handle_v1 as task_window,
+        zwlr_foreign_toplevel_manager_v1 as task_list,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,7 +677,11 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
     #[derive(Default)]
     struct Client {
         configured: usize,
+        close_requests: usize,
         toplevels: std::collections::HashMap<wayland_client::backend::ObjectId, ForeignWindow>,
+        task_windows:
+            std::collections::HashMap<task_window::ZwlrForeignToplevelHandleV1, TaskWindow>,
+        task_list_finished: bool,
     }
     #[derive(Default)]
     struct ForeignWindow {
@@ -678,6 +689,63 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
         title: String,
         app_id: String,
         done: usize,
+    }
+    #[derive(Default)]
+    struct TaskWindow {
+        title: String,
+        app_id: String,
+        states: Vec<u32>,
+        output: Option<wl_output::WlOutput>,
+        closed: bool,
+    }
+    impl TaskWindow {
+        fn has(&self, state: task_window::State) -> bool {
+            self.states.contains(&u32::from(state))
+        }
+    }
+    impl Dispatch<task_list::ZwlrForeignToplevelManagerV1, ()> for Client {
+        fn event(
+            client: &mut Self,
+            _: &task_list::ZwlrForeignToplevelManagerV1,
+            event: task_list::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, task_list::Event::Finished) {
+                client.task_list_finished = true;
+            }
+        }
+
+        wayland_client::event_created_child!(Client, task_list::ZwlrForeignToplevelManagerV1, [
+            task_list::EVT_TOPLEVEL_OPCODE => (task_window::ZwlrForeignToplevelHandleV1, ()),
+        ]);
+    }
+    impl Dispatch<task_window::ZwlrForeignToplevelHandleV1, ()> for Client {
+        fn event(
+            client: &mut Self,
+            handle: &task_window::ZwlrForeignToplevelHandleV1,
+            event: task_window::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let entry = client.task_windows.entry(handle.clone()).or_default();
+            match event {
+                task_window::Event::Title { title } => entry.title = title,
+                task_window::Event::AppId { app_id } => entry.app_id = app_id,
+                task_window::Event::State { state } => {
+                    entry.states = state
+                        .chunks_exact(4)
+                        .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+                        .collect();
+                }
+                task_window::Event::OutputEnter { output } => entry.output = Some(output),
+                task_window::Event::OutputLeave { .. } => entry.output = None,
+                task_window::Event::Closed => entry.closed = true,
+                _ => {}
+            }
+        }
     }
     impl Dispatch<foreign_list::ExtForeignToplevelListV1, ()> for Client {
         fn event(
@@ -762,7 +830,22 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
     delegate_noop!(Client: ignore wl_shm::WlShm);
     delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
     delegate_noop!(Client: ignore wl_buffer::WlBuffer);
-    delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(Client: ignore wl_seat::WlSeat);
+    delegate_noop!(Client: ignore wl_output::WlOutput);
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+        fn event(
+            client: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, xdg_toplevel::Event::Close) {
+                client.close_requests += 1;
+            }
+        }
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("window-rules.conf");
@@ -795,6 +878,7 @@ window_rule=title:broken,is_floating:1
         let mut display = Display::<Desktop>::new().unwrap();
         let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
         let output = synthetic_output("HDMI-A-1", 0);
+        output.create_global::<Desktop>(&display.handle());
         desktop.space.map_output(&output, (0, 0));
         desktop.apply_tag_rules_for_output(&output);
         desktop.output_states.set_active("HDMI-A-1".into());
@@ -808,6 +892,7 @@ window_rule=title:broken,is_floating:1
         ready_tx.send(()).unwrap();
         loop {
             display.dispatch_clients(&mut desktop).unwrap();
+            desktop.sync_taskbars();
             display.flush_clients().unwrap();
             match cmd_rx.recv_timeout(Duration::from_millis(1)) {
                 Ok(ServerCmd::Snapshot(reply)) => {
@@ -972,6 +1057,48 @@ window_rule=title:broken,is_floating:1
     assert_eq!(original.app_id, "org.test.FloatApp");
     assert_eq!(original.done, 1);
 
+    let seat: wl_seat::WlSeat = globals.bind(&handle, 1..=1, ()).unwrap();
+    let taskbar: task_list::ZwlrForeignToplevelManagerV1 =
+        globals.bind(&handle, 2..=2, ()).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.task_windows.len(), after.len());
+    let task_for_title = |client: &Client, title: &str| {
+        client
+            .task_windows
+            .iter()
+            .find(|(_, window)| window.title == title && !window.closed)
+            .map(|(handle, _)| handle.clone())
+            .unwrap()
+    };
+    let task = task_for_title(&client, "Player");
+    // Panels may bind wl_output after the manager.
+    let output: wl_output::WlOutput = globals.bind(&handle, 1..=1, ()).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.task_windows[&task].output.as_ref(), Some(&output));
+
+    task.set_maximized();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.task_windows[&task].has(task_window::State::Maximized));
+    task.set_minimized();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.task_windows[&task].has(task_window::State::Minimized));
+    task.activate(&seat);
+    queue.roundtrip(&mut client).unwrap();
+    let restored = &client.task_windows[&task];
+    assert!(!restored.has(task_window::State::Minimized));
+    assert!(restored.has(task_window::State::Maximized));
+    assert!(restored.has(task_window::State::Activated));
+    assert_eq!(current_tags(), TagSet::FIRST);
+
+    task.unset_maximized();
+    task.set_fullscreen(Some(&output));
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.task_windows[&task].has(task_window::State::Fullscreen));
+    assert!(!client.task_windows[&task].has(task_window::State::Maximized));
+    task.unset_fullscreen();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(!client.task_windows[&task].has(task_window::State::Fullscreen));
+
     toplevel.set_title("Renamed player".into());
     toplevel.set_app_id("org.test.Renamed".into());
     queue.roundtrip(&mut client).unwrap();
@@ -980,13 +1107,17 @@ window_rule=title:broken,is_floating:1
     assert_eq!(renamed.title, "Renamed player");
     assert_eq!(renamed.app_id, "org.test.Renamed");
     assert!(renamed.done > 1);
+    assert_eq!(client.task_windows[&task].title, "Renamed player");
+    assert_eq!(client.task_windows[&task].app_id, "org.test.Renamed");
 
     surface.attach(None, 0, 0);
     surface.commit();
     queue.roundtrip(&mut client).unwrap();
     assert!(!client.toplevels.contains_key(&original_handle));
+    assert!(client.task_windows[&task].closed);
 
     let before = client.configured;
+    toplevel.set_title("Mapped again".into());
     surface.commit();
     queue.roundtrip(&mut client).unwrap();
     assert!(client.configured > before);
@@ -1011,11 +1142,26 @@ window_rule=title:broken,is_floating:1
             .any(|window| window.foreign_toplevel_id == remapped.id)
     );
 
+    let new_task = task_for_title(&client, "Mapped again");
+    assert_ne!(task, new_task);
+    task.close();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.close_requests, 0);
+    task.destroy();
+    taskbar.stop();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.task_list_finished);
+    new_task.close();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.close_requests, 1);
+    assert!(!client.task_windows[&new_task].closed);
+
     toplevel.destroy();
     xdg_surface.destroy();
     surface.destroy();
     queue.roundtrip(&mut client).unwrap();
     assert_eq!(client.toplevels.len(), after.len() - 1);
+    assert!(client.task_windows[&new_task].closed);
 
     drop(cmd_tx);
     server.join().unwrap();

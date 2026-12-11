@@ -13,7 +13,7 @@ use super::{ClientWindow, Desktop, window_identifiers};
 // Leave room for the Wayland message header, length, padding, and string terminator.
 const MAX_LABEL_BYTES: usize = 4096 - 13;
 
-fn protocol_label(value: Option<&str>) -> &str {
+pub(super) fn protocol_label(value: Option<&str>) -> &str {
     let value = value.unwrap_or_default();
     let mut end = value.len().min(MAX_LABEL_BYTES);
     while !value.is_char_boundary(end) {

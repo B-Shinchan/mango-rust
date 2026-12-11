@@ -59,7 +59,7 @@ MANGO_INSTANCE_SIGNATURE="$(sed -n 's/^MANGO_INSTANCE_SIGNATURE=//p' "$runtime_d
 export MANGO_INSTANCE_SIGNATURE
 [ -S "$MANGO_INSTANCE_SIGNATURE" ]
 timeout 10 wayland-info >"$runtime_dir/globals"
-for global in wl_compositor wl_shm wl_seat wl_output xdg_wm_base zwlr_layer_shell_v1 wp_viewporter zwp_relative_pointer_manager_v1 ext_foreign_toplevel_list_v1; do
+for global in wl_compositor wl_shm wl_seat wl_output xdg_wm_base zwlr_layer_shell_v1 wp_viewporter zwp_relative_pointer_manager_v1 ext_foreign_toplevel_list_v1 zwlr_foreign_toplevel_manager_v1; do
     grep -F "'$global'" "$runtime_dir/globals"
 done
 

@@ -7,6 +7,7 @@ mod tag_navigation;
 #[cfg(test)]
 mod tests;
 mod toplevel_list;
+mod toplevel_management;
 mod window_commands;
 #[cfg(feature = "xwayland")]
 mod x11_windows;
@@ -105,6 +106,7 @@ pub(crate) struct Desktop {
     pub(crate) compositor: CompositorState,
     pub(crate) xdg_shell: XdgShellState,
     foreign_toplevels: ForeignToplevelListState,
+    taskbars: toplevel_management::Taskbars,
     pub(crate) layers: LayerShell,
     pub(crate) shm: ShmState,
     pub(crate) _output_manager: OutputManagerState,
@@ -176,6 +178,7 @@ impl Desktop {
                 ],
             ),
             foreign_toplevels: ForeignToplevelListState::new::<Self>(&display),
+            taskbars: toplevel_management::Taskbars::new(&display),
             layers: LayerShell::new(&display),
             shm: ShmState::new::<Self>(&display, Vec::new()),
             _output_manager: OutputManagerState::new_with_xdg_output::<Self>(&display),
@@ -356,6 +359,7 @@ impl Desktop {
             });
             toplevel.reset_initial_configure_sent();
             entry.close_foreign_toplevel(&mut self.foreign_toplevels);
+            self.taskbars.close(entry.id);
             let window = entry.window.clone();
             let client_id = entry.id;
             if self.drag.is_some_and(|drag| drag.id == client_id) {
@@ -608,6 +612,7 @@ impl Desktop {
     fn remove_managed_window(&mut self, index: usize) {
         let mut entry = self.windows.remove(index);
         entry.close_foreign_toplevel(&mut self.foreign_toplevels);
+        self.taskbars.close(entry.id);
         if self.drag.is_some_and(|drag| drag.id == entry.id) {
             self.drag = None;
         }
@@ -1339,6 +1344,10 @@ impl Desktop {
         let Some(index) = self.focused_window_index() else {
             return;
         };
+        self.close_window(index);
+    }
+
+    fn close_window(&self, index: usize) {
         let window = &self.windows[index].window;
         if let Some(toplevel) = window.toplevel() {
             toplevel.send_close();
