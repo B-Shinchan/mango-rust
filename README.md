@@ -8,12 +8,14 @@ These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart
 
 ## Build and try it
 
-Install Rust 1.90 or newer, a C linker, `pkg-config`, and the development packages for Wayland, EGL, GBM, DRM, udev, libinput, libseat, and xkbcommon. On NixOS, use the included flake development shell or build the package directly:
+On NixOS, follow the [build, test, and installation guide](docs/installation.md#nixos). Start nested inside your current desktop, then verify native operation from a spare virtual terminal before adding a secondary login session.
+
+For development, the flake supplies the Rust toolchain and dependencies. On other Linux systems you can install Rust 1.90 or newer, a C linker, `pkg-config`, and the development packages for Wayland, EGL, GBM, DRM, udev, libinput, libseat, and xkbcommon.
 
 ```sh
 nix develop
 cargo build --locked
-cargo run --locked -- -c assets/config.conf -- foot
+cargo run --locked -- --nested -c assets/config.conf -- foot
 ```
 
 Replace `foot` with an installed native Wayland application. Omit `-- foot` to start with an empty desktop. The program prints the nested `WAYLAND_DISPLAY` socket name, which you can set for additional clients started from another terminal. For example, if it prints `WAYLAND_DISPLAY=wayland-2`, run `WAYLAND_DISPLAY=wayland-2 foot`.
@@ -41,7 +43,9 @@ target/debug/mmsg dispatch view,2
 target/debug/mmsg dispatch setlayout,monocle
 ```
 
-The server implements version, pointer (`cursorpos`), keymode, keyboard layout (`keyboardlayout`), last opened surface (`last_open_surface`), device (`all-devices`), monitor, tag, layout, layer-surface, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `comboview`, `viewtoleft*`, `viewtoright*`, `view_insert`, `tag`, `toggletag`, `tagsilent`, `tagtoleft`, `tagtoright`, `viewcrossmon`, `tagcrossmon`, `setlayout`, `switch_layout`, `zoom`, `exchange_client`, `exchange_stack_client`, `move_client`, `centerwin`, `focusid`, `focuslast`, `focusstack`, `focusdir`, `focusmon`, `tagmon`, `movewin`, `resizewin`, `togglefloating`, `toggle_all_floating`, `minimized`, `restore_minimized`, `toggle_scratchpad`, `incnmaster`, `setmfact`, `set_proportion`, `switch_proportion_preset`, `scroller_stack`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, `killclient`, `smartkillclient`, `togglefullscreen`, `togglemaximizescreen`, runtime gap adjustments (`incgaps`, `incigaps`, `incogaps`, `incihgaps`, `incivgaps`, `incohgaps`, `incovgaps`, `togglegaps`, `reset_gaps`), `reload_config`, `load_config_file`, `setoption`, `spawn`, `spawn_shell`, `spawn_on_empty`, `quit`, and optional `client,<id>` targeting.
+The server implements version, pointer (`cursorpos`), keymode, keyboard layout (`keyboardlayout`), last opened surface (`last_open_surface`), monitor, tag, layout, layer-surface, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `comboview`, `viewtoleft*`, `viewtoright*`, `view_insert`, `tag`, `toggletag`, `tagsilent`, `tagtoleft`, `tagtoright`, `viewcrossmon`, `tagcrossmon`, `setlayout`, `switch_layout`, `zoom`, `exchange_client`, `exchange_stack_client`, `move_client`, `centerwin`, `focusid`, `focuslast`, `focusstack`, `focusdir`, `focusmon`, `tagmon`, `movewin`, `resizewin`, `togglefloating`, `toggle_all_floating`, `minimized`, `restore_minimized`, `toggle_scratchpad`, `incnmaster`, `setmfact`, `set_proportion`, `switch_proportion_preset`, `scroller_stack`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, `killclient`, `smartkillclient`, `togglefullscreen`, `togglemaximizescreen`, runtime gap adjustments (`incgaps`, `incigaps`, `incogaps`, `incihgaps`, `incivgaps`, `incohgaps`, `incovgaps`, `togglegaps`, `reset_gaps`), `reload_config`, `load_config_file`, `setoption`, `spawn`, `spawn_shell`, `spawn_on_empty`, `quit`, and optional `client,<id>` targeting.
+
+`mmsg get all-devices` currently returns an empty device list.
 
 The compositor advertises `zwlr_layer_shell_v1` for native Wayland panels and launchers. A mapped panel with an exclusive zone reserves space on its output. `mmsg get all-layers` lists mapped surfaces by output, layer, and namespace.
 
@@ -49,6 +53,6 @@ Run `mangonag --message 'Mango is running' --type info --timeout 2500` inside a 
 
 ## Port status
 
-While the native DRM/KMS/libseat/libinput backend compiles and passes unit tests, live hardware DRM scanout, physical input, hotplug, and VT switching remain unverified until tested on an independent active TTY (separate from an active compositor session). Window and layer rules, XWayland, animation and rendering effects, and `mangonag` are tracked in [docs/port-inventory.md](docs/port-inventory.md).
+Native DRM/KMS scanout, physical input, hotplug, and virtual terminal switching require on-machine verification. Secure session locking and compositor screenshot and screencast protocols are still pending. See the [port inventory](docs/port-inventory.md) for feature status and verification.
 
 The `main` branch contains the Rust implementation, its configuration and documentation, and the build and test tooling. Read the original Mango 0.19.13 implementation at [`da23e6c`](https://github.com/B-Shinchan/mango-rust/tree/da23e6ce9eb0a3f13ceb0c609824fe19c815d638) when comparing behavior. The project carries Mango's GPL-3.0-or-later license. The nested server draws on Smithay's Smallvil example, whose [MIT notice](rust/LICENSE-SMALLVIL) is included.

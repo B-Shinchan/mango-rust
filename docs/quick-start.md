@@ -3,7 +3,7 @@ title: Quick Start
 description: Basic configuration and first steps with mangowm.
 ---
 
-Now that you have mangowm installed, let's get your environment set up.
+For a first run on NixOS, use the [isolated nested test](installation.md#nixos). It supplies a terminal and quit shortcut before you try the installed session.
 
 ## Initial Setup
 
