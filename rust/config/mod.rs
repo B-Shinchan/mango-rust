@@ -176,6 +176,7 @@ pub struct WindowRuleConfig {
     pub is_floating: Option<bool>,
     pub is_open_silent: Option<bool>,
     pub is_tag_silent: Option<bool>,
+    pub activation_bypass: Option<bool>,
     pub tags_mask: Option<u32>,
     pub(crate) app_id_regex: Option<Regex>,
     pub(crate) title_regex: Option<Regex>,
@@ -189,6 +190,7 @@ impl PartialEq for WindowRuleConfig {
             && self.is_floating == other.is_floating
             && self.is_open_silent == other.is_open_silent
             && self.is_tag_silent == other.is_tag_silent
+            && self.activation_bypass == other.activation_bypass
             && self.tags_mask == other.tags_mask
     }
 }

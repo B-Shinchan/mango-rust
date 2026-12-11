@@ -112,7 +112,7 @@ pub(crate) fn run_with_readiness(
         &socket_name,
         ipc.path(),
         x11.display(),
-        &desktop.config.env,
+        &desktop.spawn_environment(),
     )?;
     println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     println!("MANGO_INSTANCE_SIGNATURE={}", ipc.path().display());

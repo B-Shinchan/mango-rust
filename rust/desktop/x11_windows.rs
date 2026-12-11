@@ -66,6 +66,8 @@ impl Desktop {
             presentation,
             floating,
             scratchpad: None,
+            urgent: false,
+            activation_bypass: false,
             float_geometry: floating.then_some(geometry),
             tiled_geometry: Rectangle::default(),
             mapped: false,

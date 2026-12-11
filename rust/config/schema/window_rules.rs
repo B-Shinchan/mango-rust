@@ -278,12 +278,6 @@ const UNSUPPORTED_WINDOW_RULE_FIELDS: &[(&str, &str, WindowRuleValueKind, &str)]
         DEFER_WIN_RULE_BEHAVIOR,
     ),
     (
-        "activation_bypass",
-        "window_rule.activation_bypass",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_BEHAVIOR,
-    ),
-    (
         "force_tearing",
         "window_rule.force_tearing",
         WindowRuleValueKind::BoolInt,
@@ -311,6 +305,7 @@ pub(crate) fn parse_window_rule_pairs(
     let mut is_floating: Option<bool> = None;
     let mut is_open_silent: Option<bool> = None;
     let mut is_tag_silent: Option<bool> = None;
+    let mut activation_bypass: Option<bool> = None;
     let mut tags_mask: Option<u32> = None;
     let mut deferred_notes: Vec<DeferredNote> = Vec::new();
     let mut has_error = false;
@@ -356,11 +351,12 @@ pub(crate) fn parse_window_rule_pairs(
                     has_error = true;
                 }
             },
-            "is_floating" | "is_open_silent" | "is_tag_silent" => {
+            "is_floating" | "is_open_silent" | "is_tag_silent" | "activation_bypass" => {
                 let (property, label) = match key {
                     "is_floating" => (&mut is_floating, "window_rule.is_floating"),
                     "is_open_silent" => (&mut is_open_silent, "window_rule.is_open_silent"),
-                    _ => (&mut is_tag_silent, "window_rule.is_tag_silent"),
+                    "is_tag_silent" => (&mut is_tag_silent, "window_rule.is_tag_silent"),
+                    _ => (&mut activation_bypass, "window_rule.activation_bypass"),
                 };
                 if let Some(value) = parse_strict_bool(label, val, file, line, raw_line, errors) {
                     *property = Some(value);
@@ -497,6 +493,7 @@ pub(crate) fn parse_window_rule_pairs(
                 is_floating,
                 is_open_silent,
                 is_tag_silent,
+                activation_bypass,
                 tags_mask,
                 app_id_regex,
                 title_regex,

@@ -17,51 +17,32 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn run_startup_commands(&self) {
-        for cmd in &self.config.exec {
-            launch_spawn_shell(
-                cmd,
-                self.wayland_socket.as_deref(),
-                self.ipc_socket_path.as_deref(),
-                self.x11_display.as_deref(),
-                &self.config.env,
-            );
-        }
-        for cmd in &self.config.exec_once {
-            launch_spawn_shell(
-                cmd,
-                self.wayland_socket.as_deref(),
-                self.ipc_socket_path.as_deref(),
-                self.x11_display.as_deref(),
-                &self.config.env,
-            );
+    pub(crate) fn run_startup_commands(&mut self) {
+        self.run_reload_exec_commands();
+        for cmd in self.config.exec_once.clone() {
+            self.spawn_command(&cmd, true);
         }
     }
 
-    pub(crate) fn run_reload_exec_commands(&self) {
-        for cmd in &self.config.exec {
-            launch_spawn_shell(
-                cmd,
-                self.wayland_socket.as_deref(),
-                self.ipc_socket_path.as_deref(),
-                self.x11_display.as_deref(),
-                &self.config.env,
-            );
+    pub(crate) fn run_reload_exec_commands(&mut self) {
+        for cmd in self.config.exec.clone() {
+            self.spawn_command(&cmd, true);
         }
     }
 
-    pub(crate) fn spawn_command(&self, command: &str, via_shell: bool) {
+    pub(crate) fn spawn_command(&mut self, command: &str, via_shell: bool) {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return;
         }
+        let env = self.spawn_environment();
         if via_shell {
             launch_spawn_shell(
                 trimmed,
                 self.wayland_socket.as_deref(),
                 self.ipc_socket_path.as_deref(),
                 self.x11_display.as_deref(),
-                &self.config.env,
+                &env,
             );
         } else {
             launch_spawn(
@@ -69,7 +50,7 @@ impl Desktop {
                 self.wayland_socket.as_deref(),
                 self.ipc_socket_path.as_deref(),
                 self.x11_display.as_deref(),
-                &self.config.env,
+                &env,
             );
         }
     }

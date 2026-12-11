@@ -1,3 +1,4 @@
+mod activation;
 mod arrangement;
 mod config_runtime;
 mod output_state;
@@ -86,6 +87,8 @@ pub(crate) struct ClientWindow {
     pub(crate) presentation: Presentation,
     pub(crate) floating: bool,
     pub(crate) scratchpad: Option<Scratchpad>,
+    pub(crate) urgent: bool,
+    activation_bypass: bool,
     float_geometry: Option<Rectangle<i32, Logical>>,
     tiled_geometry: Rectangle<i32, Logical>,
     mapped: bool,
@@ -105,6 +108,7 @@ pub(crate) struct Desktop {
     pub(crate) seat_state: SeatState<Self>,
     pub(crate) compositor: CompositorState,
     pub(crate) xdg_shell: XdgShellState,
+    xdg_activation: smithay::wayland::xdg_activation::XdgActivationState,
     foreign_toplevels: ForeignToplevelListState,
     taskbars: toplevel_management::Taskbars,
     pub(crate) layers: LayerShell,
@@ -183,6 +187,9 @@ impl Desktop {
                 ],
             ),
             foreign_toplevels: ForeignToplevelListState::new::<Self>(&display),
+            xdg_activation: smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(
+                &display,
+            ),
             taskbars: toplevel_management::Taskbars::new(&display),
             layers: LayerShell::new(&display),
             shm: ShmState::new::<Self>(&display, Vec::new()),
@@ -333,6 +340,8 @@ impl Desktop {
             presentation: Presentation::Tiled,
             floating: false,
             scratchpad: None,
+            urgent: false,
+            activation_bypass: false,
             float_geometry: None,
             mapped: false,
             foreign_toplevel: None,
@@ -425,6 +434,7 @@ impl Desktop {
         let mut rule_tags: Option<TagSet> = None;
         let mut open_silent = false;
         let mut tag_silent = false;
+        entry.activation_bypass = false;
         for (idx, rule) in self.config.window_rules.iter().enumerate() {
             if rule.once && self.applied_once_window_rules.contains(&idx) {
                 continue;
@@ -443,6 +453,9 @@ impl Desktop {
             }
             if let Some(value) = rule.is_tag_silent {
                 tag_silent = value;
+            }
+            if let Some(value) = rule.activation_bypass {
+                entry.activation_bypass = value;
             }
             if let Some(tags) = rule.resolved_tags(self.config.layout.tag_count) {
                 rule_tags = Some(match rule_tags {
@@ -1042,6 +1055,13 @@ impl Desktop {
         };
         let panel_focus = self.exclusive_panel_focus().or(panel_focus);
         if let Some(window) = focus.as_ref().filter(|_| panel_focus.is_none()) {
+            if let Some(entry) = self
+                .windows
+                .iter_mut()
+                .find(|entry| &entry.window == window)
+            {
+                entry.urgent = false;
+            }
             self.space.raise_element(window, false);
             #[cfg(feature = "xwayland")]
             if let Some(wm) = self.xwm.as_mut()

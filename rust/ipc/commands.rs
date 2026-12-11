@@ -176,7 +176,8 @@ impl Query {
                 json!({
                     "monitor": name, "tag_index": number,
                     "is_active": desktop.view_for(name).intersects(tag),
-                    "is_urgent": false, "client_count": client_count_for(desktop, name, tag),
+                    "is_urgent": tag_is_urgent(desktop, name, tag),
+                    "client_count": client_count_for(desktop, name, tag),
                     "focused_client": desktop.focused_for(name)
                         .and_then(|window| desktop.mapped_windows().find(|e| &e.window == window))
                         .is_some_and(|entry| entry.tags.intersects(tag)),
@@ -261,6 +262,14 @@ fn focused_client(desktop: &Desktop) -> Option<&ClientWindow> {
         .find(|entry| &entry.window == focused)
 }
 
+fn tag_is_urgent(desktop: &Desktop, output_name: &str, tags: TagSet) -> bool {
+    desktop.mapped_windows().any(|entry| {
+        entry.urgent
+            && entry.output_name.as_deref() == Some(output_name)
+            && entry.tags.intersects(tags)
+    })
+}
+
 fn tags_for(desktop: &Desktop, output_name: &str) -> Vec<Value> {
     let view = desktop.view_for(output_name);
     (0..desktop.config.layout.tag_count)
@@ -269,7 +278,7 @@ fn tags_for(desktop: &Desktop, output_name: &str) -> Vec<Value> {
             json!({
                 "index": index + 1,
                 "is_active": view.intersects(tag),
-                "is_urgent": false,
+                "is_urgent": tag_is_urgent(desktop, output_name, tag),
                 "layout": desktop.layout_for(output_name, index).ipc_fields().1,
                 "client_count": client_count_for(desktop, output_name, tag),
             })

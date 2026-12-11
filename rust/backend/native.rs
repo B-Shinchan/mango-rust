@@ -73,6 +73,8 @@ const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888
 const CLEAR_COLOR: [f32; 4] = [0.08, 0.09, 0.11, 1.0];
 const CURSOR_SIZE: i32 = 64;
 const CURSOR_ARROW_HEIGHT: i32 = 16;
+const DRM_RESUME_RETRY_DELAY: Duration = Duration::from_millis(100);
+const DRM_RESUME_RETRIES: u8 = 10;
 
 type BackendApi = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
 type NativeRenderer<'a> = MultiRenderer<'a, 'a, BackendApi, BackendApi>;
@@ -109,6 +111,7 @@ struct GpuBackend {
     render_node: DrmNode,
     surfaces: HashMap<crtc::Handle, OutputSurface>,
     connectors: HashMap<connector::Handle, crtc::Handle>,
+    resume_retry: Option<(Instant, u8)>,
 }
 
 struct NativeState {
@@ -389,6 +392,7 @@ impl NativeState {
                 render_node,
                 surfaces: HashMap::new(),
                 connectors: HashMap::new(),
+                resume_retry: None,
             },
         );
 
@@ -702,6 +706,7 @@ impl NativeState {
                     time,
                 );
                 for backend in self.backends.values_mut() {
+                    backend.resume_retry = None;
                     backend.drm_output_manager.pause();
                     for surface in backend.surfaces.values_mut() {
                         surface.pending_frame = false;
@@ -713,26 +718,68 @@ impl NativeState {
                 self.paused = false;
                 self.input_events.clear();
                 let nodes: Vec<_> = self.backends.keys().copied().collect();
-                for backend in self.backends.values_mut() {
-                    if let Err(err) = backend.drm_output_manager.activate(true) {
-                        error!("failed activating DRM output manager: {err}");
-                    }
-                    for surface in backend.surfaces.values_mut() {
-                        surface.drm_output.reset_buffers();
-                        surface.pending_frame = false;
-                        surface.needs_redraw = true;
-                    }
-                }
                 for node in nodes {
-                    if let Err(err) = self.scan_connectors(node, handle) {
-                        warn!("failed rescanning connectors on {node} after resume: {err}");
-                    }
+                    self.resume_drm_device(node, DRM_RESUME_RETRIES, handle);
                 }
                 if self.libinput.resume().is_err() {
                     warn!("libinput.resume() failed after session activation");
                 }
             }
         }
+    }
+
+    fn resume_drm_device(
+        &mut self,
+        node: DrmNode,
+        retries: u8,
+        handle: &LoopHandle<'_, NativeState>,
+    ) -> bool {
+        let Some(backend) = self.backends.get_mut(&node) else {
+            return false;
+        };
+        backend.resume_retry = None;
+        if let Err(err) = backend.drm_output_manager.activate(true) {
+            // Smithay marks the device active before resetting its connectors.
+            backend.drm_output_manager.pause();
+            if retries > 0
+                && matches!(&err, DrmError::Access(access) if access.source.kind() == io::ErrorKind::PermissionDenied)
+            {
+                debug!("DRM access on {node} is not ready after session activation: {err}");
+                backend.resume_retry = Some((Instant::now() + DRM_RESUME_RETRY_DELAY, retries - 1));
+            } else {
+                error!("failed activating DRM output manager on {node}: {err}");
+            }
+            return false;
+        }
+        for surface in backend.surfaces.values_mut() {
+            surface.drm_output.reset_buffers();
+            surface.pending_frame = false;
+            surface.needs_redraw = true;
+        }
+        if let Err(err) = self.scan_connectors(node, handle) {
+            warn!("failed rescanning connectors on {node} after resume: {err}");
+        }
+        debug!("resumed DRM device {node}");
+        true
+    }
+
+    fn retry_drm_resume(&mut self, now: Instant, handle: &LoopHandle<'_, NativeState>) -> bool {
+        if self.paused {
+            return false;
+        }
+        let ready: Vec<_> = self
+            .backends
+            .iter()
+            .filter_map(|(&node, backend)| {
+                let (deadline, retries) = backend.resume_retry?;
+                (now >= deadline).then_some((node, retries))
+            })
+            .collect();
+        let mut redraw = false;
+        for (node, retries) in ready {
+            redraw |= self.resume_drm_device(node, retries, handle);
+        }
+        redraw
     }
 
     fn schedule_retry(
@@ -871,6 +918,9 @@ impl NativeState {
             let Some(backend) = self.backends.get_mut(&node) else {
                 return Ok(());
             };
+            if !backend.drm_output_manager.device().is_active() {
+                return Ok(());
+            }
             let Some(surface) = backend.surfaces.get_mut(&crtc_handle) else {
                 return Ok(());
             };
@@ -1094,7 +1144,7 @@ pub(crate) fn run_with_readiness(
         &socket_name,
         ipc.path(),
         x11.display(),
-        &state.desktop.config.env,
+        &state.desktop.spawn_environment(),
     )?;
     println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     println!("MANGO_INSTANCE_SIGNATURE={}", ipc.path().display());
@@ -1124,6 +1174,7 @@ pub(crate) fn run_with_readiness(
                 redraw_all = true;
             }
         }
+        redraw_all |= state.retry_drm_resume(Instant::now(), &handle);
 
         let udev_events = std::mem::take(&mut state.udev_events);
         if !udev_events.is_empty() {
