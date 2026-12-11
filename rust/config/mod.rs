@@ -216,6 +216,9 @@ impl MangoConfig {
         let Some(spec) = schema::lookup_global_option(key) else {
             return Err(format!("unknown option '{key}'"));
         };
+        if spec.handling != schema::OptionHandling::Applied {
+            return Err(format!("option '{key}' cannot be applied at runtime"));
+        }
         let mut errors = ConfigErrorStore::new();
         let _ = schema::parse_and_apply_global(
             &mut self.layout,

@@ -6,6 +6,7 @@ use smithay::{
 };
 
 use super::*;
+use crate::layout::{dwindle::DwindleTree, scroll::ScrollerState};
 
 fn synthetic_output(name: &str, x: i32) -> Output {
     let output = Output::new(
@@ -329,4 +330,42 @@ fn set_option_gap_updates_all_outputs_and_slot_reset_preserves_monitor_rules() {
     dp_state.layouts[1] = Layout::Grid;
     dp_state.reset_slot(1, &config_snapshot, Some(monitor.as_match()));
     assert_eq!(dp_state.layouts[1], Layout::Monocle);
+}
+
+#[test]
+fn live_config_shrinks_views_and_reapplies_monitor_rules() {
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new(display.handle()).unwrap();
+    let main = synthetic_output("HDMI-A-1", 0);
+    let second = synthetic_output("DP-1", 1920);
+    for (output, x) in [(&main, 0), (&second, 1920)] {
+        desktop.space.map_output(output, (x, 0));
+        desktop.apply_tag_rules_for_output(output);
+    }
+    desktop.set_option("tag_num", "31").unwrap();
+    let both = TagSet::parse("2|31").unwrap();
+    desktop
+        .output_states
+        .set_view(Some("HDMI-A-1"), both, false);
+    desktop
+        .output_states
+        .set_view(Some("DP-1"), TagSet::single(30), false);
+    desktop.set_layout(Layout::Grid);
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.conf");
+    fs::write(
+        &path,
+        "tag_num=4\ndefault_master_count=3\ntag_rule=id:4,monitor_name:^DP-1$,layout_name:monocle\n",
+    )
+    .unwrap();
+    desktop.reload_config(Some(&path)).unwrap();
+
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(1));
+    assert_eq!(desktop.view_for("DP-1"), TagSet::single(3));
+    assert_eq!(desktop.layout_for("HDMI-A-1", 1), Layout::Grid);
+    assert_eq!(desktop.layout_for("DP-1", 3), Layout::Monocle);
+    assert_eq!(desktop.output_states.master_settings_for("DP-1", 3).0, 3);
+    assert_eq!(desktop.layout_for("DP-1", 30), Layout::Tile);
+    assert!(desktop.set_option("focus_on_activate", "0").is_err());
 }

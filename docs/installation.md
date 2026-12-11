@@ -3,7 +3,7 @@ title: Installation
 description: Install mangowm on AerynOS, Arch, Fedora, Gentoo, Guix System, NixOS, PikaOS, or build from source.
 ---
 
-For this Rust port, use the [Cargo or Nix instructions in the README](../README.md#build-and-try-it). The distribution packages and Meson instructions below describe upstream Mango.
+For this Rust port, use the [Cargo or Nix instructions in the README](../README.md#build-and-try-it). The distribution packages and Meson instructions below describe upstream Mango. A Guix package for this Rust port is pending.
 
 ## Package Installation
 

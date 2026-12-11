@@ -169,6 +169,14 @@ client = call("get", "focusing-client")
 assert client["tags"] == [1] and client["is_visible"]
 assert call("get", "client", str(client["id"]))["is_focused"]
 assert call("get", "tag", monitor, "1")["client_count"] == 1
+assert call("dispatch", "setoption,tag_num,31") == {"success": True}
+assert call("dispatch", "tag,31") == {"success": True}
+assert active_tags() == [31]
+assert call("dispatch", "setoption,tag_num,3") == {"success": True}
+assert active_tags() == [3]
+assert call("get", "client", str(client["id"]))["tags"] == [3]
+assert call("dispatch", "tag,1") == {"success": True}
+assert call("dispatch", "setoption,tag_num,9") == {"success": True}
 
 geometry_keys = ("x", "y", "width", "height")
 geometry = lambda window: tuple(window[key] for key in geometry_keys)

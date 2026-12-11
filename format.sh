@@ -1,3 +1,5 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-clang-format -i include/mango/*/*.h -i src/*/*.c -i src/main.c -i mmsg/mmsg.c
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+exec cargo fmt --all "$@"

@@ -131,8 +131,14 @@ impl Desktop {
             return;
         }
         if let Some(output) = self.target_output(target) {
-            self.output_states.set_active(output.name());
+            let name = output.name();
+            let changed_output = self.active_output_name().as_deref() != Some(name.as_str());
+            let previous_view = self.view_for(&name);
+            self.output_states.set_active(name);
             self.set_view(resolved_tags);
+            if changed_output && self.view() == previous_view {
+                self.relayout();
+            }
         }
     }
 

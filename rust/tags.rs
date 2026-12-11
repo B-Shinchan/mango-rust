@@ -47,6 +47,15 @@ impl TagSet {
         self.0 & !tag_mask(count as u32) == 0
     }
 
+    pub(crate) fn restrict(self, count: usize) -> Self {
+        let remaining = self.0 & tag_mask(count as u32);
+        if remaining == 0 {
+            Self::single(count - 1)
+        } else {
+            Self(remaining)
+        }
+    }
+
     pub(crate) fn shift(
         self,
         direction: TagDirection,

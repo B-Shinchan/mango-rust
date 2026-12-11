@@ -1,7 +1,11 @@
 mod arrangement;
+mod config_runtime;
+mod output_state;
+mod scratchpad;
 mod tag_navigation;
 #[cfg(test)]
 mod tests;
+mod window_commands;
 #[cfg(feature = "xwayland")]
 mod x11_windows;
 
@@ -16,7 +20,11 @@ use smithay::{
         },
     },
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
-    input::{Seat, SeatState, keyboard::Keycode, pointer::CursorImageStatus},
+    input::{
+        Seat, SeatState,
+        keyboard::{Keycode, XkbConfig},
+        pointer::CursorImageStatus,
+    },
     output::Output,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -41,13 +49,13 @@ use smithay::{
 use crate::{
     backend::OutputSerial,
     common::types::{Direction, MAX_TAGS},
-    config::{LayoutConfig, MangoConfig, MonitorMatch},
+    config::MangoConfig,
     keyboard_focus::KeyboardFocus,
     layer_shell::{LayerPass, LayerShell},
     layout::{
         Layout,
-        dwindle::{DwindleTree, SplitDirectionMode},
-        scroll::{ScrollOrientation, ScrollerState, StackDirection, TagScrollerDefaults},
+        dwindle::SplitDirectionMode,
+        scroll::{ScrollOrientation, StackDirection},
     },
     output_navigation::{MonitorTarget, direction_rank, opposite},
     tags::TagSet,
@@ -56,6 +64,8 @@ use crate::{
         constrain_floating_location, requested_size,
     },
 };
+
+use output_state::{OutputRegistry, OutputState, OwnedMonitorMatch};
 
 fn scroller_orientation(layout: Layout) -> Option<ScrollOrientation> {
     match layout {
@@ -66,313 +76,6 @@ fn scroller_orientation(layout: Layout) -> Option<ScrollOrientation> {
 }
 
 pub(crate) type DmabufValidator = Box<dyn FnMut(&Dmabuf) -> bool>;
-
-#[derive(Clone, Debug)]
-pub(crate) struct OutputState {
-    pub(crate) view: TagSet,
-    pub(crate) prev_view: TagSet,
-    pub(crate) gaps: (i32, i32, i32, i32),
-    pub(crate) enable_gaps: bool,
-    pub(crate) layouts: [Layout; MAX_TAGS],
-    pub(crate) master_counts: [usize; MAX_TAGS],
-    pub(crate) master_factors: [f32; MAX_TAGS],
-    pub(crate) scroller_defaults: [TagScrollerDefaults; MAX_TAGS],
-    pub(crate) focus_by_tag: [Option<Window>; MAX_TAGS],
-    pub(crate) prev_focus_by_tag: [Option<Window>; MAX_TAGS],
-    pub(crate) dwindle_trees: [Option<DwindleTree>; MAX_TAGS],
-    pub(crate) scroller_states: [Option<ScrollerState>; MAX_TAGS],
-}
-
-impl OutputState {
-    fn from_config(config: &MangoConfig, monitor: Option<MonitorMatch<'_>>) -> Self {
-        Self {
-            view: TagSet::FIRST,
-            prev_view: TagSet::FIRST,
-            gaps: (
-                config.layout.gap_outer_horizontal,
-                config.layout.gap_outer_vertical,
-                config.layout.gap_inner_horizontal,
-                config.layout.gap_inner_vertical,
-            ),
-            enable_gaps: true,
-            layouts: std::array::from_fn(|index| {
-                config.resolve_tag_settings(index + 1, monitor).layout
-            }),
-            master_counts: std::array::from_fn(|index| {
-                config.resolve_tag_settings(index + 1, monitor).master_count
-            }),
-            master_factors: std::array::from_fn(|index| {
-                config
-                    .resolve_tag_settings(index + 1, monitor)
-                    .master_factor
-            }),
-            scroller_defaults: std::array::from_fn(|index| {
-                let resolved = config.resolve_tag_settings(index + 1, monitor);
-                TagScrollerDefaults {
-                    default_proportion: resolved.scroller_default_proportion,
-                    default_proportion_single: resolved.scroller_default_proportion_single,
-                    ignore_proportion_single: resolved.scroller_ignore_proportion_single,
-                }
-            }),
-            focus_by_tag: std::array::from_fn(|_| None),
-            prev_focus_by_tag: std::array::from_fn(|_| None),
-            dwindle_trees: std::array::from_fn(|_| None),
-            scroller_states: std::array::from_fn(|_| None),
-        }
-    }
-
-    pub(crate) fn set_focus(&mut self, tag_idx: usize, focus: Option<Window>) {
-        if self.focus_by_tag[tag_idx] != focus {
-            if let Some(prev) = self.focus_by_tag[tag_idx].take() {
-                self.prev_focus_by_tag[tag_idx] = Some(prev);
-            }
-            self.focus_by_tag[tag_idx] = focus;
-        }
-    }
-
-    pub(crate) fn reset_slot(
-        &mut self,
-        slot_idx: usize,
-        config: &MangoConfig,
-        monitor: Option<MonitorMatch<'_>>,
-    ) {
-        if slot_idx >= MAX_TAGS {
-            return;
-        }
-        let resolved = config.resolve_tag_settings(slot_idx + 1, monitor);
-        self.layouts[slot_idx] = resolved.layout;
-        self.master_counts[slot_idx] = resolved.master_count;
-        self.master_factors[slot_idx] = resolved.master_factor;
-        self.scroller_defaults[slot_idx] = TagScrollerDefaults {
-            default_proportion: resolved.scroller_default_proportion,
-            default_proportion_single: resolved.scroller_default_proportion_single,
-            ignore_proportion_single: resolved.scroller_ignore_proportion_single,
-        };
-        self.focus_by_tag[slot_idx] = None;
-        self.prev_focus_by_tag[slot_idx] = None;
-        self.dwindle_trees[slot_idx] = None;
-        self.scroller_states[slot_idx] = None;
-    }
-
-    pub(crate) fn move_slot(
-        &mut self,
-        dst_idx: usize,
-        src_idx: usize,
-        config: &MangoConfig,
-        monitor: Option<MonitorMatch<'_>>,
-    ) {
-        if dst_idx == src_idx || dst_idx >= MAX_TAGS || src_idx >= MAX_TAGS {
-            return;
-        }
-        self.layouts[dst_idx] = self.layouts[src_idx];
-        self.master_counts[dst_idx] = self.master_counts[src_idx];
-        self.master_factors[dst_idx] = self.master_factors[src_idx];
-        self.scroller_defaults[dst_idx] = self.scroller_defaults[src_idx];
-        self.focus_by_tag[dst_idx] = self.focus_by_tag[src_idx].take();
-        self.prev_focus_by_tag[dst_idx] = self.prev_focus_by_tag[src_idx].take();
-        self.dwindle_trees[dst_idx] = self.dwindle_trees[src_idx].take();
-        self.scroller_states[dst_idx] = self.scroller_states[src_idx].take();
-        self.reset_slot(src_idx, config, monitor);
-    }
-}
-
-pub(super) struct OwnedMonitorMatch {
-    name: String,
-    make: Option<String>,
-    model: Option<String>,
-    serial: Option<String>,
-}
-
-impl OwnedMonitorMatch {
-    pub(super) fn from_output(output: &Output) -> Self {
-        let props = output.physical_properties();
-        Self {
-            name: output.name(),
-            make: (!props.make.is_empty()).then_some(props.make),
-            model: (!props.model.is_empty()).then_some(props.model),
-            serial: output
-                .user_data()
-                .get::<OutputSerial>()
-                .map(|serial| serial.0.clone()),
-        }
-    }
-
-    pub(super) fn as_match(&self) -> MonitorMatch<'_> {
-        MonitorMatch {
-            name: &self.name,
-            make: self.make.as_deref(),
-            model: self.model.as_deref(),
-            serial: self.serial.as_deref(),
-        }
-    }
-}
-
-/// Per-output tag, layout, master, and focus state isolated across outputs.
-pub(crate) struct OutputRegistry {
-    outputs: BTreeMap<String, OutputState>,
-    default_state: OutputState,
-    active_output: Option<String>,
-}
-
-impl OutputRegistry {
-    pub(crate) fn new(config: &MangoConfig) -> Self {
-        Self {
-            outputs: BTreeMap::new(),
-            default_state: OutputState::from_config(config, None),
-            active_output: None,
-        }
-    }
-
-    pub(crate) fn register_output(&mut self, config: &MangoConfig, output: &Output) {
-        let mon = OwnedMonitorMatch::from_output(output);
-        let state = OutputState::from_config(config, Some(mon.as_match()));
-        self.outputs.entry(mon.name.clone()).or_insert(state);
-        if self.active_output.is_none() {
-            self.active_output = Some(mon.name);
-        }
-    }
-
-    pub(crate) fn reset_all_gaps(&mut self, defaults: (i32, i32, i32, i32)) {
-        self.default_state.gaps = defaults;
-        self.default_state.enable_gaps = true;
-        for state in self.outputs.values_mut() {
-            state.gaps = defaults;
-            state.enable_gaps = true;
-        }
-    }
-
-    pub(crate) fn remove_output(
-        &mut self,
-        removed_name: &str,
-        space_fallback: Option<String>,
-    ) -> Option<String> {
-        self.outputs.remove(removed_name);
-        let fallback = space_fallback.or_else(|| self.outputs.keys().next().cloned());
-        if self.active_output.as_deref() == Some(removed_name) {
-            self.active_output = fallback.clone();
-        }
-        fallback
-    }
-
-    pub(crate) fn active_name(&self) -> Option<String> {
-        self.active_output.clone()
-    }
-
-    pub(crate) fn set_active(&mut self, name: String) {
-        self.active_output = Some(name);
-    }
-
-    pub(crate) fn state_for(&self, name: Option<&str>) -> &OutputState {
-        name.and_then(|key| self.outputs.get(key))
-            .unwrap_or(&self.default_state)
-    }
-
-    pub(crate) fn state_for_mut(&mut self, name: Option<&str>) -> &mut OutputState {
-        if let Some(key) = name
-            && self.outputs.contains_key(key)
-        {
-            return self.outputs.get_mut(key).expect("key checked above");
-        }
-        &mut self.default_state
-    }
-
-    pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut OutputState> {
-        self.outputs.get_mut(name)
-    }
-
-    pub(crate) fn set_layout(&mut self, output_name: Option<&str>, layout: Layout) {
-        let state = self.state_for_mut(output_name);
-        let idx = state.view.first();
-        state.layouts[idx] = layout;
-    }
-
-    pub(crate) fn set_view(
-        &mut self,
-        output_name: Option<&str>,
-        tags: TagSet,
-        view_current_to_back: bool,
-    ) -> bool {
-        let state = self.state_for_mut(output_name);
-        if state.view == tags {
-            if view_current_to_back && state.prev_view != state.view {
-                std::mem::swap(&mut state.view, &mut state.prev_view);
-                return true;
-            }
-            return false;
-        }
-        state.prev_view = state.view;
-        state.view = tags;
-        true
-    }
-
-    pub(crate) fn forget_focus(&mut self, window: &Window) {
-        let clear_state = |state: &mut OutputState| {
-            for focus in &mut state.focus_by_tag {
-                if focus.as_ref() == Some(window) {
-                    *focus = None;
-                }
-            }
-            for prev in &mut state.prev_focus_by_tag {
-                if prev.as_ref() == Some(window) {
-                    *prev = None;
-                }
-            }
-        };
-        clear_state(&mut self.default_state);
-        for state in self.outputs.values_mut() {
-            clear_state(state);
-        }
-    }
-
-    pub(crate) fn remove_client_layout_states(&mut self, client_id: u64, cfg: &LayoutConfig) {
-        let clear_state = |state: &mut OutputState| {
-            for tree in state.dwindle_trees.iter_mut().flatten() {
-                tree.remove(client_id, cfg);
-            }
-            for scroller in state.scroller_states.iter_mut().flatten() {
-                scroller.remove_client(client_id);
-            }
-        };
-        clear_state(&mut self.default_state);
-        for state in self.outputs.values_mut() {
-            clear_state(state);
-        }
-    }
-
-    pub(crate) fn prune_client_untagged_states(
-        &mut self,
-        output_name: Option<&str>,
-        client_id: u64,
-        tags: TagSet,
-        cfg: &LayoutConfig,
-    ) {
-        let state = self.state_for_mut(output_name);
-        for idx in 0..MAX_TAGS {
-            if !tags.intersects(TagSet::single(idx)) {
-                if let Some(tree) = &mut state.dwindle_trees[idx] {
-                    tree.remove(client_id, cfg);
-                }
-                if let Some(scroller) = &mut state.scroller_states[idx] {
-                    scroller.remove_client(client_id);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn layout_for(&self, output_name: &str, index: usize) -> Layout {
-        self.state_for(Some(output_name)).layouts[index]
-    }
-
-    pub(crate) fn view_for(&self, output_name: &str) -> TagSet {
-        self.state_for(Some(output_name)).view
-    }
-
-    #[cfg(test)]
-    pub(crate) fn master_settings_for(&self, output_name: &str, index: usize) -> (usize, f32) {
-        let state = self.state_for(Some(output_name));
-        (state.master_counts[index], state.master_factors[index])
-    }
-}
 
 pub(crate) struct ClientWindow {
     pub(crate) id: u64,
@@ -447,7 +150,14 @@ impl Desktop {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display, "mango-rust");
-        seat.add_keyboard(Default::default(), 250, 25)?;
+        seat.add_keyboard(
+            XkbConfig {
+                layout: &config.layout.xkb_rules_layout,
+                ..Default::default()
+            },
+            250,
+            25,
+        )?;
         seat.add_pointer();
 
         let output_states = OutputRegistry::new(&config);
@@ -531,10 +241,6 @@ impl Desktop {
             .get(output_name)
             .map(String::as_str)
             .unwrap_or("")
-    }
-
-    pub(crate) fn keyboard_layout_abbr(&self) -> String {
-        crate::common::util::get_layout_abbr(&self.config.layout.xkb_rules_layout)
     }
 
     /// Registers a newly mapped output with isolated per-output tag/layout/master state.
@@ -673,7 +379,7 @@ impl Desktop {
         }
     }
 
-    pub(super) fn monitor_match_for_output_name(&self, name: &str) -> Option<OwnedMonitorMatch> {
+    fn monitor_match_for_output_name(&self, name: &str) -> Option<OwnedMonitorMatch> {
         self.space
             .outputs()
             .find(|output| output.name() == name)
@@ -1113,147 +819,6 @@ impl Desktop {
     fn active_state_mut(&mut self) -> &mut OutputState {
         let name = self.active_output_name();
         self.output_states.state_for_mut(name.as_deref())
-    }
-
-    pub(crate) fn minimize_toplevel(&mut self, surface: &ToplevelSurface) {
-        if let Some(index) = self
-            .windows
-            .iter()
-            .position(|entry| entry.window.toplevel() == Some(surface))
-        {
-            self.minimize(index);
-        }
-    }
-
-    pub(crate) fn minimize_focused(&mut self) {
-        if let Some(index) = self.focused_window_index() {
-            self.minimize(index);
-        }
-    }
-
-    fn minimize(&mut self, index: usize) {
-        let entry = &self.windows[index];
-        if !entry.mapped || entry.minimized() || self.drag.is_some_and(|drag| drag.id == entry.id) {
-            return;
-        }
-        let mut entry = self.windows.remove(index);
-        let was_floating = entry
-            .scratchpad
-            .map_or(entry.floating, Scratchpad::was_floating);
-        entry.scratchpad = Some(Scratchpad::Hidden { was_floating });
-        self.output_states.forget_focus(&entry.window);
-        self.output_states
-            .remove_client_layout_states(entry.id, &self.config.layout);
-        self.space.unmap_elem(&entry.window);
-        entry.window.set_activated(false);
-        if let Some(toplevel) = entry.window.toplevel() {
-            toplevel
-                .with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Suspended));
-            toplevel.send_pending_configure();
-        }
-        #[cfg(feature = "xwayland")]
-        if let Some(surface) = entry.window.x11_surface() {
-            let _ = surface.set_suspended(true);
-        }
-        self.windows.push(entry);
-        self.relayout();
-    }
-
-    pub(crate) fn restore_minimized(&mut self) {
-        let Some(name) = self.active_output_name() else {
-            return;
-        };
-        let index = self
-            .focused_window_index()
-            .filter(|&index| {
-                matches!(
-                    self.windows[index].scratchpad,
-                    Some(Scratchpad::Shown { .. })
-                )
-            })
-            .or_else(|| {
-                self.windows.iter().position(|entry| {
-                    entry.output_name.as_ref() == Some(&name)
-                        && matches!(entry.scratchpad, Some(Scratchpad::Shown { .. }))
-                })
-            })
-            .or_else(|| self.windows.iter().position(ClientWindow::minimized));
-        let Some(index) = index else {
-            return;
-        };
-        let tags = self
-            .focused_window_index()
-            .map_or_else(|| self.view(), |index| self.windows[index].tags);
-        self.place_scratchpad(index, &name, tags, false);
-    }
-
-    pub(crate) fn toggle_scratchpad(&mut self) {
-        let Some(name) = self.active_output_name() else {
-            return;
-        };
-        if let Some(index) = self.windows.iter().position(|entry| {
-            entry.output_name.as_ref() == Some(&name)
-                && matches!(entry.scratchpad, Some(Scratchpad::Shown { .. }))
-        }) {
-            self.minimize(index);
-        } else if let Some(index) = self
-            .windows
-            .iter()
-            .rposition(|entry| entry.output_name.as_ref() == Some(&name) && entry.minimized())
-        {
-            self.place_scratchpad(index, &name, self.view(), true);
-        }
-    }
-
-    fn place_scratchpad(&mut self, index: usize, name: &str, tags: TagSet, show: bool) {
-        let geometry = if show {
-            self.space
-                .outputs()
-                .find(|output| output.name() == name)
-                .cloned()
-                .and_then(|output| {
-                    let bounds = self.space.output_geometry(&output)?;
-                    let work = self.layers.arrange(&output, bounds);
-                    let size = (
-                        work.size.w.saturating_mul(8) / 10,
-                        work.size.h.saturating_mul(9) / 10,
-                    );
-                    let location = work.loc
-                        + Point::from(((work.size.w - size.0) / 2, (work.size.h - size.1) / 2));
-                    Some(Rectangle::new(location, size.into()))
-                })
-        } else {
-            None
-        };
-        let entry = &mut self.windows[index];
-        let Some(previous) = entry.scratchpad.take() else {
-            return;
-        };
-        let was_floating = previous.was_floating();
-        entry.floating = show || was_floating;
-        entry.presentation = Presentation::Tiled;
-        entry.output_name = Some(name.to_owned());
-        entry.tags = tags;
-        if show {
-            entry.scratchpad = Some(Scratchpad::Shown { was_floating });
-        }
-        if let Some(mut geometry) = geometry {
-            if let Some(toplevel) = entry.window.toplevel() {
-                geometry.size = requested_size(toplevel, geometry.size);
-            }
-            entry.float_geometry = Some(geometry);
-        }
-        if let Some(toplevel) = entry.window.toplevel() {
-            toplevel
-                .with_pending_state(|pending| pending.states.unset(xdg_toplevel::State::Suspended));
-        }
-        #[cfg(feature = "xwayland")]
-        if let Some(surface) = entry.window.x11_surface() {
-            let _ = surface.set_suspended(false);
-        }
-        let state = self.output_states.state_for_mut(Some(name));
-        state.set_focus(state.view.first(), Some(entry.window.clone()));
-        self.relayout();
     }
 
     fn visible_for(&self, output_name: &str, view: TagSet) -> impl Iterator<Item = &Window> {
@@ -1843,372 +1408,6 @@ impl Desktop {
         self.relayout();
     }
 
-    pub(crate) fn switch_layout(&mut self) {
-        let Some(name) = self.active_output_name() else {
-            return;
-        };
-        let current = self.layout_for(&name, self.view_for(&name).first());
-        let cycle: &[Layout] = if !self.config.layout.circle_layout.is_empty() {
-            &self.config.layout.circle_layout
-        } else {
-            &Layout::SUPPORTED
-        };
-        let next = cycle
-            .iter()
-            .position(|&l| l == current)
-            .map(|idx| cycle[(idx + 1) % cycle.len()])
-            .unwrap_or(cycle[0]);
-        self.set_layout(next);
-    }
-
-    pub(crate) fn zoom(&mut self) {
-        let Some(name) = self.active_output_name() else {
-            return;
-        };
-        let Some(sel_idx) = self.focused_window_index() else {
-            return;
-        };
-        if self.windows[sel_idx].floating {
-            return;
-        }
-        let view = self.view_for(&name);
-        let tiled_indices: Vec<usize> = self
-            .windows
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.mapped
-                    && !entry.minimized()
-                    && !entry.floating
-                    && entry.output_name.as_deref() == Some(name.as_str())
-                    && view.intersects(entry.tags)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if tiled_indices.len() < 2 {
-            return;
-        }
-        let promote_idx = if tiled_indices[0] == sel_idx {
-            tiled_indices[1]
-        } else {
-            sel_idx
-        };
-        let promoted = self.windows.remove(promote_idx);
-        let win = promoted.window.clone();
-        self.windows.insert(0, promoted);
-        self.focus(Some(win));
-        self.relayout();
-    }
-
-    fn directional_neighbor_index(&self, src_idx: usize, direction: Direction) -> Option<usize> {
-        let selected = &self.windows[src_idx];
-        let src_out = selected.output_name.as_deref()?;
-        let allow_cross_mon = self.config.layout.exchange_cross_monitor;
-        self.windows
-            .iter()
-            .enumerate()
-            .filter(|(i, entry)| {
-                if *i == src_idx || !entry.mapped || entry.minimized() || entry.floating {
-                    return false;
-                }
-                let Some(out) = entry.output_name.as_deref() else {
-                    return false;
-                };
-                if !allow_cross_mon && out != src_out {
-                    return false;
-                }
-                self.view_for(out).intersects(entry.tags)
-            })
-            .filter_map(|(i, entry)| {
-                let rank = direction_rank(selected.geometry, entry.geometry, direction)?;
-                Some((rank, i))
-            })
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, i)| i)
-    }
-
-    pub(crate) fn exchange_client(&mut self, direction: Direction) {
-        let Some(src_idx) = self.focused_window_index() else {
-            return;
-        };
-        if self.windows[src_idx].floating {
-            return;
-        }
-        let Some(dst_idx) = self.directional_neighbor_index(src_idx, direction) else {
-            return;
-        };
-        self.swap_client_indices(src_idx, dst_idx);
-    }
-
-    pub(crate) fn exchange_stack_client(&mut self, backwards: bool) {
-        let Some(src_idx) = self.focused_window_index() else {
-            return;
-        };
-        if self.windows[src_idx].floating
-            || self.windows[src_idx].presentation != Presentation::Tiled
-        {
-            return;
-        }
-        let Some(out_name) = self.windows[src_idx].output_name.clone() else {
-            return;
-        };
-        let view = self.view_for(&out_name);
-        let visible_tiled: Vec<usize> = self
-            .windows
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.mapped
-                    && !entry.minimized()
-                    && !entry.floating
-                    && entry.output_name.as_deref() == Some(out_name.as_str())
-                    && view.intersects(entry.tags)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if visible_tiled.len() < 2 {
-            return;
-        }
-        let Some(pos) = visible_tiled.iter().position(|&i| i == src_idx) else {
-            return;
-        };
-        let target_pos = if backwards {
-            (pos + visible_tiled.len() - 1) % visible_tiled.len()
-        } else {
-            (pos + 1) % visible_tiled.len()
-        };
-        self.swap_client_indices(src_idx, visible_tiled[target_pos]);
-    }
-
-    pub(crate) fn move_client(&mut self, direction: Direction) {
-        let Some(src_idx) = self.focused_window_index() else {
-            return;
-        };
-        if self.windows[src_idx].floating {
-            return;
-        }
-        let Some(dst_idx) = self.directional_neighbor_index(src_idx, direction) else {
-            self.send_to_monitor(&MonitorTarget::Direction(direction), false);
-            return;
-        };
-        let same_output = self.windows[src_idx].output_name == self.windows[dst_idx].output_name;
-        if same_output && let Some(out_name) = self.windows[src_idx].output_name.clone() {
-            let tag_idx = self.view_for(&out_name).first();
-            if self.layout_for(&out_name, tag_idx) == Layout::Dwindle {
-                let src_id = self.windows[src_idx].id;
-                let dst_id = self.windows[dst_idx].id;
-                let src_geom = self.windows[src_idx].geometry;
-                let dst_geom = self.windows[dst_idx].geometry;
-                let center = Point::from((
-                    src_geom.loc.x + src_geom.size.w / 2,
-                    src_geom.loc.y + src_geom.size.h / 2,
-                ));
-                let cfg = self.config.layout.clone();
-                if let Some(tree) = &mut self
-                    .output_states
-                    .state_for_mut(Some(&out_name))
-                    .dwindle_trees[tag_idx]
-                    && tree.move_next_to(
-                        src_id,
-                        dst_id,
-                        dst_geom,
-                        center,
-                        cfg.dwindle_split_ratio,
-                        &cfg,
-                    )
-                {
-                    self.relayout();
-                    return;
-                }
-            }
-        }
-        self.swap_client_indices(src_idx, dst_idx);
-    }
-
-    fn swap_client_indices(&mut self, idx1: usize, idx2: usize) {
-        if idx1 == idx2 {
-            return;
-        }
-        let id1 = self.windows[idx1].id;
-        let id2 = self.windows[idx2].id;
-        let out1 = self.windows[idx1].output_name.clone();
-        let out2 = self.windows[idx2].output_name.clone();
-        if out1 == out2
-            && let Some(out_name) = out1.as_deref()
-        {
-            let state = self.output_states.state_for_mut(Some(out_name));
-            let tag_idx = state.view.first();
-            let layout = state.layouts[tag_idx];
-            if scroller_orientation(layout).is_some()
-                && let Some(scroller) = &mut state.scroller_states[tag_idx]
-            {
-                scroller.swap_clients(id1, id2);
-            } else if layout == Layout::Dwindle
-                && let Some(tree) = &mut state.dwindle_trees[tag_idx]
-            {
-                tree.swap_clients(id1, id2);
-            }
-        } else if self.config.layout.exchange_cross_monitor {
-            let tags1 = self.windows[idx1].tags;
-            let tags2 = self.windows[idx2].tags;
-            self.windows[idx1].output_name = out2;
-            self.windows[idx1].tags = tags2;
-            self.windows[idx2].output_name = out1;
-            self.windows[idx2].tags = tags1;
-        } else {
-            return;
-        }
-        self.windows.swap(idx1, idx2);
-        self.relayout();
-    }
-
-    pub(crate) fn center_focused(&mut self) {
-        let Some(index) = self.focused_window_index() else {
-            return;
-        };
-        if self.windows[index].presentation != Presentation::Tiled {
-            return;
-        }
-        let Some(out_name) = self.windows[index].output_name.clone() else {
-            return;
-        };
-        let Some(output) = self
-            .space
-            .outputs()
-            .find(|output| output.name() == out_name)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(bounds) = self.space.output_geometry(&output) else {
-            return;
-        };
-        let work = self.layers.arrange(&output, bounds);
-        if self.windows[index].floating {
-            let geom = self.windows[index]
-                .float_geometry
-                .unwrap_or(self.windows[index].geometry);
-            let centered = Rectangle::new(
-                work.loc
-                    + Point::from((
-                        (work.size.w.saturating_sub(geom.size.w)) / 2,
-                        (work.size.h.saturating_sub(geom.size.h)) / 2,
-                    )),
-                geom.size,
-            );
-            self.windows[index].float_geometry = Some(constrain_floating_location(centered, work));
-            self.relayout();
-            return;
-        }
-        let tag_idx = self.view_for(&out_name).first();
-        let layout = self.layout_for(&out_name, tag_idx);
-        let Some(axis) = scroller_orientation(layout) else {
-            return;
-        };
-        let client_id = self.windows[index].id;
-        let head_id = self
-            .output_states
-            .state_for(Some(&out_name))
-            .scroller_states[tag_idx]
-            .as_ref()
-            .and_then(|st| st.stack_head_id(client_id))
-            .unwrap_or(client_id);
-        if let Some(head) = self.windows.iter_mut().find(|entry| entry.id == head_id) {
-            match axis {
-                ScrollOrientation::Horizontal => {
-                    head.tiled_geometry.loc.x =
-                        work.loc.x + (work.size.w - head.tiled_geometry.size.w) / 2;
-                }
-                ScrollOrientation::Vertical => {
-                    head.tiled_geometry.loc.y =
-                        work.loc.y + (work.size.h - head.tiled_geometry.size.h) / 2;
-                }
-            }
-            self.relayout();
-        }
-    }
-
-    pub(crate) fn focus_by_id(&mut self, id: u64) {
-        let Some((window, out_name, tags)) = self
-            .windows
-            .iter()
-            .find(|entry| entry.id == id && entry.mapped && !entry.minimized())
-            .map(|entry| (entry.window.clone(), entry.output_name.clone(), entry.tags))
-        else {
-            return;
-        };
-        if let Some(out) = out_name {
-            self.output_states.set_active(out.clone());
-            if !self.view_for(&out).intersects(tags) {
-                self.set_view_raw(TagSet::single(tags.first()), false);
-            }
-        }
-        self.focus(Some(window));
-    }
-
-    pub(crate) fn focus_last(&mut self) {
-        let prev_in_tag = {
-            let state = self.active_state();
-            let tag_idx = state.view.first();
-            state.prev_focus_by_tag[tag_idx].clone()
-        };
-        if let Some(win) = prev_in_tag
-            && let Some(id) = self
-                .windows
-                .iter()
-                .find(|entry| entry.window == win && entry.mapped && !entry.minimized())
-                .map(|entry| entry.id)
-        {
-            self.focus_by_id(id);
-            return;
-        }
-        let current = self.focused().cloned();
-        if let Some(id) = self
-            .windows
-            .iter()
-            .find(|entry| {
-                entry.mapped && !entry.minimized() && current.as_ref() != Some(&entry.window)
-            })
-            .map(|entry| entry.id)
-        {
-            self.focus_by_id(id);
-        }
-    }
-
-    pub(crate) fn toggle_all_floating(&mut self) {
-        let Some(name) = self.active_output_name() else {
-            return;
-        };
-        let Some(ref_idx) = self.focused_window_index() else {
-            return;
-        };
-        let should_float = !self.windows[ref_idx].floating;
-        let view = self.view_for(&name);
-        let indices: Vec<usize> = self
-            .windows
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.mapped
-                    && !entry.minimized()
-                    && entry.output_name.as_deref() == Some(name.as_str())
-                    && view.intersects(entry.tags)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for idx in indices {
-            if should_float {
-                if !self.windows[idx].floating {
-                    let _ = self.make_floating(idx, true);
-                }
-            } else if self.windows[idx].floating {
-                self.windows[idx].floating = false;
-                self.windows[idx].scratchpad = None;
-            }
-        }
-        self.relayout();
-    }
-
     pub(crate) fn adjust_gaps(
         &mut self,
         oh_delta: i32,
@@ -2217,10 +1416,10 @@ impl Desktop {
         iv_delta: i32,
     ) {
         let state = self.active_state_mut();
-        state.gaps.0 = (state.gaps.0 + oh_delta).max(0);
-        state.gaps.1 = (state.gaps.1 + ov_delta).max(0);
-        state.gaps.2 = (state.gaps.2 + ih_delta).max(0);
-        state.gaps.3 = (state.gaps.3 + iv_delta).max(0);
+        state.gaps.0 = (state.gaps.0.saturating_add(oh_delta)).clamp(0, 1000);
+        state.gaps.1 = (state.gaps.1.saturating_add(ov_delta)).clamp(0, 1000);
+        state.gaps.2 = (state.gaps.2.saturating_add(ih_delta)).clamp(0, 1000);
+        state.gaps.3 = (state.gaps.3.saturating_add(iv_delta)).clamp(0, 1000);
         self.relayout();
     }
 
@@ -2241,49 +1440,6 @@ impl Desktop {
         state.gaps = defaults;
         state.enable_gaps = true;
         self.relayout();
-    }
-
-    fn reset_all_output_gaps(&mut self) {
-        let defaults = (
-            self.config.layout.gap_outer_horizontal,
-            self.config.layout.gap_outer_vertical,
-            self.config.layout.gap_inner_horizontal,
-            self.config.layout.gap_inner_vertical,
-        );
-        self.output_states.reset_all_gaps(defaults);
-        self.relayout();
-    }
-
-    pub(crate) fn reload_config(
-        &mut self,
-        explicit_path: Option<&std::path::Path>,
-    ) -> Result<(), String> {
-        let path_buf = explicit_path
-            .map(std::path::Path::to_path_buf)
-            .or_else(|| self.config.source_path.clone());
-        let loaded = MangoConfig::load(path_buf.as_deref()).map_err(|e| e.to_string())?;
-        if loaded.errors.has_errors() {
-            return Err(loaded.errors.format_detailed_report());
-        }
-        self.config = loaded;
-        self.reset_all_output_gaps();
-        Ok(())
-    }
-
-    pub(crate) fn set_option(&mut self, key: &str, value: &str) -> Result<(), String> {
-        self.config.apply_runtime_option(key, value)?;
-        if matches!(
-            key,
-            "gap_inner_horizontal"
-                | "gap_inner_vertical"
-                | "gap_outer_horizontal"
-                | "gap_outer_vertical"
-        ) {
-            self.reset_all_output_gaps();
-        } else {
-            self.relayout();
-        }
-        Ok(())
     }
 
     pub(crate) fn spawn_command(&self, command: &str, via_shell: bool) {
