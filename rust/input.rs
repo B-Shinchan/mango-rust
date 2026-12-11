@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
@@ -11,7 +13,72 @@ use smithay::{
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
 };
 
-use crate::{config::binding::BindModifiers, desktop::Desktop, dispatch::DispatchAction};
+use crate::{
+    config::binding::{BindModifiers, KeyBinding},
+    desktop::Desktop,
+    dispatch::DispatchAction,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShortcutRepeatState {
+    pub(crate) code: Keycode,
+    pub(crate) mods: BindModifiers,
+    pub(crate) syms: Vec<Keysym>,
+    pub(crate) next_fire: Instant,
+}
+
+fn repeat_interval(rate: i32) -> Option<Duration> {
+    (rate > 0).then(|| Duration::from_millis(u64::try_from(1000 / rate).unwrap_or(1).max(1)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_key_bindings(
+    bindings: &[KeyBinding],
+    key_mode: &str,
+    code: Keycode,
+    mods: BindModifiers,
+    syms: &[Keysym],
+    is_release: bool,
+    is_repeat: bool,
+    allow_release_trigger: bool,
+) -> (Vec<DispatchAction>, bool) {
+    let mut actions = Vec::new();
+    let mut swallow = false;
+    for binding in bindings {
+        if is_release != binding.flags.release {
+            continue;
+        }
+        if is_release && !allow_release_trigger {
+            continue;
+        }
+        if !binding.matches_mode(key_mode) {
+            continue;
+        }
+        if binding.mods != mods || !binding.key.matches(code, syms) {
+            continue;
+        }
+        if is_repeat && binding.flags.no_repeat {
+            if !is_release && !binding.flags.pass {
+                swallow = true;
+            }
+            break;
+        }
+        if !binding.flags.pass {
+            swallow = true;
+        }
+        let stops_dispatch = matches!(
+            binding.action,
+            DispatchAction::SetKeyMode(_)
+                | DispatchAction::ReloadConfig(_)
+                | DispatchAction::ChangeVt(_)
+        );
+        actions.push(binding.action.clone());
+        if stops_dispatch || !binding.flags.allow_conflict {
+            break;
+        }
+    }
+    (actions, swallow)
+}
 
 #[cfg(test)]
 fn vt_for_key(sym: Keysym, mods: ModifiersState) -> Option<i32> {
@@ -103,6 +170,11 @@ fn clamp_point_to_space(
 
 impl Desktop {
     pub(crate) fn key(&mut self, code: Keycode, state: KeyState, time: u32) {
+        self.key_at(code, state, time, Instant::now());
+    }
+
+    pub(crate) fn key_at(&mut self, code: Keycode, state: KeyState, time: u32, now: Instant) {
+        self.last_input_time = time;
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -115,6 +187,8 @@ impl Desktop {
         }
 
         let mut matched_actions: Vec<DispatchAction> = Vec::new();
+        let mut can_repeat = false;
+        let mut repeat_syms: Vec<Keysym> = Vec::new();
         keyboard.input(
             self,
             code,
@@ -123,46 +197,17 @@ impl Desktop {
             time,
             |desktop, mods, key| {
                 let syms = key.modified_syms();
-                let mut forward_only = true;
-                for binding in &desktop.config.key_bindings {
-                    if state == KeyState::Released && !binding.flags.release {
-                        continue;
-                    }
-                    if state == KeyState::Pressed && binding.flags.release {
-                        continue;
-                    }
-                    if state == KeyState::Released && desktop.last_hold_keycode != Some(code) {
-                        continue;
-                    }
-                    if !binding.matches_mode(&desktop.key_mode) {
-                        continue;
-                    }
-                    if binding.mods != prev_mods || !binding.key.matches(code, &syms) {
-                        continue;
-                    }
-                    if is_repeat && binding.flags.no_repeat {
-                        if state == KeyState::Pressed && !binding.flags.pass {
-                            forward_only = false;
-                        }
-                        break;
-                    }
-                    if !binding.flags.pass {
-                        forward_only = false;
-                        if state == KeyState::Pressed {
-                            desktop.shortcuts.insert(code);
-                        }
-                    }
-                    let stops_dispatch = matches!(
-                        binding.action,
-                        DispatchAction::SetKeyMode(_)
-                            | DispatchAction::ReloadConfig(_)
-                            | DispatchAction::ChangeVt(_)
-                    );
-                    matched_actions.push(binding.action.clone());
-                    if stops_dispatch || !binding.flags.allow_conflict {
-                        break;
-                    }
-                }
+                let (actions, mut swallow) = evaluate_key_bindings(
+                    &desktop.config.key_bindings,
+                    &desktop.key_mode,
+                    code,
+                    prev_mods,
+                    &syms,
+                    state == KeyState::Released,
+                    is_repeat,
+                    desktop.last_hold_keycode == Some(code),
+                );
+                matched_actions = actions;
 
                 if matched_actions.is_empty()
                     && state == KeyState::Pressed
@@ -173,15 +218,30 @@ impl Desktop {
                     return FilterResult::Intercept(());
                 }
 
-                if state == KeyState::Released {
-                    let swallowed_press = desktop.shortcuts.remove(&code);
-                    if !forward_only || swallowed_press {
-                        return FilterResult::Intercept(());
+                if state == KeyState::Pressed && swallow {
+                    desktop.shortcuts.insert(code);
+                    if !is_repeat && !matched_actions.is_empty() {
+                        let (rep_actions, rep_swallow) = evaluate_key_bindings(
+                            &desktop.config.key_bindings,
+                            &desktop.key_mode,
+                            code,
+                            prev_mods,
+                            &syms,
+                            false,
+                            true,
+                            false,
+                        );
+                        can_repeat = rep_swallow && !rep_actions.is_empty();
+                        if can_repeat {
+                            repeat_syms = syms.to_vec();
+                        }
                     }
-                    return FilterResult::Forward;
+                } else if state == KeyState::Released {
+                    let swallowed_press = desktop.shortcuts.remove(&code);
+                    swallow |= swallowed_press;
                 }
 
-                if !forward_only {
+                if swallow {
                     FilterResult::Intercept(())
                 } else {
                     FilterResult::Forward
@@ -191,14 +251,108 @@ impl Desktop {
         if state == KeyState::Released && self.last_hold_keycode == Some(code) {
             self.last_hold_keycode = None;
         }
+        // Any release, unhandled press, passed press, or new press replaces/clears prior repeat
+        // matching upstream `handle_keyboard_key` (`src/input/keyboard.c:809-819`).
+        self.shortcut_repeat = None;
+
         if matched_actions.is_empty() {
             return;
         }
+        let mode_before = self.key_mode.clone();
+        let config_gen_before = self.config_generation;
         for action in matched_actions {
             if let Err(err) = self.execute_dispatch(action, None) {
                 tracing::warn!("keybinding dispatch failed: {err}");
             }
         }
+        if state == KeyState::Pressed
+            && !is_repeat
+            && can_repeat
+            && self.key_mode == mode_before
+            && self.config_generation == config_gen_before
+            && self.last_hold_keycode == Some(code)
+            && self.config.keyboard.repeat_delay > 0
+            && self.config.keyboard.repeat_rate > 0
+        {
+            let delay = Duration::from_millis(self.config.keyboard.repeat_delay as u64);
+            self.shortcut_repeat = Some(ShortcutRepeatState {
+                code,
+                mods: prev_mods,
+                syms: repeat_syms,
+                next_fire: now + delay,
+            });
+        }
+        self.refresh_pointer_focus(time);
+    }
+
+    pub(crate) fn next_shortcut_repeat_timeout(&self, now: Instant) -> Option<Duration> {
+        self.shortcut_repeat
+            .as_ref()
+            .map(|rep| rep.next_fire.saturating_duration_since(now))
+    }
+
+    pub(crate) fn process_shortcut_repeats(&mut self, now: Instant) -> bool {
+        let Some(rep) = self.shortcut_repeat.clone() else {
+            return false;
+        };
+        if now < rep.next_fire {
+            return false;
+        }
+        if !self
+            .seat
+            .get_keyboard()
+            .is_some_and(|kbd| kbd.pressed_keys().contains(&rep.code))
+        {
+            self.shortcut_repeat = None;
+            return false;
+        }
+        if repeat_interval(self.config.keyboard.repeat_rate).is_none() {
+            self.shortcut_repeat = None;
+            return false;
+        }
+        let (actions, swallow) = evaluate_key_bindings(
+            &self.config.key_bindings,
+            &self.key_mode,
+            rep.code,
+            rep.mods,
+            &rep.syms,
+            false,
+            true,
+            false,
+        );
+        if !swallow || actions.is_empty() {
+            self.shortcut_repeat = None;
+            return false;
+        }
+
+        let mode_before = self.key_mode.clone();
+        let config_gen_before = self.config_generation;
+        for action in actions {
+            if let Err(err) = self.execute_dispatch(action, None) {
+                tracing::warn!("shortcut repeat dispatch failed: {err}");
+            }
+        }
+        if self.key_mode == mode_before
+            && self.config_generation == config_gen_before
+            && self.last_hold_keycode == Some(rep.code)
+            && self
+                .seat
+                .get_keyboard()
+                .is_some_and(|kbd| kbd.pressed_keys().contains(&rep.code))
+            && let Some(interval) = repeat_interval(self.config.keyboard.repeat_rate)
+        {
+            self.shortcut_repeat = Some(ShortcutRepeatState {
+                next_fire: now + interval,
+                ..rep
+            });
+        } else {
+            self.shortcut_repeat = None;
+        }
+        self.refresh_pointer_focus(self.last_input_time);
+        true
+    }
+
+    fn refresh_pointer_focus(&mut self, time: u32) {
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
             pointer.motion(
@@ -215,8 +369,9 @@ impl Desktop {
     }
 
     pub(crate) fn release_host_input(&mut self, time: u32) {
-        self.finish_drag(None);
+        self.shortcut_repeat = None;
         self.last_hold_keycode = None;
+        self.finish_drag(None);
         if let Some(keyboard) = self.seat.get_keyboard() {
             for key in keyboard.pressed_keys() {
                 self.key(key, KeyState::Released, time);
@@ -293,6 +448,7 @@ impl Desktop {
                 let location = pointer.current_location();
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = event.time_msec();
+                self.last_input_time = time;
                 if event.state() == ButtonState::Pressed {
                     self.last_hold_keycode = None;
                 }
@@ -323,6 +479,7 @@ impl Desktop {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                self.last_input_time = event.time_msec();
                 self.last_hold_keycode = None;
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
@@ -400,5 +557,97 @@ mod tests {
         let below_first = clamp_point_to_regions((500.0, 1200.0).into(), &regions);
         assert!((below_first.x - 500.0).abs() < 1e-6);
         assert!(below_first.y < 1080.0 && below_first.y > 1079.9);
+    }
+
+    #[test]
+    fn evaluate_key_bindings_matches_multi_keysyms_and_terminates_chains() {
+        use crate::config::binding::{BindFlags, KeyBinding, KeyMatch};
+
+        let alt = BindModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let multi_sym_bindings = vec![KeyBinding {
+            mode: "default".to_owned(),
+            is_common_mode: false,
+            is_default_mode: true,
+            flags: BindFlags {
+                sym: true,
+                ..Default::default()
+            },
+            mods: alt,
+            key: KeyMatch::Sym {
+                keysym: Keysym::new(keysyms::KEY_j),
+                unresolved: false,
+            },
+            action: DispatchAction::MasterCount(1),
+            file: None,
+            line: 1,
+        }];
+        let syms = [
+            Keysym::new(keysyms::KEY_Cyrillic_o),
+            Keysym::new(keysyms::KEY_j),
+        ];
+        for is_repeat in [false, true] {
+            let (actions, swallow) = evaluate_key_bindings(
+                &multi_sym_bindings,
+                "default",
+                Keycode::new(44),
+                alt,
+                &syms,
+                false,
+                is_repeat,
+                false,
+            );
+            assert!(swallow);
+            assert_eq!(actions, vec![DispatchAction::MasterCount(1)]);
+        }
+
+        let make_chain = |terminator: DispatchAction| {
+            let sym = Keysym::new(keysyms::KEY_c);
+            let binding = |action| KeyBinding {
+                mode: "default".to_owned(),
+                is_common_mode: false,
+                is_default_mode: true,
+                flags: BindFlags {
+                    sym: true,
+                    allow_conflict: true,
+                    ..Default::default()
+                },
+                mods: alt,
+                key: KeyMatch::Sym {
+                    keysym: sym,
+                    unresolved: false,
+                },
+                action,
+                file: None,
+                line: 1,
+            };
+            vec![
+                binding(DispatchAction::MasterCount(1)),
+                binding(terminator),
+                binding(DispatchAction::MasterCount(99)),
+            ]
+        };
+
+        for terminator in [
+            DispatchAction::SetKeyMode("resize".to_owned()),
+            DispatchAction::ReloadConfig(None),
+            DispatchAction::ChangeVt(2),
+        ] {
+            let chain = make_chain(terminator.clone());
+            let (actions, swallow) = evaluate_key_bindings(
+                &chain,
+                "default",
+                Keycode::new(54),
+                alt,
+                &[Keysym::new(keysyms::KEY_c)],
+                false,
+                true,
+                false,
+            );
+            assert!(swallow);
+            assert_eq!(actions, vec![DispatchAction::MasterCount(1), terminator]);
+        }
     }
 }
