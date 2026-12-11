@@ -128,7 +128,13 @@ pub(crate) fn run_with_readiness(
     loop {
         // X11 hosts can acknowledge swaps without providing a frame clock.
         // Coalesce client commits into at most one presentation per refresh.
-        let timeout = redraw_pending.then(|| next_frame.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        let frame_timeout = redraw_pending.then(|| next_frame.saturating_duration_since(now));
+        let repeat_timeout = desktop.next_shortcut_repeat_timeout(now);
+        let timeout = match (frame_timeout, repeat_timeout) {
+            (Some(frame), Some(repeat)) => Some(frame.min(repeat)),
+            (frame, repeat) => frame.or(repeat),
+        };
         event_loop.dispatch(timeout, &mut ready)?;
         for stream in ready.clients.drain(..) {
             if let Err(error) = desktop
@@ -162,6 +168,7 @@ pub(crate) fn run_with_readiness(
                 _ => {}
             }
         }
+        redraw_pending |= desktop.process_shortcut_repeats(Instant::now());
         redraw_pending |= ipc.process(&mut ready.ipc, &mut desktop, &handle);
         ipc.publish(&desktop, &handle);
         if desktop.should_quit() {

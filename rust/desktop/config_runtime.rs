@@ -96,9 +96,17 @@ impl Desktop {
                 }
             }
         }
+        let clear_repeat = reset_once_rules
+            || xkb_changed
+            || repeat_changed
+            || updated.key_bindings != self.config.key_bindings;
         self.config = updated;
         if reset_once_rules {
             self.applied_once_window_rules.clear();
+        }
+        if clear_repeat {
+            self.config_generation = self.config_generation.wrapping_add(1);
+            self.shortcut_repeat = None;
         }
         if reset_gaps {
             let settings = &self.config.layout;

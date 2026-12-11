@@ -9,7 +9,11 @@ impl Desktop {
     pub(crate) fn set_key_mode(&mut self, mode: &str) {
         let trimmed = mode.trim();
         if !trimmed.is_empty() {
-            self.key_mode = trimmed.chars().take(27).collect();
+            let next: String = trimmed.chars().take(27).collect();
+            if next != self.key_mode {
+                self.key_mode = next;
+                self.shortcut_repeat = None;
+            }
         }
     }
 

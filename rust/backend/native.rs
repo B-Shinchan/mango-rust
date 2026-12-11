@@ -25,7 +25,7 @@ use smithay::{
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
         },
-        input::InputEvent,
+        input::{InputBackend, InputEvent},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             Color32F, ImportDma,
@@ -687,10 +687,14 @@ impl NativeState {
         match event {
             SessionEvent::PauseSession => {
                 info!("pausing DRM/libinput session");
-                self.paused = true;
                 self.libinput.suspend();
                 let time = self.clock.elapsed().as_millis() as u32;
-                self.desktop.release_host_input(time);
+                pause_native_session(
+                    &mut self.desktop,
+                    &mut self.paused,
+                    &mut self.input_events,
+                    time,
+                );
                 for backend in self.backends.values_mut() {
                     backend.drm_output_manager.pause();
                     for surface in backend.surfaces.values_mut() {
@@ -701,6 +705,7 @@ impl NativeState {
             SessionEvent::ActivateSession => {
                 info!("activating DRM/libinput session");
                 self.paused = false;
+                self.input_events.clear();
                 let nodes: Vec<_> = self.backends.keys().copied().collect();
                 for backend in self.backends.values_mut() {
                     if let Err(err) = backend.drm_output_manager.activate(true) {
@@ -1011,7 +1016,9 @@ pub(crate) fn run_with_readiness(
 
     let mut ipc = ipc::Server::bind(&handle)?;
     handle.insert_source(input_backend, |event, _, state| {
-        state.input_events.push(event);
+        if !state.paused {
+            state.input_events.push(event);
+        }
     })?;
     handle.insert_source(session_notifier, |event, _, state| {
         state.session_events.push(event);
@@ -1094,7 +1101,13 @@ pub(crate) fn run_with_readiness(
 
     while state.running && !state.desktop.should_quit() {
         display.flush_clients()?;
-        event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
+        let repeat_timeout = (!state.paused)
+            .then(|| state.desktop.next_shortcut_repeat_timeout(Instant::now()))
+            .flatten();
+        let dispatch_timeout = Some(repeat_timeout.map_or(Duration::from_millis(16), |d| {
+            d.min(Duration::from_millis(16))
+        }));
+        event_loop.dispatch(dispatch_timeout, &mut state)?;
 
         let mut redraw_all = x11.dispatch(&mut state.desktop);
         let session_events = std::mem::take(&mut state.session_events);
@@ -1125,26 +1138,17 @@ pub(crate) fn run_with_readiness(
             redraw_all = true;
         }
 
-        let input_events = std::mem::take(&mut state.input_events);
-        if !input_events.is_empty() {
-            for event in input_events {
-                match &event {
-                    InputEvent::DeviceAdded { device } => {
-                        debug!("libinput device added: {:?}", device);
-                    }
-                    InputEvent::DeviceRemoved { device } => {
-                        debug!("libinput device removed: {:?}", device);
-                    }
-                    _ => {}
-                }
-                state.desktop.input(event);
-                if let Some(vt) = state.desktop.take_pending_vt()
-                    && let Err(err) = state.session.change_vt(vt)
-                {
-                    warn!("failed switching to VT {vt}: {err}");
-                }
+        let (input_redraw, pending_vts) = process_native_input_and_repeats(
+            &mut state.desktop,
+            state.paused,
+            &mut state.input_events,
+            Instant::now(),
+        );
+        redraw_all |= input_redraw;
+        for vt in pending_vts {
+            if let Err(err) = state.session.change_vt(vt) {
+                warn!("failed switching to VT {vt}: {err}");
             }
-            redraw_all = true;
         }
 
         let mut ipc_events = std::mem::take(&mut state.ipc_events);
@@ -1182,6 +1186,59 @@ pub(crate) fn run_with_readiness(
     state.backends.clear();
 
     Ok(())
+}
+
+fn pause_native_session<I: InputBackend>(
+    desktop: &mut Desktop,
+    paused: &mut bool,
+    input_events: &mut Vec<InputEvent<I>>,
+    time: u32,
+) {
+    *paused = true;
+    input_events.clear();
+    desktop.release_host_input(time);
+}
+
+fn process_native_input_and_repeats<I: InputBackend>(
+    desktop: &mut Desktop,
+    paused: bool,
+    input_events: &mut Vec<InputEvent<I>>,
+    now: Instant,
+) -> (bool, Vec<i32>)
+where
+    I::Device: std::fmt::Debug,
+{
+    let queued = std::mem::take(input_events);
+    if paused {
+        return (false, Vec::new());
+    }
+    let mut redraw = false;
+    let mut pending_vts = Vec::new();
+    if !queued.is_empty() {
+        for event in queued {
+            match &event {
+                InputEvent::DeviceAdded { device } => {
+                    debug!("libinput device added: {:?}", device);
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    debug!("libinput device removed: {:?}", device);
+                }
+                _ => {}
+            }
+            desktop.input(event);
+            if let Some(vt) = desktop.take_pending_vt() {
+                pending_vts.push(vt);
+            }
+        }
+        redraw = true;
+    }
+    if desktop.process_shortcut_repeats(now) {
+        redraw = true;
+        if let Some(vt) = desktop.take_pending_vt() {
+            pending_vts.push(vt);
+        }
+    }
+    (redraw, pending_vts)
 }
 
 #[cfg(test)]
@@ -1304,5 +1361,246 @@ mod tests {
         assert_eq!(&pixels[inner..inner + 4], &[255, 255, 255, 255]);
         let padding = ((CURSOR_SIZE - 1) * CURSOR_SIZE * 4) as usize;
         assert_eq!(&pixels[padding..padding + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn queued_input_cannot_restart_shortcut_repeat_after_drm_session_pause() {
+        use std::{fs, path::PathBuf};
+
+        use smithay::{
+            backend::input::{
+                Device, DeviceCapability, Event as InputEventTrait, KeyState, KeyboardKeyEvent,
+                Keycode, UnusedEvent,
+            },
+            output::{Output, PhysicalProperties, Subpixel},
+            reexports::wayland_server::Display,
+        };
+
+        use crate::tags::TagSet;
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct TestDevice;
+
+        impl Device for TestDevice {
+            fn id(&self) -> String {
+                "test-kbd".to_owned()
+            }
+
+            fn name(&self) -> String {
+                "Test Keyboard".to_owned()
+            }
+
+            fn has_capability(&self, capability: DeviceCapability) -> bool {
+                capability == DeviceCapability::Keyboard
+            }
+
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+
+            fn syspath(&self) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        #[derive(Debug)]
+        struct TestKeyEvent {
+            code: Keycode,
+            state: KeyState,
+            time_usec: u64,
+        }
+
+        struct TestInputBackend;
+
+        impl InputBackend for TestInputBackend {
+            type Device = TestDevice;
+            type KeyboardKeyEvent = TestKeyEvent;
+            type PointerAxisEvent = UnusedEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = UnusedEvent;
+            type GestureSwipeUpdateEvent = UnusedEvent;
+            type GestureSwipeEndEvent = UnusedEvent;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        impl InputEventTrait<TestInputBackend> for TestKeyEvent {
+            fn time(&self) -> u64 {
+                self.time_usec
+            }
+
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+
+        impl KeyboardKeyEvent<TestInputBackend> for TestKeyEvent {
+            fn key_code(&self) -> Keycode {
+                self.code
+            }
+
+            fn state(&self) -> KeyState {
+                self.state
+            }
+
+            fn count(&self) -> u32 {
+                1
+            }
+        }
+
+        const KC_LALT: Keycode = Keycode::new(64);
+        const KC_J: Keycode = Keycode::new(44);
+        const KC_K: Keycode = Keycode::new(45);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("native-pause.conf");
+        fs::write(
+            &cfg_path,
+            "repeat_rate=40\nrepeat_delay=150\nbind=ALT,j,switch_layout\nbind=ALT,k,view,2\n",
+        )
+        .unwrap();
+        let cfg = crate::config::MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+        let display = Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
+        let output = Output::new(
+            "DP-1".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Mango".into(),
+                model: "Test".into(),
+            },
+        );
+        output.create_global::<Desktop>(&desktop.display);
+        desktop.space.map_output(&output, (0, 0));
+        desktop.apply_tag_rules_for_output(&output);
+        let initial_layout = desktop.layout_for("DP-1", 0);
+
+        let t0 = Instant::now();
+        let mut paused = false;
+        let mut queued: Vec<InputEvent<TestInputBackend>> = vec![
+            InputEvent::Keyboard {
+                event: TestKeyEvent {
+                    code: KC_LALT,
+                    state: KeyState::Pressed,
+                    time_usec: 10_000,
+                },
+            },
+            InputEvent::Keyboard {
+                event: TestKeyEvent {
+                    code: KC_J,
+                    state: KeyState::Pressed,
+                    time_usec: 20_000,
+                },
+            },
+        ];
+
+        // While active, Alt+j fires once and arms shortcut repeat.
+        let (redraw, _) = process_native_input_and_repeats(&mut desktop, paused, &mut queued, t0);
+        assert!(redraw);
+        let layout_after_press = desktop.layout_for("DP-1", 0);
+        assert_ne!(layout_after_press, initial_layout);
+        assert!(desktop.next_shortcut_repeat_timeout(t0).is_some());
+
+        // DRM session pause arrives while queued key events are still waiting in the batch.
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_K,
+                state: KeyState::Pressed,
+                time_usec: 30_000,
+            },
+        });
+        pause_native_session(&mut desktop, &mut paused, &mut queued, 35);
+        assert!(paused);
+        assert!(queued.is_empty());
+        assert_eq!(desktop.next_shortcut_repeat_timeout(t0), None);
+        assert_eq!(desktop.view_for("DP-1"), TagSet::single(0));
+
+        // Even if late libinput events were queued while paused, draining must drop them and
+        // never restart repeat or fire the binding.
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_LALT,
+                state: KeyState::Pressed,
+                time_usec: 40_000,
+            },
+        });
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_K,
+                state: KeyState::Pressed,
+                time_usec: 50_000,
+            },
+        });
+        let (paused_redraw, _) = process_native_input_and_repeats(
+            &mut desktop,
+            paused,
+            &mut queued,
+            t0 + Duration::from_millis(200),
+        );
+        assert!(!paused_redraw);
+        assert!(queued.is_empty());
+        assert_eq!(desktop.layout_for("DP-1", 0), layout_after_press);
+        assert_eq!(desktop.view_for("DP-1"), TagSet::single(0));
+        assert_eq!(
+            desktop.next_shortcut_repeat_timeout(t0 + Duration::from_millis(200)),
+            None
+        );
+
+        // Resuming the session without new physical presses must stay idle (no stale replay).
+        paused = false;
+        let (resume_redraw, _) = process_native_input_and_repeats(
+            &mut desktop,
+            paused,
+            &mut queued,
+            t0 + Duration::from_millis(300),
+        );
+        assert!(!resume_redraw);
+        assert_eq!(desktop.layout_for("DP-1", 0), layout_after_press);
+        assert_eq!(desktop.view_for("DP-1"), TagSet::single(0));
+        assert_eq!(
+            desktop.next_shortcut_repeat_timeout(t0 + Duration::from_millis(300)),
+            None
+        );
+
+        // Fresh input after resume works normally again.
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_LALT,
+                state: KeyState::Pressed,
+                time_usec: 310_000,
+            },
+        });
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_K,
+                state: KeyState::Pressed,
+                time_usec: 320_000,
+            },
+        });
+        let (fresh_redraw, _) = process_native_input_and_repeats(
+            &mut desktop,
+            paused,
+            &mut queued,
+            t0 + Duration::from_millis(320),
+        );
+        assert!(fresh_redraw);
+        assert_eq!(desktop.view_for("DP-1"), TagSet::single(1));
     }
 }
