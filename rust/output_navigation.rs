@@ -6,17 +6,28 @@ use smithay::{
 
 use crate::common::types::Direction;
 
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MonitorTarget {
     Cycle { backwards: bool },
     Direction(Direction),
     Match(MonitorSpec),
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct MonitorSpec {
     name: Option<Regex>,
     make: Option<String>,
     model: Option<String>,
     serial: Option<String>,
+}
+
+impl PartialEq for MonitorSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.name.as_ref().map(Regex::as_str) == other.name.as_ref().map(Regex::as_str)
+            && self.make == other.make
+            && self.model == other.model
+            && self.serial == other.serial
+    }
 }
 
 impl MonitorTarget {

@@ -41,7 +41,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$compositor_bin" >"$runtime_dir/compositor.log" 2>&1 &
+printf '%s\n' 'window_rule=title:^Mango X11 smoke test$,is_floating:1' >"$runtime_dir/smoke.conf"
+"$compositor_bin" -c "$runtime_dir/smoke.conf" >"$runtime_dir/compositor.log" 2>&1 &
 compositor_pid=$!
 socket_name=""
 for _ in {1..80}; do
@@ -103,6 +104,14 @@ if command -v xterm >/dev/null 2>&1; then
             sleep 0.1
         done
         [ "$x11_mapped" = yes ]
+        "$mmsg_bin" get all-clients | python3 -c '
+import json
+import sys
+
+clients = json.load(sys.stdin)["clients"]
+assert any(client["is_xwayland"] and client["is_floating"]
+           and client["title"] == "Mango X11 smoke test" for client in clients), clients
+'
         kill "$xterm_pid"
         wait "$xterm_pid" || true
         for _ in {1..40}; do
@@ -166,6 +175,10 @@ def active_tags():
 
 
 assert call("get", "version")["version"]
+assert call("get", "keymode") == {"keymode": "default"}
+assert call("dispatch", "setkeymode,smoke") == {"success": True}
+assert call("get", "keymode") == {"keymode": "smoke"}
+assert call("dispatch", "setkeymode,default") == {"success": True}
 state = call("get", "all-monitors")["monitors"]
 assert len(state) == 1 and state[0]["width"] > 0
 monitor = state[0]["name"]

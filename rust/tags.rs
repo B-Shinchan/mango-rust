@@ -3,7 +3,7 @@ use crate::common::types::{MAX_TAGS, tag_mask};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TagSet(u32);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TagDirection {
     Previous,
     Next,
@@ -17,8 +17,17 @@ impl TagSet {
         Self(1 << index)
     }
 
-    pub(crate) fn first(self) -> usize {
+    pub(crate) const fn first(self) -> usize {
         self.0.trailing_zeros() as usize
+    }
+
+    pub(crate) const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) fn from_bits(bits: u32) -> Option<Self> {
+        let masked = bits & tag_mask(MAX_TAGS as u32);
+        (masked != 0).then_some(Self(masked))
     }
 
     pub(crate) fn intersects(self, other: Self) -> bool {

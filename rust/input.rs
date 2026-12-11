@@ -11,36 +11,26 @@ use smithay::{
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
 };
 
-use crate::{desktop::Desktop, layout::Layout, tags::TagSet};
+use crate::{config::binding::BindModifiers, desktop::Desktop, dispatch::DispatchAction};
 
-enum Shortcut {
-    ShowTag(TagSet),
-    ToggleView(TagSet),
-    Retag(TagSet, bool),
-    FocusNext,
-    Close,
-    Layout(Layout),
+#[cfg(test)]
+fn vt_for_key(sym: Keysym, mods: ModifiersState) -> Option<i32> {
+    let raw = sym.raw();
+    if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
+        return Some((raw - keysyms::KEY_XF86Switch_VT_1 + 1) as i32);
+    }
+    if mods.ctrl
+        && mods.alt
+        && !mods.logo
+        && !mods.shift
+        && (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw)
+    {
+        return Some((raw - keysyms::KEY_F1 + 1) as i32);
+    }
+    None
 }
 
-fn shortcut(key: Keysym, ctrl: bool, shift: bool) -> Option<Shortcut> {
-    let raw = key.raw();
-    if (keysyms::KEY_1..=keysyms::KEY_9).contains(&raw) {
-        let tag = TagSet::single((raw - keysyms::KEY_1) as usize);
-        return Some(match (ctrl, shift) {
-            (ctrl, true) => Shortcut::Retag(tag, ctrl),
-            (true, false) => Shortcut::ToggleView(tag),
-            (false, false) => Shortcut::ShowTag(tag),
-        });
-    }
-    match (raw, ctrl, shift) {
-        (keysyms::KEY_j, false, false) => Some(Shortcut::FocusNext),
-        (keysyms::KEY_q, false, true) => Some(Shortcut::Close),
-        (keysyms::KEY_t, false, false) => Some(Shortcut::Layout(Layout::Tile)),
-        (keysyms::KEY_m, false, false) => Some(Shortcut::Layout(Layout::Monocle)),
-        _ => None,
-    }
-}
-
+#[cfg(not(test))]
 fn vt_for_key(sym: Keysym, mods: ModifiersState) -> Option<i32> {
     let raw = sym.raw();
     if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
@@ -112,48 +102,102 @@ fn clamp_point_to_space(
 }
 
 impl Desktop {
-    fn key(&mut self, code: Keycode, state: KeyState, time: u32) {
+    pub(crate) fn key(&mut self, code: Keycode, state: KeyState, time: u32) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let action = keyboard.input(
+        // Sample pre-key modifiers and repeat state before Smithay updates internal XKB state,
+        // matching wlroots `handle_keyboard_key` ordering (`src/input/keyboard.c:728`).
+        let prev_mods = BindModifiers::from_smithay(keyboard.modifier_state());
+        let is_repeat = state == KeyState::Pressed && keyboard.pressed_keys().contains(&code);
+        if state == KeyState::Pressed && !is_repeat {
+            self.last_hold_keycode = Some(code);
+        }
+
+        let mut matched_actions: Vec<DispatchAction> = Vec::new();
+        keyboard.input(
             self,
             code,
             state,
             SERIAL_COUNTER.next_serial(),
             time,
             |desktop, mods, key| {
-                if state == KeyState::Released && desktop.shortcuts.remove(&code) {
-                    return FilterResult::Intercept(None);
+                let syms = key.modified_syms();
+                let mut forward_only = true;
+                for binding in &desktop.config.key_bindings {
+                    if state == KeyState::Released && !binding.flags.release {
+                        continue;
+                    }
+                    if state == KeyState::Pressed && binding.flags.release {
+                        continue;
+                    }
+                    if state == KeyState::Released && desktop.last_hold_keycode != Some(code) {
+                        continue;
+                    }
+                    if !binding.matches_mode(&desktop.key_mode) {
+                        continue;
+                    }
+                    if binding.mods != prev_mods || !binding.key.matches(code, &syms) {
+                        continue;
+                    }
+                    if is_repeat && binding.flags.no_repeat {
+                        if state == KeyState::Pressed && !binding.flags.pass {
+                            forward_only = false;
+                        }
+                        break;
+                    }
+                    if !binding.flags.pass {
+                        forward_only = false;
+                        if state == KeyState::Pressed {
+                            desktop.shortcuts.insert(code);
+                        }
+                    }
+                    let stops_dispatch = matches!(
+                        binding.action,
+                        DispatchAction::SetKeyMode(_)
+                            | DispatchAction::ReloadConfig(_)
+                            | DispatchAction::ChangeVt(_)
+                    );
+                    matched_actions.push(binding.action.clone());
+                    if stops_dispatch || !binding.flags.allow_conflict {
+                        break;
+                    }
                 }
-                if state == KeyState::Pressed
+
+                if matched_actions.is_empty()
+                    && state == KeyState::Pressed
                     && let Some(vt) = vt_for_key(key.modified_sym(), *mods)
                 {
-                    desktop.pending_vt = Some(vt);
                     desktop.shortcuts.insert(code);
-                    return FilterResult::Intercept(None);
+                    matched_actions.push(DispatchAction::ChangeVt(vt));
+                    return FilterResult::Intercept(());
                 }
-                if state == KeyState::Pressed
-                    && mods.alt
-                    && !mods.logo
-                    && let Some(action) = key
-                        .raw_latin_sym_or_raw_current_sym()
-                        .and_then(|sym| shortcut(sym, mods.ctrl, mods.shift))
-                {
-                    desktop.shortcuts.insert(code);
-                    return FilterResult::Intercept(Some(action));
+
+                if state == KeyState::Released {
+                    let swallowed_press = desktop.shortcuts.remove(&code);
+                    if !forward_only || swallowed_press {
+                        return FilterResult::Intercept(());
+                    }
+                    return FilterResult::Forward;
                 }
-                FilterResult::Forward
+
+                if !forward_only {
+                    FilterResult::Intercept(())
+                } else {
+                    FilterResult::Forward
+                }
             },
         );
-        match action.flatten() {
-            Some(Shortcut::ShowTag(tag)) => self.set_view(tag),
-            Some(Shortcut::ToggleView(tag)) => self.toggle_view(tag),
-            Some(Shortcut::Retag(tag, toggle)) => self.retag_focused(tag, toggle),
-            Some(Shortcut::FocusNext) => self.cycle_focus(false),
-            Some(Shortcut::Close) => self.close_focused(),
-            Some(Shortcut::Layout(layout)) => self.set_layout(layout),
-            None => return,
+        if state == KeyState::Released && self.last_hold_keycode == Some(code) {
+            self.last_hold_keycode = None;
+        }
+        if matched_actions.is_empty() {
+            return;
+        }
+        for action in matched_actions {
+            if let Err(err) = self.execute_dispatch(action, None) {
+                tracing::warn!("keybinding dispatch failed: {err}");
+            }
         }
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
@@ -172,6 +216,7 @@ impl Desktop {
 
     pub(crate) fn release_host_input(&mut self, time: u32) {
         self.finish_drag(None);
+        self.last_hold_keycode = None;
         if let Some(keyboard) = self.seat.get_keyboard() {
             for key in keyboard.pressed_keys() {
                 self.key(key, KeyState::Released, time);
@@ -248,6 +293,9 @@ impl Desktop {
                 let location = pointer.current_location();
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = event.time_msec();
+                if event.state() == ButtonState::Pressed {
+                    self.last_hold_keycode = None;
+                }
                 if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
                     self.focus_under_pointer(location);
                     pointer.motion(
@@ -275,6 +323,7 @@ impl Desktop {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                self.last_hold_keycode = None;
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };

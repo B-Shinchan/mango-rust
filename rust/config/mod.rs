@@ -1,5 +1,6 @@
 //! Mango configuration loading, option schema, validation, and runtime layout resolution.
 
+pub mod binding;
 pub mod error_store;
 pub mod load;
 pub mod preset;
@@ -14,7 +15,8 @@ use std::{
 
 use fancy_regex::Regex;
 
-use crate::layout::Layout;
+use crate::{layout::Layout, tags::TagSet};
+use binding::{KeyBinding, KeyboardConfig, default_vt_bindings};
 use error_store::ConfigErrorStore;
 use load::ConfigLoadError;
 use variable_expand::ConfigVarTable;
@@ -165,13 +167,75 @@ pub struct UnappliedOption {
     pub count: usize,
 }
 
+/// Per-client window rule (`window_rule` or `window_rule_once`, `option_defs.c:1553`).
+#[derive(Clone, Debug)]
+pub struct WindowRuleConfig {
+    pub once: bool,
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub is_floating: Option<bool>,
+    pub is_open_silent: Option<bool>,
+    pub is_tag_silent: Option<bool>,
+    pub tags_mask: Option<u32>,
+    pub(crate) app_id_regex: Option<Regex>,
+    pub(crate) title_regex: Option<Regex>,
+}
+
+impl PartialEq for WindowRuleConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.once == other.once
+            && self.app_id == other.app_id
+            && self.title == other.title
+            && self.is_floating == other.is_floating
+            && self.is_open_silent == other.is_open_silent
+            && self.is_tag_silent == other.is_tag_silent
+            && self.tags_mask == other.tags_mask
+    }
+}
+
+impl WindowRuleConfig {
+    /// Returns whether this rule matches a client's `(app_id, title)` (`client.c:1075`).
+    #[must_use]
+    pub fn matches(&self, app_id: Option<&str>, title: Option<&str>) -> bool {
+        if self.app_id_regex.is_none() && self.title_regex.is_none() {
+            return false;
+        }
+        let effective_app_id = app_id.filter(|s| !s.is_empty()).unwrap_or("broken");
+        let effective_title = title.filter(|s| !s.is_empty()).unwrap_or("broken");
+        if let Some(re) = &self.app_id_regex
+            && !re.is_match(effective_app_id).unwrap_or(false)
+        {
+            return false;
+        }
+        if let Some(re) = &self.title_regex
+            && !re.is_match(effective_title).unwrap_or(false)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns the rule's target [`TagSet`] constrained to `tag_count`.
+    pub(crate) fn resolved_tags(&self, tag_count: usize) -> Option<TagSet> {
+        self.tags_mask
+            .and_then(TagSet::from_bits)
+            .map(|tags| tags.restrict(tag_count))
+    }
+}
+
 /// Complete loaded configuration snapshot for compositor startup and `-p` validation.
 #[derive(Clone, Debug)]
 pub struct MangoConfig {
     pub source_path: Option<PathBuf>,
     pub loaded_files: Vec<PathBuf>,
     pub layout: LayoutConfig,
+    pub keyboard: KeyboardConfig,
+    pub(crate) key_bindings: Vec<KeyBinding>,
+    pub env: Vec<(String, String)>,
+    pub exec: Vec<String>,
+    pub exec_once: Vec<String>,
     pub tag_rules: Vec<TagRuleConfig>,
+    pub window_rules: Vec<WindowRuleConfig>,
     pub vars: ConfigVarTable,
     pub errors: ConfigErrorStore,
     pub unapplied_options: Vec<UnappliedOption>,
@@ -183,7 +247,13 @@ impl Default for MangoConfig {
             source_path: None,
             loaded_files: Vec::new(),
             layout: LayoutConfig::default(),
+            keyboard: KeyboardConfig::default(),
+            key_bindings: default_vt_bindings(),
+            env: Vec::new(),
+            exec: Vec::new(),
+            exec_once: Vec::new(),
             tag_rules: Vec::new(),
+            window_rules: Vec::new(),
             vars: ConfigVarTable::new(),
             errors: ConfigErrorStore::new(),
             unapplied_options: Vec::new(),
@@ -221,7 +291,10 @@ impl MangoConfig {
         }
         let mut errors = ConfigErrorStore::new();
         let _ = schema::parse_and_apply_global(
-            &mut self.layout,
+            schema::AppliedTargets {
+                layout: &mut self.layout,
+                keyboard: &mut self.keyboard,
+            },
             spec,
             value,
             "<setoption>",

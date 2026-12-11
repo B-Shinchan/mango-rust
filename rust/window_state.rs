@@ -82,7 +82,7 @@ impl Presentation {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AxisChange {
     Relative(i32),
     Absolute(i32),

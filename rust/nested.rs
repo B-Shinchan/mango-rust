@@ -105,8 +105,15 @@ pub(crate) fn run_with_readiness(
         ipc.path().to_path_buf(),
         x11.display().map(OsString::from),
     );
+    desktop.run_startup_commands();
     crate::backend::notify_readiness_fd(readiness_fd);
-    crate::backend::spawn_client(command, &socket_name, ipc.path(), x11.display())?;
+    crate::backend::spawn_client(
+        command,
+        &socket_name,
+        ipc.path(),
+        x11.display(),
+        &desktop.config.env,
+    )?;
     println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     println!("MANGO_INSTANCE_SIGNATURE={}", ipc.path().display());
     if let Some(display) = x11.display() {

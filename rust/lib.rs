@@ -5,6 +5,7 @@ pub mod cli;
 pub mod common;
 pub mod config;
 pub mod desktop;
+pub(crate) mod dispatch;
 pub mod input;
 pub mod ipc;
 mod keyboard_focus;

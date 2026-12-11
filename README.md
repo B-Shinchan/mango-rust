@@ -4,7 +4,7 @@ Mango Rust is an early port of the [Mango Wayland compositor](https://mangowm.gi
 
 The compositor supports native Wayland application windows, keyboard and pointer input, per-output state isolation, up to 31 numbered tags (nine by default), and all fourteen per-tag layouts (`tile`, `scroller`, `grid`, `monocle`, `deck`, `center_tile`, `right_tile`, `vertical_scroller`, `vertical_tile`, `vertical_grid`, `vertical_deck`, `dwindle`, `fair`, and `vertical_fair`). It also loads `.conf` and `.toml` configuration files (`-c FILE`, `-p` validation, `XDG_CONFIG_HOME`, `HOME`, `/etc/mango`) for layout/gap/`scroller_*`/`dwindle_*`/`tag_rule` settings.
 
-These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, per-(output, tag) persistent `dwindle` split trees, and per-(output, tag) `scroller` / `vertical_scroller` strip and stack state. Floating, fullscreen, and maximize are available. Tab bars, configurable bindings, and visual effects are still in progress. A view and a window can each span multiple tags; a combined view uses the active tag's layout.
+These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, per-(output, tag) persistent `dwindle` split trees, and per-(output, tag) `scroller` / `vertical_scroller` strip and stack state. Floating, fullscreen, and maximize are available. Config files can define keyboard bindings, key modes, and window rules for app ID, title, floating state, and tag assignment. Tab bars, non-keyboard bindings, and visual effects are still in progress. A view and a window can each span multiple tags. A combined view uses the active tag's layout.
 
 ## Build and try it
 
@@ -13,23 +13,18 @@ Install Rust 1.90 or newer, a C linker, `pkg-config`, and the development packag
 ```sh
 nix develop
 cargo build --locked
-cargo run --locked -- -- foot
+cargo run --locked -- -c assets/config.conf -- foot
 ```
 
 Replace `foot` with an installed native Wayland application. Omit `-- foot` to start with an empty desktop. The program prints the nested `WAYLAND_DISPLAY` socket name, which you can set for additional clients started from another terminal. For example, if it prints `WAYLAND_DISPLAY=wayland-2`, run `WAYLAND_DISPLAY=wayland-2 foot`.
 
 With the default `xwayland` feature and the `Xwayland` executable installed, Mango also prints the display for X11 applications. Start an installed X11 application with `mango -- xterm`, or set `DISPLAY` to the value Mango prints when launching it from another terminal.
 
-| Shortcut | Action |
+| Shortcut in `assets/config.conf` | Action |
 | --- | --- |
-| Alt + 1–9 | Show a tag |
-| Alt + Shift + 1–9 | Move the focused window to a tag and follow it |
-| Alt + Ctrl + 1–9 | Add or remove a tag from the current view |
-| Alt + Ctrl + Shift + 1–9 | Add or remove a tag from the focused window |
-| Alt + J | Focus the next window |
-| Alt + T | Use the master-stack layout |
-| Alt + M | Use the monocle layout |
-| Alt + Shift + Q | Close the focused window |
+| Ctrl + 1–9 | Show a tag |
+| Alt + Q | Close the focused window |
+| Super + M | Quit Mango |
 
 Run `cargo test --locked` to check layout geometry and tag selection. GitHub Actions also runs Clippy and starts a native Wayland client in the nested compositor using Xvfb and Mesa software rendering.
 

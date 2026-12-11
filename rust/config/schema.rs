@@ -1,15 +1,25 @@
 //! Schema, classification, and validation for Mango `0.19.13` configuration options.
 
+mod window_rules;
+
+pub(crate) use window_rules::parse_window_rule_pairs;
+
 use crate::{
     common::types::MAX_TAGS,
     common::util::{parse_bool_int, parse_color},
     config::{
         LayoutConfig, TagRuleConfig,
+        binding::KeyboardConfig,
         error_store::ConfigErrorStore,
         preset::{AnimationEasing, LayoutDescriptor},
     },
     layout::Layout,
 };
+
+pub(crate) struct AppliedTargets<'a> {
+    pub(crate) layout: &'a mut LayoutConfig,
+    pub(crate) keyboard: &'a mut KeyboardConfig,
+}
 
 /// Whether a recognized configuration option is already applied at runtime or still deferred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,15 +59,13 @@ const DEFER_WM: OptionHandling =
 const DEFER_RENDER: OptionHandling =
     OptionHandling::Deferred("borders, blur, shadows, opacity, and bar rendering are pending");
 const DEFER_INPUT: OptionHandling =
-    OptionHandling::Deferred("runtime XKB/cursor/libinput device configuration is pending");
+    OptionHandling::Deferred("runtime cursor/libinput device configuration is pending");
 const DEFER_OUTPUT: OptionHandling =
     OptionHandling::Deferred("HDR/VRR/tearing/DPMS output options are pending");
 const DEFER_OVERVIEW: OptionHandling =
     OptionHandling::Deferred("overview and workspace overview UI are not implemented yet");
-const DEFER_BINDINGS: OptionHandling =
-    OptionHandling::Deferred("configurable key/mouse/axis/gesture/switch bindings are pending");
 const DEFER_EXEC: OptionHandling =
-    OptionHandling::Deferred("config exec/exec_once/env/reload runtime wiring is pending");
+    OptionHandling::Deferred("auto_reload_config file watcher is pending");
 
 macro_rules! opt {
     ($name:expr, $handling:expr) => {
@@ -632,11 +640,11 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("title_message_bar_decorate_padding_x", DEFER_RENDER),
     opt!("title_message_bar_decorate_padding_y", DEFER_RENDER),
     // Input, keyboard, pointer, gestures, idle inhibit
-    opt!("xkb_rules_rules", DEFER_INPUT),
-    opt!("xkb_rules_model", DEFER_INPUT),
+    opt!("xkb_rules_rules", OptionHandling::Applied),
+    opt!("xkb_rules_model", OptionHandling::Applied),
     opt!("xkb_rules_layout", OptionHandling::Applied),
-    opt!("xkb_rules_variant", DEFER_INPUT),
-    opt!("xkb_rules_options", DEFER_INPUT),
+    opt!("xkb_rules_variant", OptionHandling::Applied),
+    opt!("xkb_rules_options", OptionHandling::Applied),
     opt!("swipe_min_threshold", DEFER_INPUT),
     opt!("gesture_live", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!("gesture_swipe_distance", DEFER_INPUT),
@@ -660,8 +668,8 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         DEFER_WM,
         GlobalValueKind::BoolInt
     ),
-    opt!("repeat_rate", DEFER_INPUT),
-    opt!("repeat_delay", DEFER_INPUT),
+    opt!("repeat_rate", OptionHandling::Applied),
+    opt!("repeat_delay", OptionHandling::Applied),
     opt!("disable_trackpad", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!("touch_enable", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!(
@@ -722,10 +730,10 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("axis_scroll_factor", DEFER_INPUT),
     opt!("trackpad_scroll_factor", DEFER_INPUT),
     // Conf directive / environment / exec keys
-    opt!("key_mode", DEFER_BINDINGS),
-    opt!("env", DEFER_EXEC),
-    opt!("exec", DEFER_EXEC),
-    opt!("exec_once", DEFER_EXEC),
+    opt!("key_mode", OptionHandling::LoaderDirective),
+    opt!("env", OptionHandling::LoaderDirective),
+    opt!("exec", OptionHandling::LoaderDirective),
+    opt!("exec_once", OptionHandling::LoaderDirective),
 ];
 
 pub(crate) fn lookup_global_option(key: &str) -> Option<&'static GlobalOptionSpec> {
@@ -742,23 +750,16 @@ pub(crate) fn is_bind_conf_key(key: &str) -> bool {
     suffix.is_some_and(is_valid_bind_flag_suffix)
 }
 
-fn is_valid_bind_flag_suffix(mut flags: &str) -> bool {
-    while !flags.is_empty() {
-        if let Some(rest) = flags.strip_prefix("sym") {
-            flags = rest;
-        } else if let Some(rest) = flags.strip_prefix(['l', 'r', 'p', 'c', 'n']) {
-            flags = rest;
-        } else {
-            return false;
-        }
-    }
-    true
+fn is_valid_bind_flag_suffix(flags: &str) -> bool {
+    flags
+        .chars()
+        .all(|ch| matches!(ch, 's' | 'l' | 'r' | 'p' | 'c' | 'n'))
 }
 
 pub(crate) fn rule_defer_reason(rule_type: &str) -> Option<&'static str> {
     match rule_type {
-        "window_rule" | "window_rule_once" | "layer_rule" | "monitor_rule" | "device_rule" => {
-            Some("rule matching beyond tag_rule is not implemented yet")
+        "layer_rule" | "monitor_rule" | "device_rule" => {
+            Some("rule matching beyond tag_rule and window_rule is not implemented yet")
         }
         _ => None,
     }
@@ -772,7 +773,7 @@ pub(crate) fn comma_list_allows_toml_array(key: &str) -> bool {
 }
 
 pub(crate) fn parse_and_apply_global(
-    layout: &mut LayoutConfig,
+    targets: AppliedTargets<'_>,
     spec: &GlobalOptionSpec,
     value: &str,
     file: &str,
@@ -782,7 +783,26 @@ pub(crate) fn parse_and_apply_global(
 ) -> Option<&'static str> {
     match spec.handling {
         OptionHandling::Applied => {
-            apply_layout_option(layout, spec.name, value, file, line, raw_line, errors);
+            if !apply_keyboard_option(
+                targets.keyboard,
+                targets.layout,
+                spec.name,
+                value,
+                file,
+                line,
+                raw_line,
+                errors,
+            ) {
+                apply_layout_option(
+                    targets.layout,
+                    spec.name,
+                    value,
+                    file,
+                    line,
+                    raw_line,
+                    errors,
+                );
+            }
             None
         }
         OptionHandling::LoaderDirective => None,
@@ -791,6 +811,48 @@ pub(crate) fn parse_and_apply_global(
             Some(reason)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_keyboard_option(
+    keyboard: &mut KeyboardConfig,
+    layout: &mut LayoutConfig,
+    key: &str,
+    value: &str,
+    file: &str,
+    line: usize,
+    raw_line: &str,
+    errors: &mut ConfigErrorStore,
+) -> bool {
+    let trimmed = value.trim();
+    match key {
+        "xkb_rules_rules" => keyboard.rules = trimmed.to_owned(),
+        "xkb_rules_model" => keyboard.model = trimmed.to_owned(),
+        "xkb_rules_layout" => {
+            layout.xkb_rules_layout = trimmed.to_owned();
+            keyboard.layout = trimmed.to_owned();
+        }
+        "xkb_rules_variant" => keyboard.variant = trimmed.to_owned(),
+        "xkb_rules_options" => {
+            keyboard.options = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        "repeat_rate" => {
+            if let Some(rate) =
+                parse_ranged_i32(key, trimmed, 1, 1000, file, line, raw_line, errors)
+            {
+                keyboard.repeat_rate = rate;
+            }
+        }
+        "repeat_delay" => {
+            if let Some(delay) =
+                parse_ranged_i32(key, trimmed, 1, 20000, file, line, raw_line, errors)
+            {
+                keyboard.repeat_delay = delay;
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn apply_layout_option(
@@ -1023,9 +1085,6 @@ fn apply_layout_option(
                 layout.focus_cross_tag = v;
             }
         }
-        "xkb_rules_layout" => {
-            layout.xkb_rules_layout = trimmed.to_owned();
-        }
         "circle_layout" => {
             let mut list = Vec::new();
             let mut valid = true;
@@ -1219,7 +1278,7 @@ fn parse_strict_bool(
     None
 }
 
-pub(crate) struct TagRuleField<'a> {
+pub(crate) struct RuleField<'a> {
     pub(crate) key: &'a str,
     pub(crate) value: &'a str,
     pub(crate) line: usize,
@@ -1234,7 +1293,7 @@ pub(crate) struct DeferredNote {
 
 /// Validates and parses key-value pairs for a `tag_rule` (from `.conf` or `[[rule.tag_rule]]`).
 pub(crate) fn parse_tag_rule_pairs(
-    fields: &[TagRuleField<'_>],
+    fields: &[RuleField<'_>],
     file: &str,
     errors: &mut ConfigErrorStore,
 ) -> Option<(TagRuleConfig, Vec<DeferredNote>)> {

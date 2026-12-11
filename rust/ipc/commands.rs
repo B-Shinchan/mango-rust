@@ -1,21 +1,18 @@
-use std::path::Path;
-
 use serde_json::{Value, json};
-use smithay::{
-    output::Output,
-    reexports::wayland_server::Resource,
-    utils::Transform,
-    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
-};
+use smithay::{output::Output, reexports::wayland_server::Resource, utils::Transform};
 
 use crate::{
-    common::types::{Direction, MAX_TAGS},
-    desktop::{ClientWindow, Desktop},
-    layout::{Layout, dwindle::SplitDirectionMode, scroll::StackDirection},
-    output_navigation::{MonitorTarget, cardinal_direction},
-    tags::{TagDirection, TagSet},
-    window_state::{AxisChange, Presentation},
+    desktop::{ClientWindow, Desktop, window_identifiers},
+    dispatch::DispatchAction,
+    layout::Layout,
+    tags::TagSet,
+    window_state::Presentation,
 };
+
+#[cfg(test)]
+use crate::common::types::{Direction, MAX_TAGS};
+
+pub(super) type Action = DispatchAction;
 
 pub(super) enum Request {
     Get(Query),
@@ -42,164 +39,11 @@ pub(super) enum Query {
     Focused,
 }
 
-pub(super) enum Action {
-    View(TagSet, bool),
-    ComboView(TagSet),
-    ViewAdjacent(TagDirection, bool),
-    ViewInsert(bool),
-    Retag(TagSet, bool),
-    RetagSilent(TagSet),
-    TagAdjacent(TagDirection),
-    ViewCrossMonitor(TagSet, MonitorTarget),
-    TagCrossMonitor(TagSet, MonitorTarget),
-    Layout(Layout),
-    SwitchLayout,
-    Zoom,
-    ExchangeClient(Direction),
-    ExchangeStackClient(bool),
-    MoveClient(Direction),
-    CenterWin,
-    FocusId(u64),
-    FocusLast,
-    FocusStack(bool),
-    ResizeWin(AxisChange, AxisChange),
-    MoveWin(AxisChange, AxisChange),
-    ToggleFloating,
-    ToggleAllFloating,
-    Minimize,
-    RestoreMinimized,
-    ToggleScratchpad,
-    FocusDirection(Direction),
-    FocusMonitor(MonitorTarget),
-    SendToMonitor(MonitorTarget, bool),
-    MasterFactor(f32),
-    MasterCount(i32),
-    SetProportion(f32),
-    SwitchProportionPreset,
-    ScrollerStack(StackDirection),
-    DwindleSplitDir(SplitDirectionMode),
-    DwindleToggleCurrentSplit,
-    Close,
-    SmartClose,
-    TogglePresentation(Presentation),
-    AdjustGaps(i32, i32, i32, i32),
-    ToggleGaps,
-    ResetGaps,
-    ReloadConfig(Option<String>),
-    SetOption(String, String),
-    Spawn(String, bool),
-    SpawnOnEmpty(String, TagSet),
-    Quit,
-}
-
-fn split_trailing_client_target(rest: &str) -> Result<(&str, Option<u64>), &'static str> {
-    let trimmed = rest.trim();
-    if let Some((before, suffix)) = trimmed.rsplit_once(|c: char| c.is_ascii_whitespace())
-        && let Some(id_str) = suffix.trim().strip_prefix("client,")
-    {
-        let id = id_str
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| "invalid client id")?;
-        return Ok((before.trim(), Some(id)));
-    }
-    Ok((trimmed, None))
-}
-
-fn parse_tags_arg(s: &str) -> Result<TagSet, &'static str> {
-    if s.trim() == "0" {
-        Ok(TagSet::all(MAX_TAGS))
-    } else {
-        TagSet::parse(s).ok_or("invalid tags")
-    }
-}
-
-fn check_tag_range(tags: TagSet, tag_count: usize) -> bool {
-    tags == TagSet::all(MAX_TAGS) || tags.within(tag_count)
-}
-
 impl Request {
     pub(super) fn parse(line: &str) -> Result<Self, &'static str> {
         if let Some(raw_dispatch) = line.strip_prefix("dispatch ") {
-            let (body, mut target_client) = split_trailing_client_target(raw_dispatch)?;
-            if let Some((verb, arguments)) = body.split_once(',') {
-                let verb = verb.trim();
-                match verb {
-                    "spawn" | "spawn_shell" => {
-                        let cmd = arguments.trim();
-                        if cmd.is_empty() {
-                            return Err("unknown function");
-                        }
-                        return Ok(Self::Dispatch(
-                            Action::Spawn(cmd.to_owned(), verb == "spawn_shell"),
-                            target_client,
-                        ));
-                    }
-                    "spawn_on_empty" => {
-                        let (cmd, tags_str) =
-                            arguments.rsplit_once(',').ok_or("unknown function")?;
-                        let cmd = cmd.trim();
-                        if cmd.is_empty() {
-                            return Err("unknown function");
-                        }
-                        let tags = parse_tags_arg(tags_str.trim())?;
-                        return Ok(Self::Dispatch(
-                            Action::SpawnOnEmpty(cmd.to_owned(), tags),
-                            target_client,
-                        ));
-                    }
-                    "setoption" => {
-                        let (key, value) = arguments.split_once(',').ok_or("unknown function")?;
-                        return Ok(Self::Dispatch(
-                            Action::SetOption(key.trim().to_owned(), value.trim().to_owned()),
-                            target_client,
-                        ));
-                    }
-                    "load_config_file" => {
-                        let path = arguments.trim();
-                        if path.is_empty() {
-                            return Err("unknown function");
-                        }
-                        return Ok(Self::Dispatch(
-                            Action::ReloadConfig(Some(path.to_owned())),
-                            target_client,
-                        ));
-                    }
-                    "focusmon" | "tagmon" | "viewcrossmon" | "tagcrossmon" => {
-                        let mut fields = vec![verb];
-                        fields.extend(
-                            arguments
-                                .split(',')
-                                .map(str::trim)
-                                .filter(|field| !field.is_empty()),
-                        );
-                        if target_client.is_none()
-                            && let [rest @ .., "client", id_str] = fields.as_slice()
-                        {
-                            target_client =
-                                Some(id_str.parse::<u64>().map_err(|_| "invalid client id")?);
-                            return Action::parse(rest)
-                                .map(|action| Self::Dispatch(action, target_client));
-                        }
-                        return Action::parse(&fields)
-                            .map(|action| Self::Dispatch(action, target_client));
-                    }
-                    _ => {}
-                }
-            }
-            let tokens: Vec<_> = body
-                .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
-                .filter(|token| !token.is_empty())
-                .collect();
-            let slice = if target_client.is_none()
-                && let [rest @ .., "client", id_str] = tokens.as_slice()
-            {
-                target_client = Some(id_str.parse::<u64>().map_err(|_| "invalid client id")?);
-                rest
-            } else {
-                tokens.as_slice()
-            };
-            return Action::parse(slice).map(|action| Self::Dispatch(action, target_client));
+            return DispatchAction::parse_ipc_dispatch(raw_dispatch)
+                .map(|(action, target_client)| Self::Dispatch(action, target_client));
         }
 
         let tokens: Vec<_> = line
@@ -260,7 +104,7 @@ impl Query {
     pub(super) fn read(&self, desktop: &Desktop) -> Value {
         match self {
             Self::Version => json!({ "version": env!("CARGO_PKG_VERSION") }),
-            Self::Keymode => json!({ "keymode": "default" }),
+            Self::Keymode => json!({ "keymode": desktop.key_mode }),
             Self::KeyboardLayout => json!({ "layout": desktop.keyboard_layout_abbr() }),
             Self::LastOpenSurface(name) => {
                 let resolved_name = match name {
@@ -383,229 +227,11 @@ impl Query {
 }
 
 impl Action {
-    fn parse(tokens: &[&str]) -> Result<Self, &'static str> {
-        Ok(match tokens {
-            [
-                "view" | "toggleview" | "tag" | "toggletag" | "comboview" | "tagsilent",
-                tags,
-            ] => {
-                let tags = parse_tags_arg(tags)?;
-                match tokens[0] {
-                    "view" => Self::View(tags, false),
-                    "toggleview" => Self::View(tags, true),
-                    "comboview" => Self::ComboView(tags),
-                    "tag" => Self::Retag(tags, false),
-                    "toggletag" => Self::Retag(tags, true),
-                    _ => Self::RetagSilent(tags),
-                }
-            }
-            ["viewtoleft"] => Self::ViewAdjacent(TagDirection::Previous, false),
-            ["viewtoright"] => Self::ViewAdjacent(TagDirection::Next, false),
-            ["viewtoleft_have_client" | "viewprev_have_client"] => {
-                Self::ViewAdjacent(TagDirection::Previous, true)
-            }
-            ["viewtoright_have_client" | "viewnext_have_client"] => {
-                Self::ViewAdjacent(TagDirection::Next, true)
-            }
-            ["tagtoleft"] => Self::TagAdjacent(TagDirection::Previous),
-            ["tagtoright"] => Self::TagAdjacent(TagDirection::Next),
-            ["view_insert", dir] => {
-                let next = match dir.to_ascii_lowercase().as_str() {
-                    "next" | "right" | "1" | "+1" => true,
-                    "prev" | "previous" | "left" | "0" | "-1" => false,
-                    _ => return Err("invalid view_insert direction"),
-                };
-                Self::ViewInsert(next)
-            }
-            ["view_insert"] => Self::ViewInsert(true),
-            ["viewcrossmon", tags, target] => {
-                Self::ViewCrossMonitor(parse_tags_arg(tags)?, MonitorTarget::parse(target)?)
-            }
-            ["tagcrossmon", tags, target] => {
-                Self::TagCrossMonitor(parse_tags_arg(tags)?, MonitorTarget::parse(target)?)
-            }
-            ["setlayout", name] => {
-                Self::Layout(Layout::from_name(name).ok_or("unsupported layout")?)
-            }
-            ["switch_layout"] => Self::SwitchLayout,
-            ["zoom"] => Self::Zoom,
-            ["exchange_client", direction] => Self::ExchangeClient(
-                cardinal_direction(direction).ok_or("invalid exchange direction")?,
-            ),
-            ["exchange_stack_client", direction] => {
-                Self::ExchangeStackClient(!direction.eq_ignore_ascii_case("next"))
-            }
-            ["exchange_stack_client"] => Self::ExchangeStackClient(false),
-            ["move_client", direction] => Self::MoveClient(
-                cardinal_direction(direction).ok_or("invalid move_client direction")?,
-            ),
-            ["centerwin"] => Self::CenterWin,
-            ["focusid", id] => Self::FocusId(id.parse().map_err(|_| "invalid client id")?),
-            ["focuslast"] => Self::FocusLast,
-            ["focusstack", direction] => Self::FocusStack(!direction.eq_ignore_ascii_case("next")),
-            ["focusstack"] => Self::FocusStack(true),
-            ["resizewin", width, height] => {
-                Self::ResizeWin(AxisChange::parse(width)?, AxisChange::parse(height)?)
-            }
-            ["resizewin", width] => {
-                Self::ResizeWin(AxisChange::parse(width)?, AxisChange::Relative(0))
-            }
-            ["movewin", x, y] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::parse(y)?),
-            ["movewin", x] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::Relative(0)),
-            ["togglefloating"] => Self::ToggleFloating,
-            ["toggle_all_floating"] => Self::ToggleAllFloating,
-            ["minimized"] => Self::Minimize,
-            ["restore_minimized"] => Self::RestoreMinimized,
-            ["toggle_scratchpad"] => Self::ToggleScratchpad,
-            ["focusdir", direction] => Self::FocusDirection(
-                cardinal_direction(direction).ok_or("invalid focus direction")?,
-            ),
-            ["focusmon", target] => Self::FocusMonitor(MonitorTarget::parse(target)?),
-            ["tagmon", target] | ["tagmon", target, "0"] => {
-                Self::SendToMonitor(MonitorTarget::parse(target)?, false)
-            }
-            ["tagmon", target, "1"] => Self::SendToMonitor(MonitorTarget::parse(target)?, true),
-            ["setmfact", adjustment] => {
-                Self::MasterFactor(adjustment.parse().map_err(|_| "invalid master factor")?)
-            }
-            ["incnmaster", adjustment] => {
-                Self::MasterCount(adjustment.parse().map_err(|_| "invalid master count")?)
-            }
-            ["set_proportion", proportion] => {
-                let p = proportion
-                    .parse::<f32>()
-                    .map_err(|_| "invalid proportion")?;
-                Self::SetProportion(p)
-            }
-            ["switch_proportion_preset"] => Self::SwitchProportionPreset,
-            ["scroller_stack", direction] => {
-                let dir = match direction.to_ascii_lowercase().as_str() {
-                    "left" => StackDirection::Left,
-                    "right" => StackDirection::Right,
-                    "up" => StackDirection::Up,
-                    "down" => StackDirection::Down,
-                    _ => return Err("invalid stack direction"),
-                };
-                Self::ScrollerStack(dir)
-            }
-            ["dwindle_toggle_split_direction"] => Self::DwindleSplitDir(SplitDirectionMode::Toggle),
-            ["dwindle_split_horizontal"] => Self::DwindleSplitDir(SplitDirectionMode::Horizontal),
-            ["dwindle_split_vertical"] => Self::DwindleSplitDir(SplitDirectionMode::Vertical),
-            ["dwindle_toggle_current_split"] => Self::DwindleToggleCurrentSplit,
-            ["killclient"] => Self::Close,
-            ["smartkillclient"] => Self::SmartClose,
-            ["togglefullscreen"] => Self::TogglePresentation(Presentation::Fullscreen),
-            ["togglemaximizescreen"] => Self::TogglePresentation(Presentation::Maximized),
-            [
-                verb @ ("incgaps" | "incigaps" | "incogaps" | "incihgaps" | "incivgaps"
-                | "incohgaps" | "incovgaps"),
-                delta,
-            ] => {
-                let d: i32 = delta.parse().map_err(|_| "invalid gap delta")?;
-                match *verb {
-                    "incgaps" => Self::AdjustGaps(d, d, d, d),
-                    "incigaps" => Self::AdjustGaps(0, 0, d, d),
-                    "incogaps" => Self::AdjustGaps(d, d, 0, 0),
-                    "incihgaps" => Self::AdjustGaps(0, 0, d, 0),
-                    "incivgaps" => Self::AdjustGaps(0, 0, 0, d),
-                    "incohgaps" => Self::AdjustGaps(d, 0, 0, 0),
-                    _ => Self::AdjustGaps(0, d, 0, 0),
-                }
-            }
-            ["togglegaps"] => Self::ToggleGaps,
-            ["reset_gaps"] => Self::ResetGaps,
-            ["reload_config"] => Self::ReloadConfig(None),
-            ["quit"] => Self::Quit,
-            _ => return Err("unknown function"),
-        })
-    }
-
     pub(super) fn apply(self, desktop: &mut Desktop, target_client: Option<u64>) -> Value {
-        if let Some(id) = target_client
-            && !desktop.mapped_windows().any(|entry| entry.id == id)
-        {
-            return error("client not found");
+        match desktop.execute_dispatch(self, target_client) {
+            Ok(()) => json!({ "success": true }),
+            Err(err) => error(&err),
         }
-        desktop.set_target_client_override(target_client);
-        let result = self.apply_inner(desktop);
-        desktop.set_target_client_override(None);
-        result
-    }
-
-    fn apply_inner(self, desktop: &mut Desktop) -> Value {
-        let tag_count = desktop.config.layout.tag_count;
-        match self {
-            Self::View(tags, _)
-            | Self::ComboView(tags)
-            | Self::Retag(tags, _)
-            | Self::RetagSilent(tags)
-            | Self::ViewCrossMonitor(tags, _)
-            | Self::TagCrossMonitor(tags, _)
-            | Self::SpawnOnEmpty(_, tags)
-                if !check_tag_range(tags, tag_count) =>
-            {
-                return error("tag is outside the configured range");
-            }
-            Self::View(tags, false) => desktop.set_view(tags),
-            Self::View(tags, true) => desktop.toggle_view(tags),
-            Self::ComboView(tags) => desktop.combo_view(tags),
-            Self::ViewAdjacent(direction, occupied_only) => {
-                desktop.view_adjacent_tags(direction, occupied_only);
-            }
-            Self::ViewInsert(next) => desktop.view_insert(next),
-            Self::Retag(tags, toggle) => desktop.retag_focused(tags, toggle),
-            Self::RetagSilent(tags) => desktop.retag_silent(tags),
-            Self::TagAdjacent(direction) => desktop.tag_adjacent(direction),
-            Self::ViewCrossMonitor(tags, target) => desktop.view_cross_monitor(&target, tags),
-            Self::TagCrossMonitor(tags, target) => desktop.tag_cross_monitor(&target, tags),
-            Self::Layout(layout) => desktop.set_layout(layout),
-            Self::SwitchLayout => desktop.switch_layout(),
-            Self::Zoom => desktop.zoom(),
-            Self::ExchangeClient(dir) => desktop.exchange_client(dir),
-            Self::ExchangeStackClient(backwards) => desktop.exchange_stack_client(backwards),
-            Self::MoveClient(dir) => desktop.move_client(dir),
-            Self::CenterWin => desktop.center_focused(),
-            Self::FocusId(id) => desktop.focus_by_id(id),
-            Self::FocusLast => desktop.focus_last(),
-            Self::FocusStack(backwards) => desktop.cycle_focus(backwards),
-            Self::ResizeWin(width, height) => desktop.resize_focused(width, height),
-            Self::MoveWin(x, y) => desktop.move_focused(x, y),
-            Self::ToggleFloating => desktop.toggle_floating(),
-            Self::ToggleAllFloating => desktop.toggle_all_floating(),
-            Self::Minimize => desktop.minimize_focused(),
-            Self::RestoreMinimized => desktop.restore_minimized(),
-            Self::ToggleScratchpad => desktop.toggle_scratchpad(),
-            Self::FocusDirection(direction) => desktop.focus_direction(direction),
-            Self::FocusMonitor(target) => desktop.focus_monitor(&target),
-            Self::SendToMonitor(target, keep_tags) => desktop.send_to_monitor(&target, keep_tags),
-            Self::MasterFactor(adjustment) => desktop.set_master_factor(adjustment),
-            Self::MasterCount(adjustment) => desktop.change_master_count(adjustment),
-            Self::SetProportion(proportion) => desktop.set_proportion(proportion),
-            Self::SwitchProportionPreset => desktop.switch_proportion_preset(),
-            Self::ScrollerStack(dir) => desktop.scroller_stack(dir),
-            Self::DwindleSplitDir(mode) => desktop.dwindle_set_split_direction(mode),
-            Self::DwindleToggleCurrentSplit => desktop.dwindle_toggle_current_split(),
-            Self::Close => desktop.close_focused(),
-            Self::SmartClose => desktop.smart_close_focused(),
-            Self::TogglePresentation(mode) => desktop.toggle_presentation(mode),
-            Self::AdjustGaps(oh, ov, ih, iv) => desktop.adjust_gaps(oh, ov, ih, iv),
-            Self::ToggleGaps => desktop.toggle_gaps(),
-            Self::ResetGaps => desktop.reset_gaps(),
-            Self::ReloadConfig(path) => {
-                if let Err(err) = desktop.reload_config(path.as_deref().map(Path::new)) {
-                    return error(&err);
-                }
-            }
-            Self::SetOption(key, value) => {
-                if let Err(err) = desktop.set_option(&key, &value) {
-                    return error(&err);
-                }
-            }
-            Self::Spawn(cmd, via_shell) => desktop.spawn_command(&cmd, via_shell),
-            Self::SpawnOnEmpty(cmd, tags) => desktop.spawn_on_empty(&cmd, tags),
-            Self::Quit => desktop.request_quit(),
-        }
-        json!({ "success": true })
     }
 }
 
@@ -694,34 +320,14 @@ fn monitor(desktop: &Desktop, output: &Output) -> Value {
         "last_open_surface": desktop.last_open_surface_for(&name),
         "tag_num": desktop.config.layout.tag_count, "hide_clients": 0,
         "tags": tags_for(desktop, &output.name()), "active_tags": active_tags_for(desktop, &output.name()),
-        "active_client": active_client, "keymode": "default",
+        "active_client": active_client, "keymode": desktop.key_mode,
         "keyboardlayout": desktop.keyboard_layout_abbr(),
     })
 }
 
 fn window_names(entry: &ClientWindow) -> (String, String) {
-    #[cfg(feature = "xwayland")]
-    if let Some(surface) = entry.window.x11_surface() {
-        return (surface.title(), surface.class());
-    }
-    let Some(toplevel) = entry.window.toplevel() else {
-        return (String::new(), String::new());
-    };
-    with_states(toplevel.wl_surface(), |data| {
-        let metadata = data
-            .data_map
-            .get::<XdgToplevelSurfaceData>()
-            .and_then(|metadata| metadata.lock().ok());
-        metadata.map_or_else(
-            || (String::new(), String::new()),
-            |metadata| {
-                (
-                    metadata.title.clone().unwrap_or_default(),
-                    metadata.app_id.clone().unwrap_or_default(),
-                )
-            },
-        )
-    })
+    let (app_id, title) = window_identifiers(&entry.window);
+    (title.unwrap_or_default(), app_id.unwrap_or_default())
 }
 
 fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {

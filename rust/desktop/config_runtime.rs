@@ -1,18 +1,34 @@
 use std::path::Path;
 
-use smithay::input::keyboard::XkbConfig;
-
 use super::{Desktop, OwnedMonitorMatch};
 use crate::{common::util::get_layout_abbr, config::MangoConfig, tags::TagSet};
 
 impl Desktop {
     pub(crate) fn reload_config(&mut self, explicit_path: Option<&Path>) -> Result<(), String> {
         let path = explicit_path.or(self.config.source_path.as_deref());
-        let loaded = MangoConfig::load(path).map_err(|error| error.to_string())?;
+        let loaded = match MangoConfig::load(path) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let msg = error.to_string();
+                self.last_reload_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
         if loaded.errors.has_errors() {
-            return Err(loaded.errors.format_detailed_report());
+            let msg = loaded.errors.format_detailed_report();
+            self.last_reload_error = Some(msg.clone());
+            return Err(msg);
         }
-        self.reapply_config(loaded, true)
+        match self.reapply_config(loaded, true, true, true) {
+            Ok(()) => {
+                self.last_reload_error = None;
+                Ok(())
+            }
+            Err(msg) => {
+                self.last_reload_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
     }
 
     pub(crate) fn set_option(&mut self, key: &str, value: &str) -> Result<(), String> {
@@ -25,22 +41,36 @@ impl Desktop {
                 | "gap_outer_horizontal"
                 | "gap_outer_vertical"
         );
-        self.reapply_config(updated, reset_gaps)
+        self.reapply_config(updated, reset_gaps, false, false)
     }
 
-    fn reapply_config(&mut self, updated: MangoConfig, reset_gaps: bool) -> Result<(), String> {
-        if updated.layout.xkb_rules_layout != self.config.layout.xkb_rules_layout
-            && let Some(keyboard) = self.seat.get_keyboard()
-        {
-            keyboard
-                .set_xkb_config(
-                    self,
-                    XkbConfig {
-                        layout: &updated.layout.xkb_rules_layout,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|error| format!("could not apply xkb_rules_layout: {error}"))?;
+    fn reapply_config(
+        &mut self,
+        updated: MangoConfig,
+        reset_gaps: bool,
+        run_exec: bool,
+        reset_once_rules: bool,
+    ) -> Result<(), String> {
+        let xkb_changed = updated.keyboard.rules != self.config.keyboard.rules
+            || updated.keyboard.model != self.config.keyboard.model
+            || updated.keyboard.layout != self.config.keyboard.layout
+            || updated.keyboard.variant != self.config.keyboard.variant
+            || updated.keyboard.options != self.config.keyboard.options;
+        let repeat_changed = updated.keyboard.repeat_rate != self.config.keyboard.repeat_rate
+            || updated.keyboard.repeat_delay != self.config.keyboard.repeat_delay;
+
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            if xkb_changed {
+                keyboard
+                    .set_xkb_config(self, updated.keyboard.smithay_xkb_config())
+                    .map_err(|error| format!("could not apply xkb_rules_*: {error}"))?;
+            }
+            if repeat_changed {
+                keyboard.change_repeat_info(
+                    updated.keyboard.repeat_rate,
+                    updated.keyboard.repeat_delay,
+                );
+            }
         }
         self.output_states
             .default_state
@@ -67,6 +97,9 @@ impl Desktop {
             }
         }
         self.config = updated;
+        if reset_once_rules {
+            self.applied_once_window_rules.clear();
+        }
         if reset_gaps {
             let settings = &self.config.layout;
             self.output_states.reset_all_gaps((
@@ -77,6 +110,9 @@ impl Desktop {
             ));
         }
         self.relayout();
+        if run_exec {
+            self.run_reload_exec_commands();
+        }
         Ok(())
     }
 

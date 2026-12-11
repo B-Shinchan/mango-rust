@@ -12,10 +12,15 @@ use crate::{
     common::util::{expand_tilde, resolve_config_path},
     config::{
         ConfigSourceKind, MangoConfig, UnappliedOption,
+        binding::{
+            BindFlags, KeyBinding, KeyboardConfig, default_vt_bindings, parse_conf_key_binding,
+            parse_toml_key_binding, resolve_and_check_conflicts, validate_non_key_binding,
+        },
         error_store::ConfigErrorStore,
         schema::{
-            GlobalValueKind, TagRuleField, comma_list_allows_toml_array, is_bind_conf_key,
-            lookup_global_option, parse_and_apply_global, parse_tag_rule_pairs, rule_defer_reason,
+            AppliedTargets, GlobalValueKind, RuleField, comma_list_allows_toml_array,
+            is_bind_conf_key, lookup_global_option, parse_and_apply_global, parse_tag_rule_pairs,
+            parse_window_rule_pairs, rule_defer_reason,
         },
         variable_expand::ConfigVarTable,
     },
@@ -132,12 +137,20 @@ pub(crate) fn load_config(
 
     let mut state = LoadState::default();
     state.load_file(&entry_path, 0, explicit_path.is_some())?;
+    resolve_and_check_conflicts(&mut state.key_bindings, &state.keyboard, &mut state.errors);
+    state.key_bindings.extend(default_vt_bindings());
 
     let mut cfg = MangoConfig {
         source_path: Some(entry_path),
         loaded_files: state.loaded_files,
         layout: state.layout,
+        keyboard: state.keyboard,
+        key_bindings: state.key_bindings,
+        env: state.env,
+        exec: state.exec,
+        exec_once: state.exec_once,
         tag_rules: state.tag_rules,
+        window_rules: state.window_rules,
         vars: state.vars,
         errors: state.errors,
         unapplied_options: state.unapplied.into_values().collect(),
@@ -146,18 +159,52 @@ pub(crate) fn load_config(
     Ok(cfg)
 }
 
-#[derive(Default)]
 struct LoadState {
     loaded_files: Vec<PathBuf>,
     include_stack: HashSet<PathBuf>,
     layout: crate::config::LayoutConfig,
+    keyboard: KeyboardConfig,
+    key_mode: String,
+    key_bindings: Vec<KeyBinding>,
+    env: Vec<(String, String)>,
+    exec: Vec<String>,
+    exec_once: Vec<String>,
     tag_rules: Vec<crate::config::TagRuleConfig>,
+    window_rules: Vec<crate::config::WindowRuleConfig>,
     vars: ConfigVarTable,
     errors: ConfigErrorStore,
     unapplied: BTreeMap<String, UnappliedOption>,
 }
 
+impl Default for LoadState {
+    fn default() -> Self {
+        Self {
+            loaded_files: Vec::new(),
+            include_stack: HashSet::new(),
+            layout: crate::config::LayoutConfig::default(),
+            keyboard: KeyboardConfig::default(),
+            key_mode: "default".to_owned(),
+            key_bindings: Vec::new(),
+            env: Vec::new(),
+            exec: Vec::new(),
+            exec_once: Vec::new(),
+            tag_rules: Vec::new(),
+            window_rules: Vec::new(),
+            vars: ConfigVarTable::new(),
+            errors: ConfigErrorStore::new(),
+            unapplied: BTreeMap::new(),
+        }
+    }
+}
+
 impl LoadState {
+    fn push_env(&mut self, key: String, value: String) {
+        if let Some(existing) = self.env.iter_mut().find(|(k, _)| k == &key) {
+            existing.1 = value;
+        } else {
+            self.env.push((key, value));
+        }
+    }
     fn record_unapplied(
         &mut self,
         key: impl Into<String>,
@@ -356,7 +403,7 @@ impl LoadState {
             "source_optional" => {
                 self.include_child(file, line, raw_line, value, true, depth);
             }
-            "tag_rule" => {
+            rule_type @ ("tag_rule" | "window_rule" | "window_rule_once") => {
                 let mut pairs = Vec::new();
                 for token in value.split(',') {
                     let token = token.trim();
@@ -368,7 +415,7 @@ impl LoadState {
                             Some(file_str),
                             line,
                             Some(raw_line),
-                            format!("malformed tag_rule field '{token}' (expected key:value)"),
+                            format!("malformed {rule_type} field '{token}' (expected key:value)"),
                         );
                         return;
                     };
@@ -379,27 +426,20 @@ impl LoadState {
                         Some(file_str),
                         line,
                         Some(raw_line),
-                        "empty rule definition for key 'tag_rule'",
+                        format!("empty rule definition for key '{rule_type}'"),
                     );
                     return;
                 }
-                let fields: Vec<TagRuleField<'_>> = pairs
+                let fields: Vec<RuleField<'_>> = pairs
                     .iter()
-                    .map(|&(key, value)| TagRuleField {
+                    .map(|&(key, value)| RuleField {
                         key,
                         value,
                         line,
                         raw_line,
                     })
                     .collect();
-                if let Some((rule, deferred_notes)) =
-                    parse_tag_rule_pairs(&fields, file_str, &mut self.errors)
-                {
-                    self.tag_rules.push(rule);
-                    for note in deferred_notes {
-                        self.record_unapplied(note.key, file, note.line, note.reason);
-                    }
-                }
+                self.apply_parsed_rule(rule_type, &fields, file, file_str);
             }
             rule_type if rule_defer_reason(rule_type).is_some() => {
                 if value.trim().is_empty() {
@@ -413,27 +453,113 @@ impl LoadState {
                     self.record_unapplied(rule_type, file, line, reason);
                 }
             }
-            bind_key if is_bind_conf_key(bind_key) => {
-                if value.split(',').count() < 2 {
+            "key_mode" => {
+                let mode = value.trim();
+                if mode.is_empty() {
                     self.errors.record_error(
                         Some(file_str),
                         line,
                         Some(raw_line),
-                        format!("malformed binding specification for key '{bind_key}'"),
+                        "empty mode name for key 'key_mode'",
                     );
                 } else {
+                    self.key_mode = mode.chars().take(27).collect();
+                }
+            }
+            "env" => {
+                let Some((env_key, env_val)) = value.split_once(',') else {
+                    self.errors.record_error(
+                        Some(file_str),
+                        line,
+                        Some(raw_line),
+                        "malformed 'env' entry (expected env=KEY,VALUE)",
+                    );
+                    return;
+                };
+                let env_key = env_key.trim();
+                if env_key.is_empty() {
+                    self.errors.record_error(
+                        Some(file_str),
+                        line,
+                        Some(raw_line),
+                        "empty variable name for key 'env'",
+                    );
+                    return;
+                }
+                self.push_env(env_key.to_owned(), env_val.trim().to_owned());
+            }
+            "exec" => {
+                let cmd = value.trim();
+                if cmd.is_empty() {
+                    self.errors.record_error(
+                        Some(file_str),
+                        line,
+                        Some(raw_line),
+                        "empty command for key 'exec'",
+                    );
+                } else {
+                    self.exec.push(cmd.to_owned());
+                }
+            }
+            "exec_once" => {
+                let cmd = value.trim();
+                if cmd.is_empty() {
+                    self.errors.record_error(
+                        Some(file_str),
+                        line,
+                        Some(raw_line),
+                        "empty command for key 'exec_once'",
+                    );
+                } else {
+                    self.exec_once.push(cmd.to_owned());
+                }
+            }
+            bind_key if is_bind_conf_key(bind_key) => {
+                if bind_key.starts_with("bind") {
+                    if let Some(binding) = parse_conf_key_binding(
+                        bind_key,
+                        value,
+                        &self.key_mode,
+                        file,
+                        line,
+                        raw_line,
+                        &mut self.errors,
+                    ) {
+                        if let Some(action_name) = binding.action.unimplemented_name() {
+                            self.record_unapplied(
+                                format!("bind:{action_name}"),
+                                file,
+                                line,
+                                "keybinding action is not implemented yet",
+                            );
+                        }
+                        self.key_bindings.push(binding);
+                    }
+                } else if let Some(base_kind) = non_key_bind_kind(bind_key)
+                    && validate_non_key_binding(
+                        base_kind,
+                        value,
+                        file,
+                        line,
+                        raw_line,
+                        &mut self.errors,
+                    )
+                {
                     self.record_unapplied(
                         bind_key,
                         file,
                         line,
-                        "configurable key/mouse/axis/gesture/switch bindings are pending",
+                        "mouse, axis, switch, and gesture bindings are pending",
                     );
                 }
             }
             _ => {
                 if let Some(spec) = lookup_global_option(key) {
                     if let Some(reason) = parse_and_apply_global(
-                        &mut self.layout,
+                        AppliedTargets {
+                            layout: &mut self.layout,
+                            keyboard: &mut self.keyboard,
+                        },
                         spec,
                         value,
                         file_str,
@@ -550,15 +676,41 @@ impl LoadState {
                         );
                         continue;
                     };
-                    for (env_k, env_v) in entries {
-                        let (line, raw_line) = locator.find_section_or_key("env", 0, &env_k);
+                    let mut ordered: Vec<(usize, &str, String, toml::Value)> = entries
+                        .into_iter()
+                        .map(|(env_k, env_v)| {
+                            let (line, raw_line) = locator.find_section_or_key("env", 0, &env_k);
+                            (line, raw_line, env_k, env_v)
+                        })
+                        .collect();
+                    ordered.sort_by_key(|(line, _, _, _)| *line);
+                    for (line, raw_line, env_k, env_v) in ordered {
                         match toml_scalar_string(env_v, false) {
-                            Some(_) => self.record_unapplied(
-                                "env",
-                                file,
-                                line,
-                                "config exec/exec_once/env/reload runtime wiring is pending",
-                            ),
+                            Some(raw_val) => {
+                                let expanded_k = self.vars.expand(
+                                    &env_k,
+                                    Some(&file_str),
+                                    line,
+                                    &mut self.errors,
+                                );
+                                let expanded_v = self.vars.expand(
+                                    &raw_val,
+                                    Some(&file_str),
+                                    line,
+                                    &mut self.errors,
+                                );
+                                let k = expanded_k.trim();
+                                if k.is_empty() {
+                                    self.errors.record_error(
+                                        Some(&file_str),
+                                        line,
+                                        Some(raw_line),
+                                        "empty variable name in [env]",
+                                    );
+                                } else {
+                                    self.push_env(k.to_owned(), expanded_v);
+                                }
+                            }
                             None => self.errors.record_error(
                                 Some(&file_str),
                                 line,
@@ -589,19 +741,46 @@ impl LoadState {
                         );
                         continue;
                     };
+                    let mut ordered_entries = Vec::new();
                     for (rule_type, rule_val) in rules {
                         let sec_hint = format!("rule.{rule_type}");
                         let (rline, rraw) = locator.find_section_or_key(&sec_hint, 0, &rule_type);
-                        self.apply_toml_rule_entries(
-                            file, &file_str, &locator, &sec_hint, &rule_type, rline, rraw, rule_val,
+                        self.collect_toml_rule_entries(
+                            &file_str,
+                            &locator,
+                            &sec_hint,
+                            &rule_type,
+                            rline,
+                            rraw,
+                            rule_val,
+                            &mut ordered_entries,
                         );
                     }
+                    ordered_entries.sort_by_key(|item| item.line);
+                    for item in ordered_entries {
+                        self.apply_toml_rule_item(file, &file_str, &locator, item);
+                    }
                 }
-                rule_type if rule_type == "tag_rule" || rule_defer_reason(rule_type).is_some() => {
+                rule_type
+                    if is_supported_rule_type(rule_type)
+                        || rule_defer_reason(rule_type).is_some() =>
+                {
                     let (sec_line, sec_raw) = locator.find_section_header(&sec_name, 0);
-                    self.apply_toml_rule_entries(
-                        file, &file_str, &locator, &sec_name, &sec_name, sec_line, sec_raw, sec_val,
+                    let mut ordered_entries = Vec::new();
+                    self.collect_toml_rule_entries(
+                        &file_str,
+                        &locator,
+                        &sec_name,
+                        &sec_name,
+                        sec_line,
+                        sec_raw,
+                        sec_val,
+                        &mut ordered_entries,
                     );
+                    ordered_entries.sort_by_key(|item| item.line);
+                    for item in ordered_entries {
+                        self.apply_toml_rule_item(file, &file_str, &locator, item);
+                    }
                 }
                 other if matches!(sec_val, toml::Value::Table(_)) => {
                     let (sec_line, sec_raw) = locator.find_section_header(other, 0);
@@ -770,10 +949,44 @@ impl LoadState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_toml_rule_entries(
+    fn apply_parsed_rule(
         &mut self,
+        rule_type: &str,
+        fields: &[RuleField<'_>],
         file: &Path,
+        file_str: &str,
+    ) {
+        match rule_type {
+            "tag_rule" => {
+                if let Some((rule, deferred_notes)) =
+                    parse_tag_rule_pairs(fields, file_str, &mut self.errors)
+                {
+                    self.tag_rules.push(rule);
+                    for note in deferred_notes {
+                        self.record_unapplied(note.key, file, note.line, note.reason);
+                    }
+                }
+            }
+            "window_rule" | "window_rule_once" => {
+                if let Some((rule, deferred_notes)) = parse_window_rule_pairs(
+                    fields,
+                    rule_type == "window_rule_once",
+                    file_str,
+                    &mut self.errors,
+                ) {
+                    self.window_rules.push(rule);
+                    for note in deferred_notes {
+                        self.record_unapplied(note.key, file, note.line, note.reason);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_toml_rule_entries(
+        &mut self,
         file_str: &str,
         locator: &TomlLocator<'_>,
         sec_hint: &str,
@@ -781,8 +994,9 @@ impl LoadState {
         fallback_line: usize,
         fallback_raw: &str,
         val: toml::Value,
+        out: &mut Vec<TomlRuleItem>,
     ) {
-        if rule_type != "tag_rule" && rule_defer_reason(rule_type).is_none() {
+        if !is_supported_rule_type(rule_type) && rule_defer_reason(rule_type).is_none() {
             self.errors.record_error(
                 Some(file_str),
                 fallback_line,
@@ -807,29 +1021,55 @@ impl LoadState {
         };
 
         for (occ, entry) in tables.into_iter().enumerate() {
-            let (entry_line, entry_raw) = locator.find_section_header(sec_hint, occ);
+            let (line, raw) = locator.find_section_header(sec_hint, occ);
             let toml::Value::Table(pairs) = entry else {
                 self.errors.record_error(
                     Some(file_str),
-                    entry_line,
-                    Some(entry_raw),
+                    line,
+                    Some(raw),
                     format!("rule item in '[[{sec_hint}]]' must be a table"),
                 );
                 continue;
             };
-            if rule_type == "tag_rule" {
-                self.apply_toml_tag_rule(
-                    file, file_str, locator, sec_hint, occ, entry_line, entry_raw, pairs,
-                );
-            } else if let Some(reason) = rule_defer_reason(rule_type) {
-                self.record_unapplied(rule_type, file, entry_line, reason);
-            }
+            out.push(TomlRuleItem {
+                line,
+                sec_hint: sec_hint.to_owned(),
+                rule_type: rule_type.to_owned(),
+                occ,
+                pairs,
+            });
+        }
+    }
+
+    fn apply_toml_rule_item(
+        &mut self,
+        file: &Path,
+        file_str: &str,
+        locator: &TomlLocator<'_>,
+        item: TomlRuleItem,
+    ) {
+        if is_supported_rule_type(&item.rule_type) {
+            let raw = locator.raw_line(item.line);
+            self.apply_toml_parsed_rule(
+                &item.rule_type,
+                file,
+                file_str,
+                locator,
+                &item.sec_hint,
+                item.occ,
+                item.line,
+                raw,
+                item.pairs,
+            );
+        } else if let Some(reason) = rule_defer_reason(&item.rule_type) {
+            self.record_unapplied(item.rule_type, file, item.line, reason);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_toml_tag_rule(
+    fn apply_toml_parsed_rule(
         &mut self,
+        rule_type: &str,
         file: &Path,
         file_str: &str,
         locator: &TomlLocator<'_>,
@@ -847,7 +1087,7 @@ impl LoadState {
                     Some(file_str),
                     line,
                     Some(raw),
-                    format!("expected scalar value for 'tag_rule.{key}'"),
+                    format!("expected scalar value for '{rule_type}.{key}'"),
                 );
                 return;
             };
@@ -856,32 +1096,26 @@ impl LoadState {
                 .expand(&scalar, Some(file_str), line, &mut self.errors);
             owned.push((key, expanded, line, raw));
         }
+        owned.sort_by_key(|(_, _, line, _)| *line);
         if owned.is_empty() {
             self.errors.record_error(
                 Some(file_str),
                 entry_line,
                 Some(entry_raw),
-                "empty table in '[[rule.tag_rule]]'",
+                format!("empty table in '[[{sec_hint}]]'"),
             );
             return;
         }
-        let fields: Vec<TagRuleField<'_>> = owned
+        let fields: Vec<RuleField<'_>> = owned
             .iter()
-            .map(|(k, v, line, raw)| TagRuleField {
+            .map(|(k, v, line, raw)| RuleField {
                 key: k.as_str(),
                 value: v.as_str(),
                 line: *line,
                 raw_line: raw,
             })
             .collect();
-        if let Some((rule, deferred_notes)) =
-            parse_tag_rule_pairs(&fields, file_str, &mut self.errors)
-        {
-            self.tag_rules.push(rule);
-            for note in deferred_notes {
-                self.record_unapplied(note.key, file, note.line, note.reason);
-            }
-        }
+        self.apply_parsed_rule(rule_type, &fields, file, file_str);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -905,21 +1139,35 @@ impl LoadState {
             );
             return;
         };
-        for (key, v) in entries {
-            let (kline, kraw) = locator.find_section_or_key(&sec_name, 0, &key);
+
+        let mut ordered: Vec<(usize, &str, String, toml::Value)> = entries
+            .into_iter()
+            .map(|(key, v)| {
+                let (kline, kraw) = if matches!(v, toml::Value::Table(_)) {
+                    if let Some(found) = locator.find_key_only(&sec_name, 0, &key) {
+                        found
+                    } else {
+                        let line = locator.section_start_line(&format!("{sec_name}.{key}"));
+                        (line, locator.raw_line(line))
+                    }
+                } else {
+                    locator.find_section_or_key(&sec_name, 0, &key)
+                };
+                (kline, kraw, key, v)
+            })
+            .collect();
+        ordered.sort_by_key(|(line, _, _, _)| *line);
+
+        for (kline, kraw, key, v) in ordered {
             match v {
                 toml::Value::Table(sub) => {
                     let mut next_segments = path_segments.to_vec();
                     next_segments.push(key);
                     if next_segments.len() >= 3 {
                         let flag = next_segments.last().expect("non-empty segments");
-                        if toml_bind_flag_char(flag).is_none() {
-                            self.errors.record_error(
-                                Some(file_str),
-                                kline,
-                                Some(kraw),
-                                format!("unknown TOML bind flag '{flag}' under '[{bindtype}]'"),
-                            );
+                        if let Err(msg) = BindFlags::default().apply_toml_word(flag) {
+                            self.errors
+                                .record_error(Some(file_str), kline, Some(kraw), msg);
                             continue;
                         }
                     }
@@ -944,28 +1192,126 @@ impl LoadState {
                         );
                         continue;
                     }
-                    let ok = match leaf {
-                        toml::Value::Array(items) => items
-                            .into_iter()
-                            .all(|item| toml_scalar_string(item, true).is_some()),
-                        scalar => toml_scalar_string(scalar, true).is_some(),
+                    let mode: String = path_segments[1].chars().take(27).collect();
+                    let mut flags = BindFlags::default();
+                    let mut flag_err = None;
+                    for word in &path_segments[2..] {
+                        if let Err(msg) = flags.apply_toml_word(word) {
+                            flag_err = Some(msg);
+                            break;
+                        }
+                    }
+                    if let Some(msg) = flag_err {
+                        self.errors
+                            .record_error(Some(file_str), kline, Some(kraw), msg);
+                        continue;
+                    }
+                    let actions: Vec<String> = match leaf {
+                        toml::Value::Array(items) => {
+                            if items.is_empty() {
+                                self.errors.record_error(
+                                    Some(file_str),
+                                    kline,
+                                    Some(kraw),
+                                    format!(
+                                        "empty action list for binding '{key}' under '[{sec_name}]'"
+                                    ),
+                                );
+                                continue;
+                            }
+                            let mut list = Vec::with_capacity(items.len());
+                            let mut bad = false;
+                            for item in items {
+                                if let Some(s) = toml_scalar_string(item, true) {
+                                    list.push(s);
+                                } else {
+                                    bad = true;
+                                    break;
+                                }
+                            }
+                            if bad {
+                                self.errors.record_error(
+                                    Some(file_str),
+                                    kline,
+                                    Some(kraw),
+                                    format!(
+                                        "invalid action value for binding '{key}' under '[{sec_name}]'"
+                                    ),
+                                );
+                                continue;
+                            }
+                            list
+                        }
+                        scalar => match toml_scalar_string(scalar, true) {
+                            Some(s) => vec![s],
+                            None => {
+                                self.errors.record_error(
+                                    Some(file_str),
+                                    kline,
+                                    Some(kraw),
+                                    format!(
+                                        "invalid action value for binding '{key}' under '[{sec_name}]'"
+                                    ),
+                                );
+                                continue;
+                            }
+                        },
                     };
-                    if ok {
-                        self.record_unapplied(
-                            bindtype,
-                            file,
-                            kline,
-                            "configurable key/mouse/axis/gesture/switch bindings are pending",
-                        );
-                    } else {
-                        self.errors.record_error(
-                            Some(file_str),
-                            kline,
-                            Some(kraw),
-                            format!(
-                                "invalid action value for binding '{key}' under '[{sec_name}]'"
-                            ),
-                        );
+
+                    let expanded_combo =
+                        self.vars
+                            .expand(&key, Some(file_str), kline, &mut self.errors);
+                    for raw_action in actions {
+                        let expanded_action =
+                            self.vars
+                                .expand(&raw_action, Some(file_str), kline, &mut self.errors);
+                        if matches!(bindtype, "bind" | "keybind") {
+                            if let Some(binding) = parse_toml_key_binding(
+                                &mode,
+                                flags,
+                                &expanded_combo,
+                                &expanded_action,
+                                file,
+                                kline,
+                                kraw,
+                                &mut self.errors,
+                            ) {
+                                if let Some(action_name) = binding.action.unimplemented_name() {
+                                    self.record_unapplied(
+                                        format!("bind:{action_name}"),
+                                        file,
+                                        kline,
+                                        "keybinding action is not implemented yet",
+                                    );
+                                }
+                                self.key_bindings.push(binding);
+                            }
+                        } else if let Some(formatted) =
+                            format_toml_non_key_binding(bindtype, &expanded_combo, &expanded_action)
+                        {
+                            if validate_non_key_binding(
+                                bindtype,
+                                &formatted,
+                                file,
+                                kline,
+                                kraw,
+                                &mut self.errors,
+                            ) {
+                                self.record_unapplied(
+                                    bindtype,
+                                    file,
+                                    kline,
+                                    "mouse, axis, switch, and gesture bindings are pending",
+                                );
+                            }
+                        } else {
+                            self.errors.record_error(
+                                Some(file_str),
+                                kline,
+                                Some(kraw),
+                                format!("malformed {bindtype} key combo '{expanded_combo}'"),
+                            );
+                        }
                     }
                 }
             }
@@ -973,15 +1319,58 @@ impl LoadState {
     }
 }
 
-fn toml_bind_flag_char(name: &str) -> Option<char> {
-    match name {
-        "sym" => Some('s'),
-        "lock" => Some('l'),
-        "release" => Some('r'),
-        "pass" => Some('p'),
-        "conflict" => Some('c'),
-        "norepeat" => Some('n'),
-        _ => None,
+struct TomlRuleItem {
+    line: usize,
+    sec_hint: String,
+    rule_type: String,
+    occ: usize,
+    pairs: toml::Table,
+}
+
+fn is_supported_rule_type(rule_type: &str) -> bool {
+    matches!(rule_type, "tag_rule" | "window_rule" | "window_rule_once")
+}
+
+fn non_key_bind_kind(conf_key: &str) -> Option<&'static str> {
+    if conf_key.starts_with("mousebind") {
+        Some("mousebind")
+    } else if conf_key.starts_with("axisbind") {
+        Some("axisbind")
+    } else if conf_key.starts_with("switchbind") {
+        Some("switchbind")
+    } else if conf_key.starts_with("gesturebind") {
+        Some("gesturebind")
+    } else {
+        None
+    }
+}
+
+fn format_toml_non_key_binding(bindtype: &str, combo: &str, action: &str) -> Option<String> {
+    let segs: Vec<&str> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+    match bindtype {
+        "switchbind" => Some(format!("{},{action}", segs[0])),
+        "gesturebind" => {
+            (segs.len() >= 3).then(|| format!("{},{},{},{action}", segs[0], segs[1], segs[2]))
+        }
+        _ => {
+            let prefix = if segs.len() >= 2 {
+                format!(
+                    "{},{}",
+                    segs[..segs.len() - 1].join("+"),
+                    segs[segs.len() - 1]
+                )
+            } else {
+                format!("none,{}", segs[0])
+            };
+            Some(format!("{prefix},{action}"))
+        }
     }
 }
 
@@ -1142,13 +1531,16 @@ impl<'a> TomlLocator<'a> {
         }
     }
 
-    fn find_section_or_key(&self, section: &str, occ: usize, key: &str) -> (usize, &str) {
-        if let Some((_, _, _, line_no)) = self
-            .keys
+    fn find_key_only(&self, section: &str, occ: usize, key: &str) -> Option<(usize, &str)> {
+        self.keys
             .iter()
             .find(|(sec, idx, k, _)| sec == section && *idx == occ && k == key)
-        {
-            return (*line_no, self.raw_line(*line_no));
+            .map(|(_, _, _, line_no)| (*line_no, self.raw_line(*line_no)))
+    }
+
+    fn find_section_or_key(&self, section: &str, occ: usize, key: &str) -> (usize, &str) {
+        if let Some(found) = self.find_key_only(section, occ, key) {
+            return found;
         }
         self.find_section_header(section, occ)
     }
@@ -1198,604 +1590,4 @@ fn toml_scalar_string(val: toml::Value, map_bool: bool) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use crate::layout::Layout;
-
-    use super::*;
-
-    fn shipped_asset(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join(name)
-    }
-
-    #[test]
-    fn resolves_default_config_in_upstream_conf_then_toml_order() {
-        let root = tempfile::tempdir().unwrap();
-        let xdg = root.path().join("xdg");
-        let home = root.path().join("home");
-        let sysconf = root.path().join("etc");
-
-        let sys_toml = sysconf.join("mango/config.toml");
-        let sys_conf = sysconf.join("mango/config.conf");
-        let user_toml = xdg.join("mango/config.toml");
-        let user_conf = xdg.join("mango/config.conf");
-        let home_conf = home.join(".config/mango/config.conf");
-
-        fs::create_dir_all(sys_toml.parent().unwrap()).unwrap();
-        fs::create_dir_all(user_conf.parent().unwrap()).unwrap();
-        fs::create_dir_all(home_conf.parent().unwrap()).unwrap();
-
-        assert_eq!(
-            resolve_default_config_path_with_roots(Some(&xdg), Some(&home), &sysconf),
-            None
-        );
-
-        fs::write(&sys_toml, "[global]\n").unwrap();
-        assert_eq!(
-            resolve_default_config_path_with_roots(Some(&xdg), Some(&home), &sysconf),
-            Some(sys_toml)
-        );
-
-        fs::write(&sys_conf, "gap_inner_horizontal=5\n").unwrap();
-        assert_eq!(
-            resolve_default_config_path_with_roots(Some(&xdg), Some(&home), &sysconf),
-            Some(sys_conf)
-        );
-
-        fs::write(&user_toml, "[global]\n").unwrap();
-        assert_eq!(
-            resolve_default_config_path_with_roots(Some(&xdg), Some(&home), &sysconf),
-            Some(user_toml)
-        );
-
-        fs::write(&user_conf, "gap_inner_horizontal=5\n").unwrap();
-        assert_eq!(
-            resolve_default_config_path_with_roots(Some(&xdg), Some(&home), &sysconf),
-            Some(user_conf)
-        );
-
-        // Falls back to $HOME/.config when XDG_CONFIG_HOME is unset.
-        fs::write(&home_conf, "gap_inner_horizontal=5\n").unwrap();
-        assert_eq!(
-            resolve_default_config_path_with_roots(None, Some(&home), &sysconf),
-            Some(home_conf)
-        );
-    }
-
-    #[test]
-    fn shipped_conf_and_toml_configs_parse_cleanly_with_identical_layout_defaults() {
-        let conf = MangoConfig::load_for_check(Some(&shipped_asset("config.conf"))).unwrap();
-        let toml_cfg = MangoConfig::load_for_check(Some(&shipped_asset("config.toml"))).unwrap();
-
-        assert!(
-            !conf.errors.has_errors(),
-            "shipped config.conf errors:\n{}",
-            conf.errors.format_detailed_report()
-        );
-        assert!(
-            !toml_cfg.errors.has_errors(),
-            "shipped config.toml errors:\n{}",
-            toml_cfg.errors.format_detailed_report()
-        );
-
-        assert_eq!(conf.layout, toml_cfg.layout);
-        assert_eq!(
-            conf.layout,
-            crate::config::LayoutConfig {
-                scroller_default_proportion: 0.8,
-                scroller_proportion_preset: vec![0.5, 0.8, 1.0],
-                ..crate::config::LayoutConfig::default()
-            }
-        );
-        for tag in 1..=9 {
-            assert_eq!(
-                conf.resolve_tag_settings(tag, None),
-                toml_cfg.resolve_tag_settings(tag, None)
-            );
-            assert_eq!(conf.resolve_tag_settings(tag, None).layout, Layout::Tile);
-        }
-
-        let summary = conf
-            .format_unapplied_summary()
-            .expect("shipped configs contain unapplied options");
-        assert!(summary.contains("blur"));
-        assert!(summary.contains("animations"));
-        let toml_summary = toml_cfg
-            .format_unapplied_summary()
-            .expect("shipped toml contains unapplied options");
-        assert!(toml_summary.contains("blur"));
-    }
-
-    #[test]
-    fn custom_conf_and_toml_produce_identical_layout_and_geometry_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let included_conf = dir.path().join("inc.conf");
-        fs::write(&included_conf, "smart_gaps=true\n").unwrap();
-
-        let main_conf = dir.path().join("config.conf");
-        fs::write(
-            &main_conf,
-            "\
-# Conf parity test
-var=outer_h,32
-gap_inner_horizontal=18
-gap_inner_vertical=12
-gap_outer_horizontal=$outer_h
-gap_outer_vertical=24
-default_master_factor=0.65
-default_master_count=2
-monocle_no_gap=1
-source=./inc.conf
-tag_rule=id:1,layout_name:tile
-tag_rule=id:2,layout_name:monocle
-tag_rule=id:3,layout_name:right_tile,master_count:1,master_factor:0.7
-",
-        )
-        .unwrap();
-
-        let main_toml = dir.path().join("config.toml");
-        fs::write(
-            &main_toml,
-            "\
-[var]
-outer_h = 32
-
-[global]
-gap_inner_horizontal = 18
-gap_inner_vertical = 12
-gap_outer_horizontal = \"$outer_h\"
-gap_outer_vertical = 24
-smart_gaps = true
-default_master_factor = 0.65
-default_master_count = 2
-monocle_no_gap = true
-
-[[rule.tag_rule]]
-id = 1
-layout_name = \"tile\"
-
-[[rule.tag_rule]]
-id = 2
-layout_name = \"monocle\"
-
-[[rule.tag_rule]]
-id = 3
-layout_name = \"right_tile\"
-master_count = 1
-master_factor = 0.7
-",
-        )
-        .unwrap();
-
-        let c_cfg = MangoConfig::load(Some(&main_conf)).unwrap();
-        let t_cfg = MangoConfig::load(Some(&main_toml)).unwrap();
-        assert!(
-            !c_cfg.errors.has_errors(),
-            "{}",
-            c_cfg.errors.format_detailed_report()
-        );
-        assert!(
-            !t_cfg.errors.has_errors(),
-            "{}",
-            t_cfg.errors.format_detailed_report()
-        );
-        assert_eq!(c_cfg.layout, t_cfg.layout);
-
-        for tag in 1..=9 {
-            assert_eq!(
-                c_cfg.resolve_tag_settings(tag, None),
-                t_cfg.resolve_tag_settings(tag, None)
-            );
-        }
-
-        let tag1 = c_cfg.resolve_tag_settings(1, None);
-        assert_eq!(tag1.layout, Layout::Tile);
-        assert_eq!(tag1.master_count, 2);
-        assert!((tag1.master_factor - 0.65).abs() < 1e-6);
-
-        let tag2 = t_cfg.resolve_tag_settings(2, None);
-        assert_eq!(tag2.layout, Layout::Monocle);
-
-        let tag3 = t_cfg.resolve_tag_settings(3, None);
-        assert_eq!(tag3.layout, Layout::RightTile);
-        assert_eq!(tag3.master_count, 1);
-
-        let custom_tiles = tag1
-            .layout
-            .arrange_with_config((1280, 800).into(), 3, &c_cfg.layout);
-        let default_tiles = Layout::Tile.arrange((1280, 800).into(), 3);
-        assert_ne!(custom_tiles, default_tiles);
-        // 2 masters stacked on the left, 1 stack window on the right:
-        assert_eq!(custom_tiles[0].loc, (32, 24).into());
-        assert_eq!(custom_tiles[1].loc.x, 32);
-        assert_eq!(custom_tiles[2].loc.y, 24);
-        assert!(custom_tiles[2].loc.x > custom_tiles[0].loc.x);
-    }
-
-    #[test]
-    fn reports_invalid_values_and_out_of_range_errors_with_file_line_and_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let bad_conf = dir.path().join("bad.conf");
-        fs::write(
-            &bad_conf,
-            "\
-gap_inner_horizontal=notanint
-gap_outer_vertical=-5
-default_master_factor=1.5
-tag_rule=id:1,layout_name:bogus_layout
-unknown_option=42
-missing_equals_line
-",
-        )
-        .unwrap();
-
-        let res = MangoConfig::load_for_check(Some(&bad_conf)).unwrap();
-        assert!(res.errors.has_errors());
-        let report = res.errors.format_detailed_report();
-        let path_str = bad_conf.to_string_lossy();
-        assert!(report.contains(&format!("{path_str}:1")));
-        assert!(report.contains("gap_inner_horizontal"));
-        assert!(report.contains(&format!("{path_str}:2")));
-        assert!(report.contains("gap_outer_vertical"));
-        assert!(report.contains(&format!("{path_str}:3")));
-        assert!(report.contains("default_master_factor"));
-        assert!(report.contains(&format!("{path_str}:4")));
-        assert!(report.contains("tag_rule.layout_name"));
-        assert!(report.contains(&format!("{path_str}:5")));
-        assert!(report.contains("unknown_option"));
-        assert!(report.contains(&format!("{path_str}:6")));
-
-        let bad_toml = dir.path().join("bad.toml");
-        fs::write(
-            &bad_toml,
-            "\
-[global]
-gap_inner_horizontal = \"abc\"
-smart_gaps = \"maybe\"
-
-[[rule.tag_rule]]
-id = 99
-layout_name = \"tile\"
-",
-        )
-        .unwrap();
-        let tres = MangoConfig::load_for_check(Some(&bad_toml)).unwrap();
-        assert!(tres.errors.has_errors());
-        let treport = tres.errors.format_detailed_report();
-        let tpath_str = bad_toml.to_string_lossy();
-        assert!(treport.contains(&format!("{tpath_str}:2")));
-        assert!(treport.contains("gap_inner_horizontal"));
-        assert!(treport.contains(&format!("{tpath_str}:3")));
-        assert!(treport.contains("smart_gaps"));
-        assert!(treport.contains(&format!("{tpath_str}:6")));
-        assert!(treport.contains("tag_rule.id"));
-    }
-
-    #[test]
-    fn explicit_missing_file_returns_error_and_default_search_without_files_uses_defaults() {
-        let err = MangoConfig::load(Some(Path::new("/nonexistent/mango/config.conf"))).unwrap_err();
-        assert!(err.to_string().contains("/nonexistent/mango/config.conf"));
-
-        // Non-layout options (e.g. window_rule) are valid upstream syntax tracked as unapplied without error.
-        let dir = tempfile::tempdir().unwrap();
-        let deferred_conf = dir.path().join("deferred.conf");
-        fs::write(&deferred_conf, "tag_rule=id:1,no_hide:1\n").unwrap();
-        let loaded = MangoConfig::load_for_check(Some(&deferred_conf)).unwrap();
-        assert!(!loaded.errors.has_errors());
-        assert_eq!(loaded.resolve_tag_settings(1, None).layout, Layout::Tile);
-        assert!(
-            loaded
-                .unapplied_options
-                .iter()
-                .any(|item| item.key.contains("no_hide"))
-        );
-    }
-
-    #[test]
-    fn toml_root_keys_before_global_apply_and_preserve_override_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let root_only = dir.path().join("root.toml");
-        fs::write(
-            &root_only,
-            "\
-gap_outer_horizontal = 40
-
-[global]
-gap_inner_horizontal = 16
-",
-        )
-        .unwrap();
-        let loaded = MangoConfig::load(Some(&root_only)).unwrap();
-        assert!(!loaded.errors.has_errors());
-        assert_eq!(loaded.layout.gap_outer_horizontal, 40);
-        assert_eq!(loaded.layout.gap_inner_horizontal, 16);
-
-        let override_toml = dir.path().join("override.toml");
-        let child_toml = dir.path().join("child.toml");
-        fs::write(
-            &child_toml,
-            "\
-[global]
-gap_outer_horizontal = 32
-gap_inner_horizontal = 14
-",
-        )
-        .unwrap();
-        fs::write(
-            &override_toml,
-            "\
-gap_outer_horizontal = 40
-gap_outer_vertical = 18
-
-[global]
-gap_outer_horizontal = 22
-source = \"./child.toml\"
-gap_outer_vertical = 36
-",
-        )
-        .unwrap();
-        let over = MangoConfig::load(Some(&override_toml)).unwrap();
-        assert!(!over.errors.has_errors());
-        // Line order: root outer_h=40 -> [global] outer_h=22 -> child outer_h=32;
-        // outer_v=18 -> [global] outer_v=36 (line after child include stays 36).
-        assert_eq!(over.layout.gap_outer_horizontal, 32);
-        assert_eq!(over.layout.gap_inner_horizontal, 14);
-        assert_eq!(over.layout.gap_outer_vertical, 36);
-    }
-
-    #[test]
-    fn extensionless_config_with_leading_comments_detects_toml_and_applies() {
-        let dir = tempfile::tempdir().unwrap();
-        let extless = dir.path().join("mango-config");
-        let content = "\
-# leading comment
-   # indented comment
-
-[global]
-gap_outer_horizontal = 40
-gap_inner_horizontal = 12
-";
-        fs::write(&extless, content).unwrap();
-        assert_eq!(detect_format(&extless, content), ConfigSourceKind::Toml);
-
-        let loaded = MangoConfig::load(Some(&extless)).unwrap();
-        assert!(!loaded.errors.has_errors());
-        assert_eq!(loaded.layout.gap_outer_horizontal, 40);
-        assert_eq!(loaded.layout.gap_inner_horizontal, 12);
-
-        let crlf_content = "# crlf comment\r\n[global]\r\ngap_outer_horizontal = 44\r\n";
-        assert_eq!(
-            detect_format(Path::new("noext"), crlf_content),
-            ConfigSourceKind::Toml
-        );
-        let conf_content = "# comment\ngap_outer_horizontal=40\n";
-        assert_eq!(
-            detect_format(Path::new("noext"), conf_content),
-            ConfigSourceKind::Conf
-        );
-    }
-
-    #[test]
-    fn conf_include_override_order_and_tag_zero_match_upstream_syntax() {
-        let dir = tempfile::tempdir().unwrap();
-        let child = dir.path().join("child.conf");
-        let main_conf = dir.path().join("main.conf");
-        fs::write(&child, "gap_outer_horizontal=34\ngap_inner_horizontal=18\n").unwrap();
-        fs::write(
-            &main_conf,
-            "\
-gap_outer_horizontal=40
-source=./child.conf
-gap_inner_horizontal=8
-tag_rule=id:0,layout_name:tile
-",
-        )
-        .unwrap();
-        let loaded = MangoConfig::load(Some(&main_conf)).unwrap();
-        assert!(!loaded.errors.has_errors());
-        assert_eq!(loaded.layout.gap_outer_horizontal, 34);
-        assert_eq!(loaded.layout.gap_inner_horizontal, 8);
-        assert!(
-            loaded
-                .unapplied_options
-                .iter()
-                .any(|item| item.key == "tag_rule.id(0)")
-        );
-    }
-
-    #[test]
-    fn conf_and_toml_enable_layout_rules_for_the_highest_tag() {
-        let dir = tempfile::tempdir().unwrap();
-        let conf = dir.path().join("tags.conf");
-        let toml = dir.path().join("tags.toml");
-        fs::write(&conf, "tag_num=31\ntag_rule=id:31,layout_name:monocle\n").unwrap();
-        fs::write(
-            &toml,
-            "[global]\ntag_num=31\n[[rule.tag_rule]]\nid=31\nlayout_name=\"monocle\"\n",
-        )
-        .unwrap();
-
-        for path in [conf, toml] {
-            let loaded = MangoConfig::load(Some(&path)).unwrap();
-            assert!(!loaded.errors.has_errors());
-            assert_eq!(loaded.layout.tag_count, 31);
-            assert_eq!(
-                loaded.resolve_tag_settings(31, None).layout,
-                Layout::Monocle
-            );
-        }
-    }
-
-    #[test]
-    fn dwindle_options_and_tag_rule_apply_identically_in_conf_and_toml() {
-        let dir = tempfile::tempdir().unwrap();
-        let conf_path = dir.path().join("dwindle.conf");
-        let toml_path = dir.path().join("dwindle.toml");
-
-        fs::write(
-            &conf_path,
-            "\
-dwindle_vertical_split=2
-dwindle_horizontal_split=0
-dwindle_preserve_split=1
-dwindle_smart_split=1
-dwindle_drop_simple_split=0
-dwindle_manual_split=1
-dwindle_split_ratio=0.65
-tag_rule=id:1,layout_name:dwindle
-",
-        )
-        .unwrap();
-
-        fs::write(
-            &toml_path,
-            "\
-[global]
-dwindle_vertical_split = 2
-dwindle_horizontal_split = 0
-dwindle_preserve_split = 1
-dwindle_smart_split = 1
-dwindle_drop_simple_split = 0
-dwindle_manual_split = 1
-dwindle_split_ratio = 0.65
-
-[[rule.tag_rule]]
-id = 1
-layout_name = \"dwindle\"
-",
-        )
-        .unwrap();
-
-        let conf_cfg = MangoConfig::load(Some(&conf_path)).unwrap();
-        let toml_cfg = MangoConfig::load(Some(&toml_path)).unwrap();
-        assert!(!conf_cfg.errors.has_errors());
-        assert!(!toml_cfg.errors.has_errors());
-        assert_eq!(conf_cfg.layout, toml_cfg.layout);
-        assert!(conf_cfg.unapplied_options.is_empty());
-        assert!(toml_cfg.unapplied_options.is_empty());
-        assert_eq!(conf_cfg.layout.dwindle_vertical_split, 2);
-        assert_eq!(conf_cfg.layout.dwindle_horizontal_split, 0);
-        assert!(conf_cfg.layout.dwindle_preserve_split);
-        assert!(conf_cfg.layout.dwindle_smart_split);
-        assert!(!conf_cfg.layout.dwindle_drop_simple_split);
-        assert!(conf_cfg.layout.dwindle_manual_split);
-        assert!((conf_cfg.layout.dwindle_split_ratio - 0.65).abs() < 1e-6);
-        assert_eq!(
-            conf_cfg.resolve_tag_settings(1, None).layout,
-            Layout::Dwindle
-        );
-        assert_eq!(
-            toml_cfg.resolve_tag_settings(1, None).layout,
-            Layout::Dwindle
-        );
-
-        let bad_dwindle = dir.path().join("bad-dwindle.conf");
-        fs::write(
-            &bad_dwindle,
-            "\
-dwindle_split_ratio=1.5
-dwindle_horizontal_split=3
-",
-        )
-        .unwrap();
-        let bad = MangoConfig::load_for_check(Some(&bad_dwindle)).unwrap();
-        assert!(bad.errors.has_errors());
-        let report = bad.errors.format_detailed_report();
-        assert!(report.contains("dwindle_split_ratio"));
-        assert!(report.contains("dwindle_horizontal_split"));
-    }
-
-    #[test]
-    fn scroller_options_and_tag_rule_apply_identically_in_conf_and_toml() {
-        let dir = tempfile::tempdir().unwrap();
-        let conf_path = dir.path().join("scroller.conf");
-        let toml_path = dir.path().join("scroller.toml");
-
-        fs::write(
-            &conf_path,
-            "\
-scroller_structs=24
-scroller_default_proportion=0.6
-scroller_default_proportion_single=0.8
-scroller_ignore_proportion_single=0
-scroller_focus_center=1
-scroller_prefer_center=1
-scroller_prefer_overspread=0
-scroller_proportion_preset=0.5,0.8,1.0
-edge_scroller_pointer_focus=0
-edge_scroller_focus_allow_speed=12.5
-tag_rule=id:1,layout_name:scroller,scroller_default_proportion:0.65,scroller_default_proportion_single:0.85,scroller_ignore_proportion_single:0
-tag_rule=id:2,layout_name:vertical_scroller
-",
-        )
-        .unwrap();
-
-        fs::write(
-            &toml_path,
-            "\
-[global]
-scroller_structs = 24
-scroller_default_proportion = 0.6
-scroller_default_proportion_single = 0.8
-scroller_ignore_proportion_single = 0
-scroller_focus_center = 1
-scroller_prefer_center = 1
-scroller_prefer_overspread = 0
-scroller_proportion_preset = [0.5, 0.8, 1.0]
-edge_scroller_pointer_focus = 0
-edge_scroller_focus_allow_speed = 12.5
-
-[[rule.tag_rule]]
-id = 1
-layout_name = \"scroller\"
-scroller_default_proportion = 0.65
-scroller_default_proportion_single = 0.85
-scroller_ignore_proportion_single = 0
-
-[[rule.tag_rule]]
-id = 2
-layout_name = \"vertical_scroller\"
-",
-        )
-        .unwrap();
-
-        let conf_cfg = MangoConfig::load(Some(&conf_path)).unwrap();
-        let toml_cfg = MangoConfig::load(Some(&toml_path)).unwrap();
-        assert!(!conf_cfg.errors.has_errors());
-        assert!(!toml_cfg.errors.has_errors());
-        assert_eq!(conf_cfg.layout, toml_cfg.layout);
-        assert!(conf_cfg.unapplied_options.is_empty());
-        assert!(toml_cfg.unapplied_options.is_empty());
-
-        let t1 = conf_cfg.resolve_tag_settings(1, None);
-        assert_eq!(t1, toml_cfg.resolve_tag_settings(1, None));
-        assert_eq!(t1.layout, Layout::Scroller);
-        assert!((t1.scroller_default_proportion - 0.65).abs() < 1e-6);
-        assert!((t1.scroller_default_proportion_single - 0.85).abs() < 1e-6);
-        assert!(!t1.scroller_ignore_proportion_single);
-        assert_eq!(
-            conf_cfg.resolve_tag_settings(2, None).layout,
-            Layout::VerticalScroller
-        );
-
-        let bad_scroller = dir.path().join("bad-scroller.conf");
-        fs::write(
-            &bad_scroller,
-            "\
-scroller_default_proportion=1.5
-scroller_structs=-1
-scroller_proportion_preset=0.5,oops
-",
-        )
-        .unwrap();
-        let bad = MangoConfig::load_for_check(Some(&bad_scroller)).unwrap();
-        assert!(bad.errors.has_errors());
-        let report = bad.errors.format_detailed_report();
-        assert!(report.contains("scroller_default_proportion"));
-        assert!(report.contains("scroller_structs"));
-        assert!(report.contains("scroller_proportion_preset"));
-    }
-}
+mod tests;

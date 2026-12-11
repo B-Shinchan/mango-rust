@@ -1,6 +1,10 @@
 use std::fs;
 
+use std::time::{Duration, Instant};
+
 use smithay::{
+    backend::input::KeyState,
+    input::keyboard::Keycode,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     utils::Transform,
 };
@@ -368,4 +372,533 @@ fn live_config_shrinks_views_and_reapplies_monitor_rules() {
     assert_eq!(desktop.output_states.master_settings_for("DP-1", 3).0, 3);
     assert_eq!(desktop.layout_for("DP-1", 30), Layout::Tile);
     assert!(desktop.set_option("focus_on_activate", "0").is_err());
+}
+
+fn tap_key(desktop: &mut Desktop, code: Keycode, time: &mut u32) {
+    desktop.key(code, KeyState::Pressed, *time);
+    *time += 10;
+    desktop.key(code, KeyState::Released, *time);
+    *time += 10;
+}
+
+#[test]
+fn configured_keybindings_modes_modifiers_and_flags_drive_desktop() {
+    const KC_1: Keycode = Keycode::new(10);
+    const KC_2: Keycode = Keycode::new(11);
+    const KC_R: Keycode = Keycode::new(27);
+    const KC_P: Keycode = Keycode::new(33);
+    const KC_J: Keycode = Keycode::new(44);
+    const KC_CAPS: Keycode = Keycode::new(66);
+    const KC_NUMLOCK: Keycode = Keycode::new(77);
+    const KC_ESC: Keycode = Keycode::new(9);
+    const KC_LCTRL: Keycode = Keycode::new(37);
+    const KC_LALT: Keycode = Keycode::new(64);
+    const KC_LSHIFT: Keycode = Keycode::new(50);
+    const KC_M: Keycode = Keycode::new(58);
+    const KC_LSUPER: Keycode = Keycode::new(133);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("binds.conf");
+    let env_marker = dir.path().join("env_spawn.txt");
+    fs::write(
+        &cfg_path,
+        format!(
+            "\
+repeat_rate=40
+repeat_delay=300
+env=MANGO_BIND_ENV,ok_env_val
+bind=ALT,2,view,2
+bindc=ALT,r,setkeymode,resize
+bindc=ALT,r,setlayout,grid
+bindr=SUPER,Super_L,setlayout,grid
+bindn=ALT,j,incnmaster,1
+bindp=ALT,p,view,3
+key_mode=resize
+bind=NONE,m,setlayout,monocle
+bind=NONE,Escape,setkeymode,default
+key_mode=common
+bind=SUPER,1,view,1
+bind=SUPER+SHIFT,e,spawn,sh -c 'printf \"%s\" \"$MANGO_BIND_ENV\" > {0}.tmp && mv {0}.tmp {0}'
+",
+            env_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = crate::config::MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+    assert!(
+        !cfg.errors.has_errors(),
+        "{}",
+        cfg.errors.format_detailed_report()
+    );
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
+    let output = synthetic_output("HDMI-A-1", 0);
+    desktop.space.map_output(&output, (0, 0));
+    desktop.apply_tag_rules_for_output(&output);
+    desktop.output_states.set_active("HDMI-A-1".into());
+
+    let mut t = 100u32;
+
+    // Wrong modifiers: Ctrl+Alt+2 must NOT trigger Alt+2.
+    desktop.key(KC_LCTRL, KeyState::Pressed, t);
+    t += 10;
+    desktop.key(KC_LALT, KeyState::Pressed, t);
+    t += 10;
+    tap_key(&mut desktop, KC_2, &mut t);
+    desktop.key(KC_LALT, KeyState::Released, t);
+    t += 10;
+    desktop.key(KC_LCTRL, KeyState::Released, t);
+    t += 10;
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(0));
+
+    // Toggle CapsLock and NumLock on: CLEANMASK ignores lock modifiers.
+    tap_key(&mut desktop, KC_CAPS, &mut t);
+    tap_key(&mut desktop, KC_NUMLOCK, &mut t);
+    desktop.key(KC_LALT, KeyState::Pressed, t);
+    t += 10;
+    tap_key(&mut desktop, KC_2, &mut t);
+    desktop.key(KC_LALT, KeyState::Released, t);
+    t += 10;
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(1));
+
+    // Mode isolation: bare 'm' in default mode does not switch to Monocle.
+    tap_key(&mut desktop, KC_M, &mut t);
+    assert_eq!(desktop.key_mode, "default");
+    assert_eq!(desktop.layout_for("HDMI-A-1", 1), Layout::Tile);
+
+    // Switch to 'resize' mode via Alt+r, run bare 'm', verify 'common' Super+1 still fires, then Escape back.
+    desktop.key(KC_LALT, KeyState::Pressed, t);
+    t += 10;
+    tap_key(&mut desktop, KC_R, &mut t);
+    desktop.key(KC_LALT, KeyState::Released, t);
+    t += 10;
+    assert_eq!(desktop.key_mode, "resize");
+    assert_eq!(desktop.layout_for("HDMI-A-1", 1), Layout::Tile);
+    tap_key(&mut desktop, KC_M, &mut t);
+    assert_eq!(desktop.layout_for("HDMI-A-1", 1), Layout::Monocle);
+
+    // Hold Super, press '1' (common mode), then release Super:
+    // releasing Super must NOT trigger `bindr=SUPER,Super_L,setlayout,grid` because `1` invalidated tap hold.
+    desktop.key(KC_LSUPER, KeyState::Pressed, t);
+    t += 10;
+    tap_key(&mut desktop, KC_1, &mut t);
+    desktop.key(KC_LSUPER, KeyState::Released, t);
+    t += 10;
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(0));
+    assert_ne!(desktop.layout_for("HDMI-A-1", 0), Layout::Grid);
+    desktop.key(KC_LSUPER, KeyState::Pressed, t);
+    t += 10;
+    desktop.release_host_input(t);
+    t += 10;
+    assert_ne!(desktop.layout_for("HDMI-A-1", 0), Layout::Grid);
+
+    // Exit resize mode with Escape, then clean Super_L tap DOES fire bindr.
+    tap_key(&mut desktop, KC_ESC, &mut t);
+    assert_eq!(desktop.key_mode, "default");
+    tap_key(&mut desktop, KC_LSUPER, &mut t);
+    assert_eq!(desktop.layout_for("HDMI-A-1", 0), Layout::Grid);
+
+    // bindn (`norepeat`): repeat press on same held key does not double-increment master count.
+    let initial_master = desktop.output_states.master_settings_for("HDMI-A-1", 0).0;
+    desktop.key(KC_LALT, KeyState::Pressed, t);
+    t += 10;
+    desktop.key(KC_J, KeyState::Pressed, t);
+    t += 10;
+    desktop.key(KC_J, KeyState::Pressed, t);
+    t += 10;
+    desktop.key(KC_J, KeyState::Released, t);
+    t += 10;
+    // bindp (`pass`): triggers action WITHOUT marking KC_P in `desktop.shortcuts`.
+    desktop.key(KC_P, KeyState::Pressed, t);
+    t += 10;
+    assert!(!desktop.shortcuts.contains(&KC_P));
+    desktop.key(KC_P, KeyState::Released, t);
+    t += 10;
+    desktop.key(KC_LALT, KeyState::Released, t);
+    t += 10;
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        initial_master + 1
+    );
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(2));
+
+    // Spawn binding runs command with configured [env] variables.
+    const KC_E: Keycode = Keycode::new(26);
+    desktop.key(KC_LSUPER, KeyState::Pressed, t);
+    t += 10;
+    desktop.key(KC_LSHIFT, KeyState::Pressed, t);
+    t += 10;
+    tap_key(&mut desktop, KC_E, &mut t);
+    desktop.key(KC_LSHIFT, KeyState::Released, t);
+    t += 10;
+    desktop.key(KC_LSUPER, KeyState::Released, t);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !env_marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read_to_string(&env_marker).unwrap(), "ok_env_val");
+}
+
+#[test]
+fn reload_config_preserves_working_bindings_on_failure_and_reapplies_on_success() {
+    const KC_2: Keycode = Keycode::new(11);
+    const KC_3: Keycode = Keycode::new(12);
+    const KC_LALT: Keycode = Keycode::new(64);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.conf");
+    let exec_marker = dir.path().join("reload_exec.txt");
+    let once_marker = dir.path().join("reload_once.txt");
+
+    fs::write(
+        &cfg_path,
+        "repeat_rate=33\nrepeat_delay=450\nbind=ALT,2,view,2\n",
+    )
+    .unwrap();
+    let cfg = crate::config::MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
+    let output = synthetic_output("HDMI-A-1", 0);
+    desktop.space.map_output(&output, (0, 0));
+    desktop.apply_tag_rules_for_output(&output);
+    desktop.output_states.set_active("HDMI-A-1".into());
+
+    let mut t = 500u32;
+
+    // Break the config on disk with an invalid binding + invalid repeat_rate.
+    fs::write(
+        &cfg_path,
+        "repeat_rate=99999\nbind=ALT,2,view,2\nbind=ALT,2,view,3\nbind=BADMOD,4,quit\n",
+    )
+    .unwrap();
+    let err = desktop.reload_config(None).unwrap_err();
+    assert!(err.contains("repeat_rate"));
+    assert!(err.contains("unknown modifier"));
+    assert!(desktop.last_reload_error.is_some());
+    assert_eq!(desktop.config.keyboard.repeat_rate, 33);
+
+    // Last working binding still switches to tag 2!
+    desktop.key(KC_LALT, KeyState::Pressed, t);
+    t += 10;
+    tap_key(&mut desktop, KC_2, &mut t);
+    desktop.key(KC_LALT, KeyState::Released, t);
+    t += 10;
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(1));
+
+    // Fix the config with a new binding + `exec` + `exec_once` and reload cleanly.
+    fs::write(
+        &cfg_path,
+        format!(
+            "\
+repeat_rate=50
+repeat_delay=350
+bind=ALT,3,view,3
+exec=touch {}
+exec_once=touch {}
+",
+            exec_marker.display(),
+            once_marker.display()
+        ),
+    )
+    .unwrap();
+    desktop.reload_config(None).unwrap();
+    assert!(desktop.last_reload_error.is_none());
+    assert_eq!(desktop.config.keyboard.repeat_rate, 50);
+    assert_eq!(desktop.config.keyboard.repeat_delay, 350);
+
+    // Old Alt+2 binding no longer switches away from tag 2; new Alt+3 moves to tag 3.
+    desktop.key(KC_LALT, KeyState::Pressed, t);
+    t += 10;
+    tap_key(&mut desktop, KC_2, &mut t);
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(1));
+    tap_key(&mut desktop, KC_3, &mut t);
+    desktop.key(KC_LALT, KeyState::Released, t);
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(2));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !exec_marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(exec_marker.exists(), "exec should run on reload_config");
+    assert!(
+        !once_marker.exists(),
+        "exec_once must not run again on reload_config"
+    );
+}
+
+#[test]
+fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
+    use std::{
+        os::fd::AsFd,
+        os::unix::net::UnixStream,
+        sync::{Arc, mpsc},
+        thread,
+    };
+
+    use smithay::reexports::wayland_server::Display;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle, delegate_noop,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+    };
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct WindowSnap {
+        app_id: String,
+        title: String,
+        floating: bool,
+        tags: Vec<usize>,
+        has_float_geometry: bool,
+    }
+
+    enum ServerCmd {
+        Snapshot(mpsc::Sender<Vec<WindowSnap>>),
+        Reload(mpsc::Sender<Result<(), String>>),
+        ActiveTags(mpsc::Sender<TagSet>),
+    }
+
+    #[derive(Default)]
+    struct Client {
+        configured: usize,
+    }
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
+        fn event(
+            client: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                client.configured += 1;
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+    delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+    delegate_noop!(Client: ignore wl_surface::WlSurface);
+    delegate_noop!(Client: ignore wl_shm::WlShm);
+    delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+    delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("window-rules.conf");
+    fs::write(
+        &cfg_path,
+        "\
+tag_rule=id:3,open_as_floating:1
+window_rule=app_id:^org\\.test\\.FloatApp$,is_floating:1
+window_rule=app_id:^org\\.test\\.TaggedApp$,title:Alpha,tags:2|3
+window_rule=app_id:^org\\.test\\.ForceTiledOnFloatTag$,tags:3,is_floating:0
+window_rule=app_id:^org\\.test\\.TagThreeDefault$,tags:3
+window_rule=app_id:^org\\.test\\.QuietApp$,tags:4,is_tag_silent:1
+window_rule_once=app_id:^org\\.test\\.OnceApp$,is_floating:1,tags:2
+window_rule=title:broken,is_floating:1
+",
+    )
+    .unwrap();
+
+    let cfg = crate::config::MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+    assert!(
+        !cfg.errors.has_errors(),
+        "{}",
+        cfg.errors.format_detailed_report()
+    );
+
+    let (server_socket, client_socket) = UnixStream::pair().unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ServerCmd>();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut display = Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
+        let output = synthetic_output("HDMI-A-1", 0);
+        desktop.space.map_output(&output, (0, 0));
+        desktop.apply_tag_rules_for_output(&output);
+        desktop.output_states.set_active("HDMI-A-1".into());
+        display
+            .handle()
+            .insert_client(
+                server_socket,
+                Arc::new(crate::protocols::ClientState::default()),
+            )
+            .unwrap();
+        ready_tx.send(()).unwrap();
+        loop {
+            display.dispatch_clients(&mut desktop).unwrap();
+            display.flush_clients().unwrap();
+            match cmd_rx.recv_timeout(Duration::from_millis(1)) {
+                Ok(ServerCmd::Snapshot(reply)) => {
+                    let snaps = desktop
+                        .mapped_windows()
+                        .map(|entry| {
+                            let (app_id, title) = crate::desktop::window_identifiers(&entry.window);
+                            WindowSnap {
+                                app_id: app_id.unwrap_or_default(),
+                                title: title.unwrap_or_default(),
+                                floating: entry.floating,
+                                tags: entry.tags.numbers().collect(),
+                                has_float_geometry: entry.float_geometry.is_some(),
+                            }
+                        })
+                        .collect();
+                    let _ = reply.send(snaps);
+                }
+                Ok(ServerCmd::Reload(reply)) => {
+                    let res = desktop.reload_config(None);
+                    let _ = reply.send(res);
+                }
+                Ok(ServerCmd::ActiveTags(reply)) => {
+                    let _ = reply.send(desktop.view());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let snapshot = || {
+        let (tx, rx) = mpsc::channel();
+        cmd_tx.send(ServerCmd::Snapshot(tx)).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    let current_tags = || {
+        let (tx, rx) = mpsc::channel();
+        cmd_tx.send(ServerCmd::ActiveTags(tx)).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+
+    let connection = Connection::from_socket(client_socket).unwrap();
+    let (globals, mut queue) = registry_queue_init::<Client>(&connection).unwrap();
+    let handle = queue.handle();
+    let compositor: wl_compositor::WlCompositor = globals.bind(&handle, 1..=5, ()).unwrap();
+    let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&handle, 1..=5, ()).unwrap();
+    let shm: wl_shm::WlShm = globals.bind(&handle, 1..=1, ()).unwrap();
+
+    let shm_file = tempfile::tempfile().unwrap();
+    shm_file.set_len(64).unwrap();
+    let pool = shm.create_pool(shm_file.as_fd(), 64, &handle, ());
+    let buffer = pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &handle, ());
+
+    let mut client = Client::default();
+    let mut spawn_mapped_window = |app_id: Option<&str>, title: Option<&str>| {
+        let surface = compositor.create_surface(&handle, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &handle, ());
+        let toplevel = xdg_surface.get_toplevel(&handle, ());
+        if let Some(id) = app_id {
+            toplevel.set_app_id(id.to_owned());
+        }
+        if let Some(t) = title {
+            toplevel.set_title(t.to_owned());
+        }
+        surface.commit();
+        let before = client.configured;
+        while client.configured == before {
+            queue.blocking_dispatch(&mut client).unwrap();
+        }
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        queue.roundtrip(&mut client).unwrap();
+        (surface, xdg_surface, toplevel)
+    };
+
+    let _w1 = spawn_mapped_window(Some("org.test.FloatApp"), Some("Player"));
+    let _w2 = spawn_mapped_window(Some("org.test.TaggedApp"), Some("Alpha Omega"));
+    assert_eq!(current_tags(), TagSet::parse("2|3").unwrap());
+    let _w3 = spawn_mapped_window(Some("org.test.TaggedApp"), Some("Other"));
+    let _w4 = spawn_mapped_window(Some("org.test.ForceTiledOnFloatTag"), Some("Tiled"));
+    let _w5 = spawn_mapped_window(Some("org.test.TagThreeDefault"), Some("TagThree"));
+    let _w6 = spawn_mapped_window(Some("org.test.OnceApp"), Some("Once1"));
+    let _w7 = spawn_mapped_window(Some("org.test.OnceApp"), Some("Once2"));
+    let _w8 = spawn_mapped_window(Some("org.test.Unlabelled"), None);
+    let _quiet = spawn_mapped_window(Some("org.test.QuietApp"), Some("Quiet"));
+    assert_eq!(current_tags(), TagSet::parse("2|3").unwrap());
+
+    let snaps = snapshot();
+    assert_eq!(snaps.len(), 9);
+    let find = |id: &str, title: &str| {
+        snaps
+            .iter()
+            .find(|s| s.app_id == id && s.title == title)
+            .expect("mapped client missing")
+    };
+
+    let float_app = find("org.test.FloatApp", "Player");
+    assert!(float_app.floating);
+    assert!(float_app.has_float_geometry);
+    assert_eq!(float_app.tags, vec![1]);
+
+    let tagged_alpha = find("org.test.TaggedApp", "Alpha Omega");
+    assert!(!tagged_alpha.floating);
+    assert_eq!(tagged_alpha.tags, vec![2, 3]);
+
+    let tagged_other = find("org.test.TaggedApp", "Other");
+    assert!(!tagged_other.floating);
+    assert_eq!(tagged_other.tags, vec![2, 3]);
+
+    let forced_tiled = find("org.test.ForceTiledOnFloatTag", "Tiled");
+    assert!(!forced_tiled.floating);
+    assert_eq!(forced_tiled.tags, vec![3]);
+
+    let tag3_default = find("org.test.TagThreeDefault", "TagThree");
+    assert!(tag3_default.floating);
+    assert_eq!(tag3_default.tags, vec![3]);
+
+    let once1 = find("org.test.OnceApp", "Once1");
+    assert!(once1.floating);
+    assert_eq!(once1.tags, vec![2]);
+
+    let once2 = find("org.test.OnceApp", "Once2");
+    assert!(!once2.floating);
+    assert_eq!(once2.tags, vec![2, 3]);
+
+    let broken = find("org.test.Unlabelled", "");
+    assert!(broken.floating);
+    assert_eq!(find("org.test.QuietApp", "Quiet").tags, vec![4]);
+
+    // Reloading config clears one-shot tracking, so the next OnceApp matches again.
+    let (rtx, rrx) = mpsc::channel();
+    cmd_tx.send(ServerCmd::Reload(rtx)).unwrap();
+    rrx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let _w9 = spawn_mapped_window(Some("org.test.OnceApp"), Some("OnceAfterReload"));
+    let after = snapshot();
+    let once3 = after
+        .iter()
+        .find(|s| s.title == "OnceAfterReload")
+        .expect("reloaded OnceApp missing");
+    assert!(once3.floating);
+    assert_eq!(once3.tags, vec![2]);
+
+    drop(cmd_tx);
+    server.join().unwrap();
 }

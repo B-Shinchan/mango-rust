@@ -2,6 +2,7 @@ mod arrangement;
 mod config_runtime;
 mod output_state;
 mod scratchpad;
+mod session;
 mod tag_navigation;
 #[cfg(test)]
 mod tests;
@@ -20,11 +21,7 @@ use smithay::{
         },
     },
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
-    input::{
-        Seat, SeatState,
-        keyboard::{Keycode, XkbConfig},
-        pointer::CursorImageStatus,
-    },
+    input::{Seat, SeatState, keyboard::Keycode, pointer::CursorImageStatus},
     output::Output,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -117,6 +114,10 @@ pub(crate) struct Desktop {
     pub(crate) cursor_status: CursorImageStatus,
     pub(crate) pending_vt: Option<i32>,
     pub(crate) shortcuts: HashSet<Keycode>,
+    pub(crate) last_hold_keycode: Option<Keycode>,
+    pub(crate) key_mode: String,
+    pub(crate) last_reload_error: Option<String>,
+    applied_once_window_rules: HashSet<usize>,
     pub(crate) config: MangoConfig,
     windows: Vec<ClientWindow>,
     next_window_id: u64,
@@ -151,12 +152,9 @@ impl Desktop {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display, "mango-rust");
         seat.add_keyboard(
-            XkbConfig {
-                layout: &config.layout.xkb_rules_layout,
-                ..Default::default()
-            },
-            250,
-            25,
+            config.keyboard.smithay_xkb_config(),
+            config.keyboard.repeat_delay,
+            config.keyboard.repeat_rate,
         )?;
         seat.add_pointer();
 
@@ -199,6 +197,10 @@ impl Desktop {
             seat,
             seat_state,
             shortcuts: HashSet::new(),
+            last_hold_keycode: None,
+            key_mode: "default".to_owned(),
+            last_reload_error: None,
+            applied_once_window_rules: HashSet::new(),
             config,
             windows: Vec::new(),
             next_window_id: 1,
@@ -386,7 +388,46 @@ impl Desktop {
             .map(OwnedMonitorMatch::from_output)
     }
 
-    pub(super) fn insert_mapped_client(&mut self, entry: ClientWindow) {
+    pub(super) fn insert_mapped_client(&mut self, mut entry: ClientWindow) {
+        let (app_id, title) = window_identifiers(&entry.window);
+        let mut rule_floating: Option<bool> = None;
+        let mut rule_tags: Option<TagSet> = None;
+        let mut open_silent = false;
+        let mut tag_silent = false;
+        for (idx, rule) in self.config.window_rules.iter().enumerate() {
+            if rule.once && self.applied_once_window_rules.contains(&idx) {
+                continue;
+            }
+            if !rule.matches(app_id.as_deref(), title.as_deref()) {
+                continue;
+            }
+            if rule.once {
+                self.applied_once_window_rules.insert(idx);
+            }
+            if let Some(floating) = rule.is_floating {
+                rule_floating = Some(floating);
+            }
+            if let Some(value) = rule.is_open_silent {
+                open_silent = value;
+            }
+            if let Some(value) = rule.is_tag_silent {
+                tag_silent = value;
+            }
+            if let Some(tags) = rule.resolved_tags(self.config.layout.tag_count) {
+                rule_tags = Some(match rule_tags {
+                    Some(existing) => existing.union(tags),
+                    None => tags,
+                });
+            }
+        }
+        if let Some(tags) = rule_tags {
+            entry.tags = tags;
+        }
+        if rule_floating == Some(false) {
+            entry.floating = false;
+            entry.float_geometry = None;
+        }
+
         let tag_num = entry.tags.first() + 1;
         let monitor = entry
             .output_name
@@ -396,6 +437,10 @@ impl Desktop {
             .config
             .resolve_tag_settings(tag_num, monitor.as_ref().map(OwnedMonitorMatch::as_match))
             .open_as_floating;
+        let should_float = match rule_floating {
+            Some(explicit) => explicit,
+            None => entry.floating || open_as_floating,
+        };
         if let Some(out_name) = entry.output_name.as_ref() {
             let label = window_label(&entry.window);
             if !label.is_empty() {
@@ -403,7 +448,7 @@ impl Desktop {
             }
         }
         let owner = entry.output_name.clone();
-        let tag_idx = entry.tags.first();
+        let tags = entry.tags;
         let window = entry.window.clone();
         let insert_idx = if self.config.layout.new_is_master {
             self.windows.insert(0, entry);
@@ -412,15 +457,23 @@ impl Desktop {
             self.windows.push(entry);
             self.windows.len() - 1
         };
-        if open_as_floating
-            && !self.windows[insert_idx].floating
-            && !self.make_floating(insert_idx, true)
-        {
+        if should_float && !self.make_floating(insert_idx, true) {
             self.windows[insert_idx].floating = true;
         }
-        self.output_states
-            .state_for_mut(owner.as_deref())
-            .set_focus(tag_idx, Some(window));
+        let view = self.state_for_name(owner.as_deref()).view;
+        if !tags.intersects(view)
+            && rule_tags.is_some()
+            && !open_silent
+            && !tag_silent
+            && let Some(name) = &owner
+        {
+            self.output_states.set_active(name.clone());
+            self.output_states.set_view(Some(name), tags, false);
+        }
+        let state = self.output_states.state_for_mut(owner.as_deref());
+        if !open_silent && tags.intersects(state.view) {
+            state.set_focus(state.view.first(), Some(window));
+        }
     }
 
     pub(crate) fn request_presentation(
@@ -1442,60 +1495,6 @@ impl Desktop {
         self.relayout();
     }
 
-    pub(crate) fn spawn_command(&self, command: &str, via_shell: bool) {
-        let trimmed = command.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let mut child = if via_shell {
-            let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.arg("-c").arg(trimmed);
-            cmd
-        } else {
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            let Some((program, args)) = parts.split_first() else {
-                return;
-            };
-            let mut cmd = std::process::Command::new(program);
-            cmd.args(args);
-            cmd
-        };
-        child.env_remove("WAYLAND_SOCKET");
-        if let Some(socket) = &self.wayland_socket {
-            child.env("WAYLAND_DISPLAY", socket);
-        }
-        if let Some(ipc_path) = &self.ipc_socket_path {
-            child.env("MANGO_INSTANCE_SIGNATURE", ipc_path);
-        }
-        if let Some(display) = &self.x11_display {
-            child.env("DISPLAY", display);
-        } else {
-            child.env_remove("DISPLAY");
-        }
-        if let Ok(mut spawned) = child.spawn() {
-            std::thread::spawn(move || {
-                let _ = spawned.wait();
-            });
-        }
-    }
-
-    pub(crate) fn spawn_on_empty(&mut self, command: &str, tags: TagSet) {
-        if !tags.within(self.config.layout.tag_count) {
-            return;
-        }
-        let active_name = self.active_output_name();
-        let is_empty = !self.windows.iter().any(|entry| {
-            entry.mapped
-                && !entry.minimized()
-                && entry.output_name == active_name
-                && entry.tags.intersects(tags)
-        });
-        self.set_view(tags);
-        if is_empty {
-            self.spawn_command(command, true);
-        }
-    }
-
     fn focused_client_id_and_geom(&self) -> Option<(u64, Rectangle<i32, Logical>)> {
         let index = self.focused_window_index()?;
         let entry = &self.windows[index];
@@ -1698,34 +1697,36 @@ impl Desktop {
     }
 }
 
-fn window_label(window: &Window) -> String {
+pub(crate) fn window_identifiers(window: &Window) -> (Option<String>, Option<String>) {
     if let Some(toplevel) = window.toplevel() {
-        let (title, app_id) =
-            smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
-                states
-                    .data_map
-                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                    .and_then(|data| data.lock().ok())
-                    .map(|attrs| (attrs.title.clone(), attrs.app_id.clone()))
-                    .unwrap_or_default()
-            });
-        if let Some(t) = title.filter(|s| !s.is_empty()) {
-            return t;
-        }
-        if let Some(a) = app_id.filter(|s| !s.is_empty()) {
-            return a;
-        }
+        return smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .and_then(|data| data.lock().ok())
+                .map(|attrs| (attrs.app_id.clone(), attrs.title.clone()))
+                .unwrap_or_default()
+        });
     }
     #[cfg(feature = "xwayland")]
     if let Some(surface) = window.x11_surface() {
-        let title = surface.title();
-        if !title.is_empty() {
-            return title;
-        }
         let class = surface.class();
-        if !class.is_empty() {
-            return class;
-        }
+        let title = surface.title();
+        return (
+            (!class.is_empty()).then_some(class),
+            (!title.is_empty()).then_some(title),
+        );
+    }
+    (None, None)
+}
+
+fn window_label(window: &Window) -> String {
+    let (app_id, title) = window_identifiers(window);
+    if let Some(t) = title.filter(|s| !s.is_empty()) {
+        return t;
+    }
+    if let Some(a) = app_id.filter(|s| !s.is_empty()) {
+        return a;
     }
     String::new()
 }
