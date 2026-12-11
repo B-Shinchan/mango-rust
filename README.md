@@ -30,6 +30,12 @@ With the default `xwayland` feature and the `Xwayland` executable installed, Man
 
 Run `cargo test --locked` to check layout geometry and tag selection. GitHub Actions also runs Clippy and starts a native Wayland client in the nested compositor using Xvfb and Mesa software rendering.
 
+## Dux Shell (Dank Material Shell)
+
+Mango Rust provides Wayland layer shell for desktop panels and both `ext-data-control-v1` and `wlr-data-control-unstable-v1` for clipboard managers connecting as the compositor's user. You can reuse your installed Dux Shell package and preferences across separate niri and Mango sessions.
+
+Use Mango's own config to map your preferred shortcuts. The [NixOS guide](docs/installation.md#dux-shell-in-a-mango-session) explains session startup and how to validate a Mango config. Secure locking, screenshots, and niri-specific desktop controls still need compositor support.
+
 ## Control the nested compositor
 
 The Rust build includes `mmsg`. It uses the same socket variable and line protocol as Mango's original command client. For clients launched via `mango-rust -- PROGRAM`, the compositor sets `MANGO_INSTANCE_SIGNATURE`. From another terminal, export the socket path printed at startup before invoking `mmsg`.

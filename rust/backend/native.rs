@@ -1134,9 +1134,8 @@ pub(crate) fn run_with_readiness(
         }
 
         for client in state.clients.drain(..) {
-            let _ = display
-                .handle()
-                .insert_client(client, Arc::new(ClientState::default()));
+            let client_state = Arc::new(ClientState::for_connection(&client));
+            let _ = display.handle().insert_client(client, client_state);
         }
 
         if std::mem::take(&mut state.wayland) {

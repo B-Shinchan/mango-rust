@@ -137,10 +137,8 @@ pub(crate) fn run_with_readiness(
         };
         event_loop.dispatch(timeout, &mut ready)?;
         for stream in ready.clients.drain(..) {
-            if let Err(error) = desktop
-                .display
-                .insert_client(stream, Arc::new(ClientState::default()))
-            {
+            let client_state = Arc::new(ClientState::for_connection(&stream));
+            if let Err(error) = desktop.display.insert_client(stream, client_state) {
                 eprintln!("mango-rust: could not accept client: {error}");
             }
         }

@@ -1,8 +1,9 @@
 [Desktop Entry]
 Encoding=UTF-8
-Name=Mango
+Name=Mango Rust
 DesktopNames=mango;wlroots
-Comment=mango WM
-Exec=mango
+Comment=Mango Rust Wayland compositor
+Exec=mango --native
+TryExec=mango
 Icon=mango
 Type=Application

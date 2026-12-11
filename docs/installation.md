@@ -208,9 +208,9 @@ programs.mango = {
 };
 ```
 
-Keep one provider of the `mango.desktop` session entry. With Dux Greeter, the existing compositor can continue hosting the greeter. Select **Mango** after logging out and returning to the login screen. The lock screen resumes your existing session. [Dux Greeter on NixOS](https://duxlabs.dev/docs/dms-greeter/nixos)
+Keep one provider of the `mango.desktop` session entry. With Dux Greeter, the existing compositor can continue hosting the greeter. Select **Mango Rust** after logging out and returning to the login screen. The lock screen resumes your existing session. [Dux Greeter on NixOS](https://duxlabs.dev/docs/dms-greeter/nixos)
 
-You can reuse the installed Dux Shell package and preferences. Give Mango its own compositor config and session startup. If the existing Dux Shell service is tied to niri, arrange for one shell instance to start for the selected session. Verify the panel, launcher, network controls, and secure lock separately under Mango before relying on them. [Dux compositor setup](https://duxlabs.dev/docs/1.6/dankmaterialshell/compositors)
+For Dux Shell startup and shortcut mappings, see [Dux Shell in a Mango session](#dux-shell-in-a-mango-session).
 
 Build first, then test the generation from a terminal you can still reach if the greeter restarts. Replace `<host>` with your NixOS configuration name.
 
@@ -220,6 +220,22 @@ sudo nixos-rebuild test --flake '/etc/nixos#<host>'
 ```
 
 The `test` activation leaves the previous boot default available. After logging in, unlocking, and logging out successfully, use `sudo nixos-rebuild switch --flake '/etc/nixos#<host>'` to make the tested configuration persistent. If a subsequent switch causes trouble, select the previous generation from the boot menu. [NixOS manual on changing the configuration](https://nixos.org/manual/nixos/stable/#sec-changing-config)
+
+#### Dux Shell in a Mango session
+
+Reuse the installed `dms` package and your Dux Shell preferences. Use Mango's `config.conf` or `config.toml` for compositor settings and bindings. A niri-specific `dms.service` starts Dux only in niri. To start Dux when Mango runs as a standalone session, add this to that session's Mango config after the native preflight passes. Use one startup method for each session. [Dux process management](https://duxlabs.dev/docs/dms/cli-process-management)
+
+```ini
+env=XDG_CURRENT_DESKTOP,mango
+env=XDG_SESSION_DESKTOP,mango
+env=XDG_SESSION_TYPE,wayland
+exec_once=env -u NIRI_SOCKET dms run
+bindn=SUPER,t,spawn,kitty
+bindn=SUPER,space,spawn,dms ipc call spotlight toggle
+bindn=SUPER+SHIFT,e,quit
+```
+
+Validate the config with `mango -p -c /path/to/config.conf`. Use the base nested test while niri is running. For the Dux Shell test, log out of niri, then check the panel, launcher, clipboard history, and media keys in the standalone Mango session. The niri workspace editor and overview, Mango session locking, screen capture, and live Dux output profile switching require separate compatibility checks. [Dux compositor setup](https://duxlabs.dev/docs/dms/compositors)
 
 ---
 

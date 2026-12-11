@@ -1,11 +1,16 @@
+use std::os::unix::net::UnixStream;
+
+#[cfg(test)]
+mod clipboard_tests;
+
 use smithay::{
     backend::{
         allocator::dmabuf::Dmabuf,
         renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     },
-    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output,
-    delegate_relative_pointer, delegate_seat, delegate_shm, delegate_viewporter,
-    delegate_xdg_shell,
+    delegate_compositor, delegate_data_control, delegate_data_device, delegate_dmabuf,
+    delegate_ext_data_control, delegate_output, delegate_relative_pointer, delegate_seat,
+    delegate_shm, delegate_viewporter, delegate_xdg_shell,
     desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords},
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
@@ -31,6 +36,7 @@ use smithay::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
                 set_data_device_focus,
             },
+            ext_data_control, wlr_data_control,
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -48,6 +54,23 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct ClientState {
     compositor: CompositorClientState,
+    can_manage_clipboard: bool,
+}
+
+impl ClientState {
+    pub(crate) fn for_connection(stream: &UnixStream) -> Self {
+        Self {
+            can_manage_clipboard: rustix::net::sockopt::socket_peercred(stream)
+                .is_ok_and(|credentials| credentials.uid == rustix::process::geteuid()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn can_manage_clipboard(client: &Client) -> bool {
+        client
+            .get_data::<Self>()
+            .is_some_and(|state| state.can_manage_clipboard)
+    }
 }
 
 impl ClientData for ClientState {}
@@ -275,6 +298,18 @@ impl DataDeviceHandler for Desktop {
     }
 }
 
+impl ext_data_control::DataControlHandler for Desktop {
+    fn data_control_state(&self) -> &ext_data_control::DataControlState {
+        &self.ext_data_control
+    }
+}
+
+impl wlr_data_control::DataControlHandler for Desktop {
+    fn data_control_state(&self) -> &wlr_data_control::DataControlState {
+        &self.wlr_data_control
+    }
+}
+
 impl ClientDndGrabHandler for Desktop {}
 impl ServerDndGrabHandler for Desktop {}
 impl OutputHandler for Desktop {}
@@ -285,6 +320,8 @@ delegate_dmabuf!(Desktop);
 delegate_xdg_shell!(Desktop);
 delegate_seat!(Desktop);
 delegate_data_device!(Desktop);
+delegate_ext_data_control!(Desktop);
+delegate_data_control!(Desktop);
 delegate_output!(Desktop);
 delegate_viewporter!(Desktop);
 delegate_relative_pointer!(Desktop);
