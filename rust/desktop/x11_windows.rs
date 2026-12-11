@@ -141,9 +141,12 @@ impl Desktop {
         true
     }
 
-    pub(crate) fn update_x11_toplevel_metadata(&self, surface: &X11Surface) {
-        if let Some(index) = self.x11_window_index(surface) {
+    pub(crate) fn update_x11_toplevel_metadata(&mut self, surface: &X11Surface) {
+        if let Some(index) = self.x11_window_index(surface)
+            && self.windows[index].mapped
+        {
             self.windows[index].update_foreign_toplevel();
+            self.x11_dirty = true;
         }
     }
 
