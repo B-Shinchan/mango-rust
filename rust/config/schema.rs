@@ -693,7 +693,7 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         DEFER_INPUT,
         GlobalValueKind::BoolInt
     ),
-    opt!("axis_bind_apply_timeout", DEFER_INPUT),
+    opt!("axis_bind_apply_timeout", OptionHandling::Applied),
     opt!("numlock_on", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!(
         "idle_inhibit_ignore_visible",
@@ -780,8 +780,8 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("trackpad_send_events_mode", DEFER_INPUT),
     opt!("send_events_mode", DEFER_INPUT),
     opt!("button_map", DEFER_INPUT),
-    opt!("axis_scroll_factor", DEFER_INPUT),
-    opt!("trackpad_scroll_factor", DEFER_INPUT),
+    opt!("axis_scroll_factor", OptionHandling::Applied),
+    opt!("trackpad_scroll_factor", OptionHandling::Applied),
     // Conf directive / environment / exec keys
     opt!("key_mode", OptionHandling::LoaderDirective),
     opt!("env", OptionHandling::LoaderDirective),
@@ -872,6 +872,24 @@ pub(crate) fn parse_and_apply_global(
                 "mouse_middle_button_emulation" => {
                     if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
                         targets.pointer.mouse.middle = v;
+                    }
+                }
+                "axis_bind_apply_timeout" => {
+                    if let Some(v) =
+                        parse_ranged_i32(key, raw, 0, 1000, file, line, raw_line, errors)
+                    {
+                        targets.pointer.timeout_ms = v as u32;
+                    }
+                }
+                "axis_scroll_factor" | "trackpad_scroll_factor" => {
+                    if let Some(v) =
+                        parse_ranged_f32(key, raw, 0.1, 10., file, line, raw_line, errors)
+                    {
+                        if key == "axis_scroll_factor" {
+                            targets.pointer.wheel_factor = v;
+                        } else {
+                            targets.pointer.finger_factor = v;
+                        }
                     }
                 }
                 "mouse_accel_speed" => {

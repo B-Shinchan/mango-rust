@@ -384,6 +384,7 @@ impl Desktop {
     }
 
     pub(crate) fn release_host_input(&mut self, time: u32) {
+        self.last_axis = None;
         self.shortcut_repeat = None;
         self.last_hold_keycode = None;
         self.release_pointer_constraint();
@@ -515,6 +516,18 @@ impl Desktop {
                     return;
                 };
                 let source = event.source();
+                let finger = source == AxisSource::Finger;
+                let mods = self
+                    .seat
+                    .get_keyboard()
+                    .map(|k| BindModifiers::from_smithay(k.modifier_state()))
+                    .unwrap_or_default();
+                let factor = f64::from(if finger {
+                    self.config.pointer.finger_factor
+                } else {
+                    self.config.pointer.wheel_factor
+                });
+                let mut forward = false;
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
                 for axis in [Axis::Horizontal, Axis::Vertical] {
                     let discrete = event.amount_v120(axis);
@@ -522,13 +535,48 @@ impl Desktop {
                         .amount(axis)
                         .unwrap_or_else(|| discrete.unwrap_or(0.0) / 8.0);
                     if delta != 0.0 {
-                        frame = frame.value(axis, delta);
+                        let direction = match (axis, delta > 0.) {
+                            (Axis::Vertical, true) => "down",
+                            (Axis::Vertical, false) => "up",
+                            (Axis::Horizontal, true) => "right",
+                            (Axis::Horizontal, false) => "left",
+                        };
+                        if !finger
+                            && !self.session_lock.active()
+                            && let Some(binding) = self
+                                .config
+                                .axis_bindings
+                                .iter()
+                                .find(|b| b.matches(&self.key_mode, mods, direction))
+                        {
+                            if axis_due(
+                                &mut self.last_axis,
+                                event.time_msec(),
+                                delta > 0.,
+                                self.config.pointer.timeout_ms,
+                            ) {
+                                let action = binding.action.clone();
+                                if let Err(err) = self.execute_dispatch(action, None) {
+                                    tracing::warn!("axisbind failed: {err}");
+                                }
+                                self.refresh_pointer_focus(event.time_msec());
+                            }
+                            continue;
+                        }
+                        forward = true;
+                        frame = frame
+                            .relative_direction(axis, event.relative_direction(axis))
+                            .value(axis, delta * factor);
                         if let Some(value) = discrete {
-                            frame = frame.v120(axis, value as i32);
+                            frame = frame.v120(axis, (value * factor).round() as i32);
                         }
                     } else if source == AxisSource::Finger && event.amount(axis) == Some(0.0) {
+                        forward = true;
                         frame = frame.stop(axis);
                     }
+                }
+                if !forward {
+                    return;
                 }
                 pointer.axis(self, frame);
                 pointer.frame(self);
@@ -538,8 +586,25 @@ impl Desktop {
     }
 }
 
+fn axis_due(last: &mut Option<(u32, bool)>, time: u32, positive: bool, timeout: u32) -> bool {
+    last.replace((time, positive))
+        .is_none_or(|(prev, sign)| sign != positive || time.wrapping_sub(prev) > timeout)
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wheel_timeout_tracks_suppressed_ticks_and_reversals() {
+        let mut last = None;
+        for (time, positive, expected) in [
+            (u32::MAX - 10, true, true),
+            (3, true, false),
+            (103, true, false),
+            (104, false, true),
+            (205, false, true),
+        ] {
+            assert_eq!(super::axis_due(&mut last, time, positive, 100), expected);
+        }
+    }
     use super::*;
 
     #[test]

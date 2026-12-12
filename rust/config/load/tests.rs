@@ -1000,3 +1000,37 @@ unknown_toml_rule_key = 1
     assert!(treport.contains("unknown window rule option 'unknown_toml_rule_key'"));
     assert!(treport.contains("window_rule_once"));
 }
+
+#[test]
+fn wheel_bindings_match_shipped_modes_modifiers_and_actions() {
+    use crate::config::binding::{AxisBinding, BindModifiers};
+    let mods = BindModifiers::parse("SUPER").unwrap();
+    for name in ["config.conf", "config.toml"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join(name);
+        let cfg = crate::config::MangoConfig::load(Some(&path)).unwrap();
+        for (dir, verb) in [
+            ("up", "viewtoleft_have_client"),
+            ("down", "viewtoright_have_client"),
+        ] {
+            let b = cfg
+                .axis_bindings
+                .iter()
+                .find(|b| b.matches("default", mods, dir))
+                .unwrap();
+            assert!(!b.matches("other", mods, dir));
+            assert!(!b.matches("default", BindModifiers::default(), dir));
+            assert_eq!(
+                b.action,
+                crate::dispatch::DispatchAction::parse_bind_parts(verb, None).unwrap()
+            );
+        }
+    }
+    assert!(
+        AxisBinding::parse("common", "SUPER,ALLDIR,quit")
+            .unwrap()
+            .matches("other", mods, "left")
+    );
+    assert!(AxisBinding::parse("default", "SUPER,diagonal,quit").is_err());
+}

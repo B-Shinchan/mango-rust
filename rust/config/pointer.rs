@@ -21,6 +21,9 @@ impl Default for PointerSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PointerConfig {
+    pub timeout_ms: u32,
+    pub wheel_factor: f32,
+    pub finger_factor: f32,
     pub mouse: PointerSettings,
     pub trackpad: PointerSettings,
     pub tap: bool,
@@ -31,6 +34,9 @@ pub(crate) struct PointerConfig {
 impl Default for PointerConfig {
     fn default() -> Self {
         Self {
+            timeout_ms: 100,
+            wheel_factor: 1.,
+            finger_factor: 1.,
             mouse: PointerSettings::default(),
             trackpad: PointerSettings::default(),
             tap: true,

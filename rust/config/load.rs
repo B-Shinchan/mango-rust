@@ -146,6 +146,7 @@ pub(crate) fn load_config(
         layout: state.layout,
         keyboard: state.keyboard,
         pointer: state.pointer,
+        axis_bindings: state.axis_bindings,
         key_bindings: state.key_bindings,
         env: state.env,
         exec: state.exec,
@@ -167,6 +168,7 @@ struct LoadState {
     keyboard: KeyboardConfig,
     pub(crate) pointer: crate::config::pointer::PointerConfig,
     key_mode: String,
+    axis_bindings: Vec<super::binding::AxisBinding>,
     key_bindings: Vec<KeyBinding>,
     env: Vec<(String, String)>,
     exec: Vec<String>,
@@ -187,6 +189,7 @@ impl Default for LoadState {
             keyboard: KeyboardConfig::default(),
             pointer: crate::config::pointer::PointerConfig::default(),
             key_mode: "default".to_owned(),
+            axis_bindings: Vec::new(),
             key_bindings: Vec::new(),
             env: Vec::new(),
             exec: Vec::new(),
@@ -537,6 +540,26 @@ impl LoadState {
                             );
                         }
                         self.key_bindings.push(binding);
+                    }
+                } else if bind_key.starts_with("axisbind") {
+                    match super::binding::AxisBinding::parse(&self.key_mode, value) {
+                        Ok(binding) => {
+                            if let Some(name) = binding.action.unimplemented_name() {
+                                self.record_unapplied(
+                                    format!("axisbind:{name}"),
+                                    file,
+                                    line,
+                                    "axis action is pending",
+                                );
+                            }
+                            self.axis_bindings.push(binding);
+                        }
+                        Err(msg) => self.errors.record_error(
+                            Some(&file.display().to_string()),
+                            line,
+                            Some(raw_line),
+                            msg,
+                        ),
                     }
                 } else if let Some(base_kind) = non_key_bind_kind(bind_key)
                     && validate_non_key_binding(
@@ -1293,7 +1316,27 @@ impl LoadState {
                         } else if let Some(formatted) =
                             format_toml_non_key_binding(bindtype, &expanded_combo, &expanded_action)
                         {
-                            if validate_non_key_binding(
+                            if bindtype == "axisbind" {
+                                match super::binding::AxisBinding::parse(&mode, &formatted) {
+                                    Ok(binding) => {
+                                        if let Some(name) = binding.action.unimplemented_name() {
+                                            self.record_unapplied(
+                                                format!("axisbind:{name}"),
+                                                file,
+                                                kline,
+                                                "axis action is pending",
+                                            );
+                                        }
+                                        self.axis_bindings.push(binding);
+                                    }
+                                    Err(msg) => self.errors.record_error(
+                                        Some(&file.display().to_string()),
+                                        kline,
+                                        Some(kraw),
+                                        msg,
+                                    ),
+                                }
+                            } else if validate_non_key_binding(
                                 bindtype,
                                 &formatted,
                                 file,

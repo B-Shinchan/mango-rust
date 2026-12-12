@@ -722,3 +722,38 @@ pub(crate) fn default_vt_bindings() -> Vec<KeyBinding> {
     }
     out
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AxisBinding {
+    mode: String,
+    mods: BindModifiers,
+    direction: String,
+    pub action: DispatchAction,
+}
+
+impl AxisBinding {
+    pub fn parse(mode: &str, raw: &str) -> Result<Self, String> {
+        let mut fields = raw.splitn(4, ',').map(str::trim);
+        let mods = BindModifiers::parse(fields.next().unwrap_or_default())?;
+        let direction = fields.next().unwrap_or_default().to_ascii_lowercase();
+        if !matches!(
+            direction.as_str(),
+            "up" | "down" | "left" | "right" | "alldir"
+        ) {
+            return Err(format!("invalid axisbind direction '{direction}'"));
+        }
+        let action =
+            DispatchAction::parse_bind_parts(fields.next().unwrap_or_default(), fields.next())?;
+        Ok(Self {
+            mode: mode.into(),
+            mods,
+            direction,
+            action,
+        })
+    }
+    pub fn matches(&self, mode: &str, mods: BindModifiers, direction: &str) -> bool {
+        (self.mode == "common" || self.mode == mode)
+            && self.mods == mods
+            && (self.direction == "alldir" || self.direction == direction)
+    }
+}
