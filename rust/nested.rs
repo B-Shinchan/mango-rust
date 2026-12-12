@@ -17,6 +17,7 @@ use smithay::{
     reexports::{
         calloop::{EventLoop, Interest, Mode as PollMode, PostAction, generic::Generic},
         wayland_server::Display,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
     },
     utils::{Rectangle, Transform},
     wayland::socket::ListeningSocketSource,
@@ -28,6 +29,26 @@ use crate::{
 
 const REFRESH_HZ: u64 = 60;
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / REFRESH_HZ);
+
+// None means the host owns the next wakeup. A zero timeout here would
+// spin calloop for the entire time an occluded surface is throttled.
+struct FrameClock(Option<Instant>);
+
+impl FrameClock {
+    fn timeout(&self, dirty: bool, now: Instant) -> Option<Duration> {
+        self.0
+            .filter(|_| dirty)
+            .map(|at| at.saturating_duration_since(now))
+    }
+
+    fn presented(&mut self, now: Instant, await_callback: bool) {
+        self.0 = (!await_callback).then_some(now + FRAME_INTERVAL);
+    }
+
+    fn redraw(&mut self, now: Instant) {
+        self.0.get_or_insert(now);
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Ready {
@@ -125,13 +146,17 @@ pub(crate) fn run_with_readiness(
 
     let start = Instant::now();
     let mut ready = Ready::default();
+    let wayland_host = matches!(
+        backend.window().window_handle()?.as_raw(),
+        RawWindowHandle::Wayland(_)
+    );
+    let mut clock = FrameClock(Some(start));
     let mut redraw_pending = true;
-    let mut next_frame = start;
     loop {
         // X11 hosts can acknowledge swaps without providing a frame clock.
         // Coalesce client commits into at most one presentation per refresh.
         let now = Instant::now();
-        let frame_timeout = redraw_pending.then(|| next_frame.saturating_duration_since(now));
+        let frame_timeout = clock.timeout(redraw_pending, now);
         let repeat_timeout = desktop.next_shortcut_repeat_timeout(now);
         let timeout = match (frame_timeout, repeat_timeout) {
             (Some(frame), Some(repeat)) => Some(frame.min(repeat)),
@@ -167,7 +192,10 @@ pub(crate) fn run_with_readiness(
                     desktop.reconcile_output_pointer();
                     redraw_pending = true;
                 }
-                WinitEvent::Redraw => redraw_pending = true,
+                WinitEvent::Redraw => {
+                    clock.redraw(Instant::now());
+                    redraw_pending = true;
+                }
                 _ => {}
             }
         }
@@ -181,19 +209,26 @@ pub(crate) fn run_with_readiness(
             desktop.sync_taskbars();
         }
         let now = Instant::now();
-        if redraw_pending && now >= next_frame {
+        if clock.timeout(redraw_pending, now) == Some(Duration::ZERO) {
             if last_lock_frame != desktop.session_lock.frame() {
                 damage = OutputDamageTracker::from_output(&output);
                 last_lock_frame = desktop.session_lock.frame();
             }
-            draw(
+            let submitted = draw(
                 &mut backend,
                 &mut desktop,
                 &output,
                 &mut damage,
                 now.duration_since(start),
             )?;
-            next_frame = now + FRAME_INTERVAL;
+            // Smithay calls pre_present_notify only on submit. Winit holds
+            // redraw requests until the Wayland host returns its frame callback.
+            // Keep servicing clients and IPC even when the window is hidden.
+            let await_callback = submitted && wayland_host;
+            clock.presented(now, await_callback);
+            if await_callback {
+                backend.window().request_redraw();
+            }
             redraw_pending = false;
         }
         display.flush_clients()?;
@@ -206,10 +241,10 @@ fn draw(
     output: &Output,
     damage: &mut OutputDamageTracker,
     elapsed: Duration,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<bool, Box<dyn Error>> {
     let size = backend.window_size();
     if size.w <= 0 || size.h <= 0 {
-        return Ok(());
+        return Ok(false);
     }
     desktop.space.refresh();
     desktop.popups.cleanup();
@@ -309,7 +344,7 @@ fn draw(
                 |_, _| Some(output.clone()),
             );
         }
-        return Ok(());
+        return Ok(damaged);
     }
     for window in desktop.space.elements() {
         window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
@@ -317,5 +352,30 @@ fn draw(
         });
     }
     desktop.layers.send_frames(output, elapsed);
-    Ok(())
+    Ok(damaged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttled_host_disarms_only_frame_deadline_until_redraw() {
+        let start = Instant::now();
+        let mut clock = FrameClock(Some(start));
+        clock.presented(start, true);
+        let later = start + Duration::from_secs(3);
+        assert_eq!(clock.timeout(true, later), None);
+        clock.redraw(later);
+        assert_eq!(clock.timeout(true, later), Some(Duration::ZERO));
+        // No submit means no host callback. Keep the timer for X11 too.
+        clock.presented(later, false);
+        clock.redraw(later);
+        assert_eq!(clock.timeout(false, later), None);
+        assert_eq!(clock.timeout(true, later), Some(FRAME_INTERVAL));
+        assert_eq!(
+            clock.timeout(true, later + FRAME_INTERVAL),
+            Some(Duration::ZERO)
+        );
+    }
 }

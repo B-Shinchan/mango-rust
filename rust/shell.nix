@@ -6,6 +6,7 @@ pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
     cargo
     clippy
+    dbus
     pkg-config
     python3
     rustc
@@ -54,6 +55,7 @@ pkgs.mkShell {
       libxi
       libxkbcommon
       libxrandr
+      libxtst
       mesa
       pango
       pixman
