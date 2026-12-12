@@ -146,6 +146,7 @@ pub(crate) struct Desktop {
     next_window_id: u64,
     output_states: OutputRegistry,
     drag: Option<WindowDrag>,
+    session_backend: Option<crate::backend::BackendKind>,
     wayland_socket: Option<std::ffi::OsString>,
     ipc_socket_path: Option<std::path::PathBuf>,
     x11_display: Option<std::ffi::OsString>,
@@ -259,6 +260,7 @@ impl Desktop {
             next_window_id: 1,
             output_states,
             drag: None,
+            session_backend: None,
             wayland_socket: None,
             ipc_socket_path: None,
             x11_display: None,
@@ -270,10 +272,12 @@ impl Desktop {
 
     pub(crate) fn set_session_env(
         &mut self,
+        backend: crate::backend::BackendKind,
         wayland_socket: std::ffi::OsString,
         ipc_socket_path: std::path::PathBuf,
         x11_display: Option<std::ffi::OsString>,
     ) {
+        self.session_backend = Some(backend);
         self.wayland_socket = Some(wayland_socket);
         self.ipc_socket_path = Some(ipc_socket_path);
         self.x11_display = x11_display;

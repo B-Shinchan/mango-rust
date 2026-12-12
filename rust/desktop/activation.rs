@@ -28,6 +28,13 @@ impl Desktop {
         self.prune_activation_tokens();
         let (token, _) = self.xdg_activation.create_external_token(None);
         let mut env = self.config.env.clone();
+        if let Some(backend) = self.session_backend {
+            let kind = match backend {
+                crate::backend::BackendKind::Native => "native",
+                crate::backend::BackendKind::Nested => "nested",
+            };
+            env.push(("MANGO_BACKEND_KIND".into(), kind.into()));
+        }
         env.push(("XDG_ACTIVATION_TOKEN".to_owned(), token.as_str().to_owned()));
         env
     }
@@ -117,6 +124,32 @@ delegate_xdg_activation!(Desktop);
 mod tests {
     use super::*;
     use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn session_marker_follows_backend_even_with_conflicting_config() {
+        use crate::backend::BackendKind;
+        let display = Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new(display.handle()).unwrap();
+        desktop
+            .config
+            .env
+            .push(("MANGO_BACKEND_KIND".into(), "wrong".into()));
+        for (backend, expected) in [
+            (BackendKind::Native, "native"),
+            (BackendKind::Nested, "nested"),
+        ] {
+            desktop.set_session_env(backend, "wayland-test".into(), "/tmp/test".into(), None);
+            let env = desktop.spawn_environment();
+            assert_eq!(
+                env.iter()
+                    .rev()
+                    .find(|(key, _)| key == "MANGO_BACKEND_KIND")
+                    .unwrap()
+                    .1,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn spawned_clients_receive_distinct_trusted_tokens_and_expired_tokens_are_pruned() {

@@ -19,6 +19,7 @@ in
         default = true;
         description = "Whether to add a login entry to the display manager for mango. Only has effect if a display manager is configured (e.g. SDDM, GDM via `services.displayManager`).";
       };
+      manageSession = lib.mkEnableOption "importing the Mango login environment and managing mango-session.target";
       package = lib.mkOption {
         type = lib.types.package;
         default = pkgs.callPackage ./. { };
@@ -33,6 +34,9 @@ in
       cfg.package
     ];
 
+    # The Rust resolver searches /etc/mango after per-user configuration.
+    environment.etc."mango/config.conf".source = lib.mkDefault "${cfg.package}/etc/mango/config.conf";
+    systemd.packages = lib.optional cfg.manageSession cfg.package;
     xdg.portal = {
       enable = lib.mkDefault true;
 
@@ -65,7 +69,17 @@ in
     programs.xwayland.enable = lib.mkDefault true;
 
     services = {
-      displayManager.sessionPackages = lib.mkIf cfg.addLoginEntry [ cfg.package ];
+      displayManager.sessionPackages = lib.mkIf cfg.addLoginEntry [
+        (
+          if cfg.manageSession then
+            import ./login-session.nix {
+              inherit pkgs;
+              package = cfg.package;
+            }
+          else
+            cfg.package
+        )
+      ];
 
       graphical-desktop.enable = lib.mkDefault true;
     };

@@ -1258,6 +1258,7 @@ pub(crate) fn run_with_readiness(
 
     let mut x11 = crate::x11::Runtime::start(&state.desktop, &handle);
     state.desktop.set_session_env(
+        crate::backend::BackendKind::Native,
         socket_name.clone(),
         ipc.path().to_path_buf(),
         x11.display().map(OsString::from),
