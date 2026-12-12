@@ -100,6 +100,57 @@ fn grouped<'a, G: PartialEq + 'a>(
         .collect()
 }
 
+pub(super) fn configure(dev: &mut Device, cfg: crate::config::pointer::PointerConfig) {
+    use smithay::reexports::input::AccelProfile;
+    if !dev.has_capability(DeviceCapability::Pointer) {
+        return;
+    }
+    macro_rules! apply {
+        ($method:ident, $value:expr) => {
+            if let Err(error) = dev.$method($value) {
+                tracing::warn!(
+                    device = dev.name(),
+                    setting = stringify!($method),
+                    ?error,
+                    "libinput rejected setting"
+                );
+            }
+        };
+    }
+    let settings = if dev.config_tap_finger_count() > 0 {
+        apply!(config_tap_set_enabled, cfg.tap);
+        apply!(config_tap_set_drag_enabled, cfg.drag);
+        apply!(config_tap_set_drag_lock_enabled, cfg.lock);
+        if dev.config_dwt_is_available() {
+            apply!(config_dwt_set_enabled, cfg.dwt);
+        }
+        cfg.trackpad
+    } else {
+        cfg.mouse
+    };
+    if dev.config_scroll_has_natural_scroll() {
+        apply!(config_scroll_set_natural_scroll_enabled, settings.natural);
+    }
+    if dev.config_left_handed_is_available() {
+        apply!(config_left_handed_set, settings.left);
+    }
+    if dev.config_middle_emulation_is_available() {
+        apply!(config_middle_emulation_set_enabled, settings.middle);
+    }
+    if dev.config_accel_is_available() {
+        let profile = match settings.profile {
+            1 => Some(AccelProfile::Flat),
+            2 => Some(AccelProfile::Adaptive),
+            _ => dev.config_accel_default_profile(),
+        };
+        if let Some(profile) = profile
+            && dev.config_accel_profiles().contains(&profile)
+        {
+            apply!(config_accel_set_profile, profile);
+        }
+        apply!(config_accel_set_speed, f64::from(settings.speed));
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

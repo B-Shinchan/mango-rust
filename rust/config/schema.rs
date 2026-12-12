@@ -19,6 +19,7 @@ use crate::{
 pub(crate) struct AppliedTargets<'a> {
     pub(crate) layout: &'a mut LayoutConfig,
     pub(crate) keyboard: &'a mut KeyboardConfig,
+    pub(crate) pointer: &'a mut crate::config::pointer::PointerConfig,
 }
 
 /// Whether a recognized configuration option is already applied at runtime or still deferred.
@@ -677,29 +678,45 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         DEFER_INPUT,
         GlobalValueKind::BoolInt
     ),
-    opt!("tap_to_click", DEFER_INPUT, GlobalValueKind::BoolInt),
-    opt!("tap_and_drag", DEFER_INPUT, GlobalValueKind::BoolInt),
-    opt!("drag_lock", DEFER_INPUT, GlobalValueKind::BoolInt),
+    opt!(
+        "tap_to_click",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "tap_and_drag",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "drag_lock",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!(
         "mouse_natural_scrolling",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "trackpad_natural_scrolling",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("cursor_size", DEFER_INPUT),
     opt!("cursor_theme", DEFER_INPUT),
-    opt!("mouse_accel_profile", DEFER_INPUT),
-    opt!("mouse_accel_speed", DEFER_INPUT),
-    opt!("trackpad_accel_profile", DEFER_INPUT),
-    opt!("trackpad_accel_speed", DEFER_INPUT),
-    opt!("mouse_left_handed", DEFER_INPUT, GlobalValueKind::BoolInt),
+    opt!("mouse_accel_profile", OptionHandling::Applied),
+    opt!("mouse_accel_speed", OptionHandling::Applied),
+    opt!("trackpad_accel_profile", OptionHandling::Applied),
+    opt!("trackpad_accel_speed", OptionHandling::Applied),
+    opt!(
+        "mouse_left_handed",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!(
         "mouse_middle_button_emulation",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("mouse_scroll_method", DEFER_INPUT),
@@ -708,17 +725,17 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("mouse_send_events_mode", DEFER_INPUT),
     opt!(
         "trackpad_left_handed",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "trackpad_middle_button_emulation",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "trackpad_disable_while_typing",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("trackpad_scroll_method", DEFER_INPUT),
@@ -783,25 +800,107 @@ pub(crate) fn parse_and_apply_global(
 ) -> Option<&'static str> {
     match spec.handling {
         OptionHandling::Applied => {
-            if !apply_keyboard_option(
-                targets.keyboard,
-                targets.layout,
-                spec.name,
-                value,
-                file,
-                line,
-                raw_line,
-                errors,
-            ) {
-                apply_layout_option(
-                    targets.layout,
-                    spec.name,
-                    value,
-                    file,
-                    line,
-                    raw_line,
-                    errors,
-                );
+            let key = spec.name;
+            let raw = value.trim();
+            match key {
+                "tap_to_click" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.tap = v;
+                    }
+                }
+                "tap_and_drag" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.drag = v;
+                    }
+                }
+                "drag_lock" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.lock = v;
+                    }
+                }
+                "trackpad_disable_while_typing" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.dwt = v;
+                    }
+                }
+                "mouse_natural_scrolling" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.mouse.natural = v;
+                    }
+                }
+                "mouse_left_handed" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.mouse.left = v;
+                    }
+                }
+                "mouse_middle_button_emulation" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.mouse.middle = v;
+                    }
+                }
+                "mouse_accel_speed" => {
+                    if let Some(v) =
+                        parse_ranged_f32(key, raw, -1.0, 1.0, file, line, raw_line, errors)
+                    {
+                        targets.pointer.mouse.speed = v;
+                    }
+                }
+                "mouse_accel_profile" => {
+                    if let Some(v) = parse_ranged_i32(key, raw, 0, 2, file, line, raw_line, errors)
+                    {
+                        targets.pointer.mouse.profile = v;
+                    }
+                }
+                "trackpad_natural_scrolling" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.trackpad.natural = v;
+                    }
+                }
+                "trackpad_left_handed" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.trackpad.left = v;
+                    }
+                }
+                "trackpad_middle_button_emulation" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.trackpad.middle = v;
+                    }
+                }
+                "trackpad_accel_speed" => {
+                    if let Some(v) =
+                        parse_ranged_f32(key, raw, -1.0, 1.0, file, line, raw_line, errors)
+                    {
+                        targets.pointer.trackpad.speed = v;
+                    }
+                }
+                "trackpad_accel_profile" => {
+                    if let Some(v) = parse_ranged_i32(key, raw, 0, 2, file, line, raw_line, errors)
+                    {
+                        targets.pointer.trackpad.profile = v;
+                    }
+                }
+                _ => {
+                    if !apply_keyboard_option(
+                        targets.keyboard,
+                        targets.layout,
+                        spec.name,
+                        value,
+                        file,
+                        line,
+                        raw_line,
+                        errors,
+                    ) {
+                        apply_layout_option(
+                            targets.layout,
+                            spec.name,
+                            value,
+                            file,
+                            line,
+                            raw_line,
+                            errors,
+                        );
+                    }
+                }
             }
             None
         }

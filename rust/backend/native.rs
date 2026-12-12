@@ -118,6 +118,7 @@ struct NativeState {
     desktop: Desktop,
     backends: HashMap<DrmNode, GpuBackend>,
     gpu_manager: Rc<RefCell<GpuManager<BackendApi>>>,
+    devices: Vec<smithay::reexports::input::Device>,
     libinput: Libinput,
     session: LibSeatSession,
     primary_node: DrmNode,
@@ -1093,16 +1094,19 @@ pub(crate) fn run_with_readiness(
     let mut ipc = ipc::Server::bind(&handle)?;
     // Track hotplug even while paused. Discarding queued key events on VT
     // handoff must not discard the corresponding device removal.
-    let mut devices = Vec::new();
+    let mut applied_pointer = desktop.config.pointer;
     handle.insert_source(input_backend, move |event, _, state| {
+        let devices = &mut state.devices;
         match &event {
             InputEvent::DeviceAdded { device } if !devices.contains(device) => {
-                devices.push(device.clone());
-                state.desktop.input_devices = super::devices::snapshot(&devices);
+                let mut added = device.clone();
+                super::devices::configure(&mut added, state.desktop.config.pointer);
+                devices.push(added);
+                state.desktop.input_devices = super::devices::snapshot(devices);
             }
             InputEvent::DeviceRemoved { device } => {
                 devices.retain(|known| known != device);
-                state.desktop.input_devices = super::devices::snapshot(&devices);
+                state.desktop.input_devices = super::devices::snapshot(devices);
             }
             _ => {}
         }
@@ -1120,6 +1124,7 @@ pub(crate) fn run_with_readiness(
     })?;
 
     let mut state = NativeState {
+        devices: Vec::new(),
         desktop,
         backends: HashMap::new(),
         gpu_manager,
@@ -1254,6 +1259,12 @@ pub(crate) fn run_with_readiness(
         let mut ipc_events = std::mem::take(&mut state.ipc_events);
         if ipc.process(&mut ipc_events, &mut state.desktop, &handle) {
             redraw_all = true;
+        }
+        if !state.paused && applied_pointer != state.desktop.config.pointer {
+            applied_pointer = state.desktop.config.pointer;
+            for device in &mut state.devices {
+                super::devices::configure(device, applied_pointer);
+            }
         }
         ipc.publish(&state.desktop, &handle);
 
