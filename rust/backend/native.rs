@@ -97,7 +97,17 @@ render_elements! {
     CursorMemory = MemoryRenderBufferRenderElement<NativeRenderer<'a>>,
 }
 
+// Keep retrying a failed commit even if no new client or input event arrives.
+// A persistent failure must not spin the event loop at the display refresh rate.
+fn frame_retry_delay(period: Duration, failures: u8) -> Duration {
+    period
+        .max(Duration::from_millis(1))
+        .saturating_mul(1 << failures.min(10))
+        .min(Duration::from_secs(1))
+}
+
 struct OutputSurface {
+    frame_failures: u8,
     output: Output,
     global_id: GlobalId,
     drm_output: NativeDrmOutput,
@@ -656,6 +666,7 @@ impl NativeState {
                                 pending_frame: false,
                                 needs_redraw: true,
                                 frame_duration: mode_frame_duration(wl_mode),
+                                frame_failures: 0,
                                 retry_token: None,
                             },
                         );
@@ -704,6 +715,9 @@ impl NativeState {
     ) {
         match event {
             DrmEvent::VBlank(crtc_handle) => {
+                if self.paused {
+                    return;
+                }
                 let (output, needs_redraw) = {
                     let Some(backend) = self.backends.get_mut(&node) else {
                         return;
@@ -711,6 +725,9 @@ impl NativeState {
                     let Some(surface) = backend.surfaces.get_mut(&crtc_handle) else {
                         return;
                     };
+                    if !surface.pending_frame {
+                        return;
+                    }
                     surface.pending_frame = false;
                     match surface.drm_output.frame_submitted() {
                         Ok(Some(generation)) if !self.paused => self
@@ -718,7 +735,9 @@ impl NativeState {
                             .session_lock
                             .presented(&surface.output, generation),
                         Err(err) => {
-                            warn!("frame_submitted failed on {:?}: {err}", surface.connector)
+                            warn!("frame_submitted failed on {:?}: {err}", surface.connector);
+                            Self::schedule_retry(surface, node, crtc_handle, handle);
+                            return;
                         }
                         _ => {}
                     }
@@ -742,6 +761,9 @@ impl NativeState {
         match event {
             SessionEvent::PauseSession => {
                 info!("pausing DRM/libinput session");
+                // Discard events collected under the previous DRM master.
+                self.drm_events.clear();
+                self.scheduled_redraws.clear();
                 self.libinput.suspend();
                 let time = self.clock.elapsed().as_millis() as u32;
                 pause_native_session(
@@ -754,6 +776,10 @@ impl NativeState {
                     backend.resume_retry = None;
                     backend.drm_output_manager.pause();
                     for surface in backend.surfaces.values_mut() {
+                        if let Some(token) = surface.retry_token.take() {
+                            handle.remove(token);
+                        }
+                        surface.frame_failures = 0;
                         surface.pending_frame = false;
                     }
                 }
@@ -836,7 +862,11 @@ impl NativeState {
         if surface.retry_token.is_some() {
             return;
         }
-        let timer = Timer::from_duration(surface.frame_duration);
+        let delay = frame_retry_delay(surface.frame_duration, surface.frame_failures);
+        surface.frame_failures = surface.frame_failures.saturating_add(1);
+        surface.needs_redraw = true;
+        surface.drm_output.reset_buffers();
+        let timer = Timer::from_duration(delay);
         match handle.insert_source(timer, move |_, _, state| {
             state.scheduled_redraws.push((node, crtc_handle));
             TimeoutAction::Drop
@@ -985,7 +1015,10 @@ impl NativeState {
             let Some(surface) = backend.surfaces.get_mut(&crtc_handle) else {
                 return Ok(());
             };
-            if surface.pending_frame {
+            if surface.pending_frame
+                || (surface.retry_token.is_some()
+                    && surface.last_lock_frame == self.desktop.session_lock.frame())
+            {
                 surface.needs_redraw = true;
                 return Ok(());
             }
@@ -1042,6 +1075,7 @@ impl NativeState {
                         .queue_frame(self.desktop.session_lock.frame())
                     {
                         Ok(()) => {
+                            surface.frame_failures = 0;
                             surface.pending_frame = true;
                             surface.needs_redraw = false;
                         }
@@ -1053,16 +1087,18 @@ impl NativeState {
                             surface.pending_frame = false;
                         }
                         Err(err) => {
-                            send_frames_now = true;
+                            Self::schedule_retry(surface, node, crtc_handle, handle);
                             warn!("queue_frame failed on {node} {:?}: {err}", crtc_handle);
                         }
                     }
                 } else {
                     surface.needs_redraw = false;
+                    surface.frame_failures = 0;
                     send_frames_now = !surface.pending_frame;
                 }
             }
             Err(err) => {
+                Self::schedule_retry(surface, node, crtc_handle, handle);
                 warn!("render_frame failed on {node} {:?}: {err}", crtc_handle);
             }
         }
@@ -1409,6 +1445,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_failure_backoff_is_bounded_even_after_counter_saturation() {
+        let period = Duration::from_millis(16);
+        assert_eq!(frame_retry_delay(period, 0), period);
+        assert_eq!(frame_retry_delay(period, 2), period * 4);
+        assert_eq!(frame_retry_delay(period, u8::MAX), Duration::from_secs(1));
+        assert_eq!(
+            frame_retry_delay(Duration::ZERO, 0),
+            Duration::from_millis(1)
+        );
+    }
 
     #[test]
     fn gpu_startup_reports_each_failed_stage_separately_from_empty_seat() {
