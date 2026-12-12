@@ -207,8 +207,13 @@ Add `inputs.mango-rust.nixosModules.mango` to your host's module list and enable
 programs.mango = {
   enable = true;
   addLoginEntry = true;
+  manageSession = true;
 };
 ```
+
+With `manageSession = true`, the login wrapper exports the Mango socket and desktop variables to D-Bus and the user service manager, starts `mango-session.target` and stops it on exit. Attach desktop services with both `wantedBy` and `partOf` set to `[ "mango-session.target" ]`. Avoid ordering a wanted service after that same target. When using this wrapper, set Home Manager’s `wayland.windowManager.mango.systemd.enable = false` to give the wrapper sole responsibility for session activation.
+
+The module supplies a fallback `/etc/mango/config.conf`. Install `foot` and `rofi` for its terminal and launcher bindings or configure the corresponding shortcuts for your own programs. The login wrapper alone does not install a shell. Verify your panel and terminal commands before selecting this session.
 
 Keep one provider of the `mango.desktop` session entry. With Dux Greeter, the existing compositor can continue hosting the greeter. Select **Mango Rust** after logging out and returning to the login screen. The lock screen resumes your existing session. [Dux Greeter on NixOS](https://duxlabs.dev/docs/dms-greeter/nixos)
 

@@ -4,7 +4,7 @@ Mango Rust is an early port of the [Mango Wayland compositor](https://mangowm.gi
 
 The compositor supports native Wayland application windows, keyboard and pointer input, per-output state isolation, up to 31 numbered tags (nine by default), and all fourteen per-tag layouts (`tile`, `scroller`, `grid`, `monocle`, `deck`, `center_tile`, `right_tile`, `vertical_scroller`, `vertical_tile`, `vertical_grid`, `vertical_deck`, `dwindle`, `fair`, and `vertical_fair`). It also loads `.conf` and `.toml` configuration files (`-c FILE`, `-p` validation, `XDG_CONFIG_HOME`, `HOME`, `/etc/mango`) for layout/gap/`scroller_*`/`dwindle_*`/`tag_rule` settings.
 
-These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, per-(output, tag) persistent `dwindle` split trees, and per-(output, tag) `scroller` / `vertical_scroller` strip and stack state. Floating, fullscreen, and maximize are available. Config files can define keyboard bindings, key modes, and window rules for app ID, title, floating state, and tag assignment. Tab bars, non-keyboard bindings, and visual effects are still in progress. A view and a window can each span multiple tags. A combined view uses the active tag's layout.
+These layouts follow Mango 0.19.13 geometry with custom outer/inner gaps, `smart_gaps`, `monocle_no_gap`, `default_master_*`, `tag_rule`, per-(output, tag) persistent `dwindle` split trees, and per-(output, tag) `scroller` / `vertical_scroller` strip and stack state. Floating, fullscreen, and maximize are available. Config files can define keyboard bindings, key modes, and window rules for app ID, title, floating state, and tag assignment. Mouse buttons and wheel bindings support key modes. Tab bars, gesture bindings and visual effects are still in progress. A view and a window can each span multiple tags. A combined view uses the active tag's layout.
 
 ## Build and try it
 
@@ -25,6 +25,10 @@ With the default `xwayland` feature and the `Xwayland` executable installed, Man
 | Shortcut in `assets/config.conf` | Action |
 | --- | --- |
 | Ctrl + 1–9 | Show a tag |
+| Alt + Enter | Launch foot, if installed |
+| Super + left drag | Move a window |
+| Super + right drag | Resize from the nearest corner |
+| Super + wheel up or down | Visit the previous or next occupied tag |
 | Alt + Q | Close the focused window |
 | Super + M | Quit Mango |
 
@@ -51,7 +55,7 @@ target/debug/mmsg dispatch setlayout,monocle
 
 The server implements version, pointer (`cursorpos`), keymode, keyboard layout (`keyboardlayout`), last opened surface (`last_open_surface`), monitor, tag, layout, layer-surface, and window queries and their supported watches. Dispatch supports `view`, `toggleview`, `comboview`, `viewtoleft*`, `viewtoright*`, `view_insert`, `tag`, `toggletag`, `tagsilent`, `tagtoleft`, `tagtoright`, `viewcrossmon`, `tagcrossmon`, `setlayout`, `switch_layout`, `zoom`, `exchange_client`, `exchange_stack_client`, `move_client`, `centerwin`, `focusid`, `focuslast`, `focusstack`, `focusdir`, `focusmon`, `tagmon`, `movewin`, `resizewin`, `togglefloating`, `toggle_all_floating`, `minimized`, `restore_minimized`, `toggle_scratchpad`, `incnmaster`, `setmfact`, `set_proportion`, `switch_proportion_preset`, `scroller_stack`, `dwindle_toggle_split_direction`, `dwindle_split_horizontal`, `dwindle_split_vertical`, `dwindle_toggle_current_split`, `killclient`, `smartkillclient`, `togglefullscreen`, `togglemaximizescreen`, runtime gap adjustments (`incgaps`, `incigaps`, `incogaps`, `incihgaps`, `incivgaps`, `incohgaps`, `incovgaps`, `togglegaps`, `reset_gaps`), `reload_config`, `load_config_file`, `setoption`, `spawn`, `spawn_shell`, `spawn_on_empty`, `quit`, and optional `client,<id>` targeting.
 
-`mmsg get all-devices` currently returns an empty device list.
+The native backend reports libinput devices through `mmsg get all-devices`. A nested session can return an empty list.
 
 The compositor advertises `zwlr_layer_shell_v1` for native Wayland panels and launchers. A mapped panel with an exclusive zone reserves space on its output. `mmsg get all-layers` lists mapped surfaces by output, layer, and namespace.
 
