@@ -1,0 +1,36 @@
+name: Retire merged branches
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/retire-merged-heads.yml]
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    if: github.repository == 'B-Shinchan/mangowm-rust' && github.event.before == 'aff4d3c352d6f2e59077ee8a074d82c18189e4c5'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+      - name: Delete only the five verified merged heads in one transaction
+        shell: bash
+        run: |
+          set -euo pipefail
+          leases=()
+          refs=()
+          while read -r branch tip; do
+            ref="refs/heads/$branch"
+            test "$(git rev-parse "refs/remotes/origin/$branch")" = "$tip"
+            git merge-base --is-ancestor "$tip" aff4d3c352d6f2e59077ee8a074d82c18189e4c5
+            leases+=("--force-with-lease=$ref:$tip")
+            refs+=(":$ref")
+          done <<'HEADS'
+          antigravity/complete-c-parity 48c61f82e52af4074885cae35efd053bb10fa70a
+          work/bindings-and-rules d32be23bf014d507f7dc8602993b8cc115a9cac6
+          work/foreign-toplevel-list e83480ebee9184a9419219f93c2141dfd565d43d
+          work/foreign-toplevel-management 5e27d893ade3892702d812c650a8823d19e1cf2e
+          work/integrated-native-rust 2177460f36338effb669fc805511393cf965178b
+          HEADS
+          git push --atomic "${leases[@]}" origin "${refs[@]}"
