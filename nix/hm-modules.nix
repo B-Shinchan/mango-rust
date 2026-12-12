@@ -26,7 +26,8 @@ in
       };
       package = lib.mkOption {
         type = lib.types.package;
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.mango;
+        default = pkgs.callPackage ./. { };
+        defaultText = lib.literalMD "Mango Rust built with the host package set";
         description = "The mango package to use";
       };
       systemd = {
