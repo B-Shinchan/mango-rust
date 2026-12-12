@@ -117,23 +117,8 @@ fn vt_for_key(sym: Keysym, mods: ModifiersState) -> Option<i32> {
 /// Clamps `candidate` so it always lands inside one of the mapped output rectangles.
 pub(crate) fn clamp_point_to_regions(
     candidate: Point<f64, Logical>,
-    regions: &[Rectangle<i32, Logical>],
+    regions: impl IntoIterator<Item = Rectangle<i32, Logical>>,
 ) -> Point<f64, Logical> {
-    if regions.is_empty() {
-        return candidate;
-    }
-    for rect in regions {
-        if rect.size.w > 0
-            && rect.size.h > 0
-            && candidate.x >= f64::from(rect.loc.x)
-            && candidate.x < f64::from(rect.loc.x + rect.size.w)
-            && candidate.y >= f64::from(rect.loc.y)
-            && candidate.y < f64::from(rect.loc.y + rect.size.h)
-        {
-            return candidate;
-        }
-    }
-
     let mut best = candidate;
     let mut best_dist_sq = f64::INFINITY;
     for rect in regions {
@@ -142,8 +127,17 @@ pub(crate) fn clamp_point_to_regions(
         }
         let min_x = f64::from(rect.loc.x);
         let min_y = f64::from(rect.loc.y);
-        let max_x = (f64::from(rect.loc.x + rect.size.w) - 0.01).max(min_x);
-        let max_y = (f64::from(rect.loc.y + rect.size.h) - 0.01).max(min_y);
+        let right = min_x + f64::from(rect.size.w);
+        let bottom = min_y + f64::from(rect.size.h);
+        if candidate.x >= min_x
+            && candidate.x < right
+            && candidate.y >= min_y
+            && candidate.y < bottom
+        {
+            return candidate;
+        }
+        let max_x = right - 0.01;
+        let max_y = bottom - 0.01;
         let clamped_x = candidate.x.clamp(min_x, max_x);
         let clamped_y = candidate.y.clamp(min_y, max_y);
         let dx = candidate.x - clamped_x;
@@ -161,11 +155,10 @@ fn clamp_point_to_space(
     space: &Space<smithay::desktop::Window>,
     candidate: Point<f64, Logical>,
 ) -> Point<f64, Logical> {
-    let regions: Vec<_> = space
+    let regions = space
         .outputs()
-        .filter_map(|output| space.output_geometry(output))
-        .collect();
-    clamp_point_to_regions(candidate, &regions)
+        .filter_map(|output| space.output_geometry(output));
+    clamp_point_to_regions(candidate, regions)
 }
 
 impl Desktop {
@@ -364,15 +357,30 @@ impl Desktop {
         true
     }
 
+    pub(crate) fn reconcile_output_pointer(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let old = pointer.current_location();
+        let next = clamp_point_to_space(&self.space, old);
+        if old != next || self.space.outputs().next().is_none() {
+            self.release_pointer_constraint();
+            self.finish_drag(None);
+            pointer.set_location(next);
+        }
+        self.refresh_pointer_focus(self.last_input_time);
+    }
+
     fn refresh_pointer_focus(&mut self, time: u32) {
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
-            if pointer.current_focus() != self.surface_under(location).map(|(surface, _)| surface) {
+            let target = self.surface_under(location);
+            if pointer.current_focus().as_ref() != target.as_ref().map(|(surface, _)| surface) {
                 self.release_pointer_constraint();
             }
             pointer.motion(
                 self,
-                self.surface_under(location),
+                target,
                 &MotionEvent {
                     location,
                     serial: SERIAL_COUNTER.next_serial(),
@@ -735,13 +743,13 @@ mod tests {
         ];
 
         assert_eq!(
-            clamp_point_to_regions((1920.5, 500.0).into(), &regions),
+            clamp_point_to_regions((1920.5, 500.0).into(), regions),
             Point::from((1920.5, 500.0))
         );
-        let top_left = clamp_point_to_regions((-10.0, -5.0).into(), &regions);
+        let top_left = clamp_point_to_regions((-10.0, -5.0).into(), regions);
         assert_eq!(top_left, Point::from((0.0, 0.0)));
 
-        let below_first = clamp_point_to_regions((500.0, 1200.0).into(), &regions);
+        let below_first = clamp_point_to_regions((500.0, 1200.0).into(), regions);
         assert!((below_first.x - 500.0).abs() < 1e-6);
         assert!(below_first.y < 1080.0 && below_first.y > 1079.9);
     }

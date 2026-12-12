@@ -309,6 +309,7 @@ impl Desktop {
         self.session_lock.add_output(output);
         self.output_states.register_output(&self.config, output);
         self.relayout();
+        self.reconcile_output_pointer();
     }
 
     /// Removes per-output state cleanly when an output disconnects and migrates orphaned clients.
@@ -330,6 +331,7 @@ impl Desktop {
             }
         }
         self.relayout();
+        self.reconcile_output_pointer();
     }
 
     pub(crate) fn init_dmabuf(&mut self, feedback: &DmabufFeedback, validator: DmabufValidator) {
@@ -1842,9 +1844,8 @@ impl Desktop {
     }
 
     fn pointer_target(&self, point: Point<f64, Logical>) -> Option<PointerTarget> {
-        let output = self.space.output_under(point).next();
+        let output = self.space.output_under(point).next()?;
         let panel = |pass| {
-            let output = output?;
             let (surface, location, focus) = self.layers.panel_under(output, point, pass)?;
             Some(PointerTarget {
                 surface: (surface, location),
@@ -1861,7 +1862,7 @@ impl Desktop {
                 focus: PointerFocus::Window(window.clone()),
             })
         };
-        if let Some(window) = output.and_then(|output| self.fullscreen_window(output)) {
+        if let Some(window) = self.fullscreen_window(output) {
             return panel(LayerPass::Overlay).or_else(|| {
                 let location = self.space.element_location(window)? - window.geometry().loc;
                 window_target(window, location)

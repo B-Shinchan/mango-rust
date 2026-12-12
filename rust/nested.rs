@@ -164,6 +164,7 @@ pub(crate) fn run_with_readiness(
                 WinitEvent::Resized { size, .. } if size.w > 0 && size.h > 0 => {
                     output.change_current_state(Some(Mode { size, ..mode }), None, None, None);
                     desktop.relayout();
+                    desktop.reconcile_output_pointer();
                     redraw_pending = true;
                 }
                 WinitEvent::Redraw => redraw_pending = true,

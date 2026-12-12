@@ -1712,3 +1712,28 @@ bind=ALT,y,setoption,xkb_rules_layout,fr
         expected_master
     );
 }
+
+#[test]
+fn unplug_and_reconnect_keep_pointer_on_a_mapped_output() {
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new(display.handle()).unwrap();
+    let left = synthetic_output("left", -1920);
+    let right = synthetic_output("right", 0);
+    for output in [&left, &right] {
+        desktop.space.map_output(output, output.current_location());
+        desktop.apply_tag_rules_for_output(output);
+    }
+    let pointer = desktop.seat.get_pointer().unwrap();
+    pointer.set_location((450., 320.).into());
+    desktop.space.unmap_output(&right);
+    desktop.remove_output(&right);
+    let pos = pointer.current_location();
+    assert!(pos.x < 0. && pos.x > -1.);
+    assert_eq!(pos.y, 320.);
+    desktop.space.unmap_output(&left);
+    desktop.remove_output(&left);
+    assert!(desktop.surface_under(pos).is_none());
+    desktop.space.map_output(&right, (0, 0));
+    desktop.apply_tag_rules_for_output(&right);
+    assert_eq!(pointer.current_location(), Point::from((0., 320.)));
+}
