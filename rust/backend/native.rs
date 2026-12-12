@@ -119,7 +119,33 @@ struct OutputSurface {
     retry_token: Option<RegistrationToken>,
 }
 
+// A hotplug event can precede usable EDID or seat access. Retry only
+// incomplete scans. A new event starts a fresh, bounded retry sequence.
+#[derive(Default)]
+struct ConnectorRetry {
+    due: Option<Instant>,
+    attempts: u8,
+}
+impl ConnectorRetry {
+    fn incomplete(&mut self, now: Instant) {
+        if self.attempts < 5 {
+            self.due = Some(now + Duration::from_millis(100 << self.attempts));
+            self.attempts += 1;
+        } else {
+            self.due = None;
+        }
+    }
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|deadline| now >= deadline) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+}
+
 struct GpuBackend {
+    connector_retry: ConnectorRetry,
     drm_output_manager: NativeOutputManager,
     drm_token: RegistrationToken,
     render_node: DrmNode,
@@ -428,6 +454,7 @@ impl NativeState {
                 surfaces: HashMap::new(),
                 connectors: HashMap::new(),
                 resume_retry: None,
+                connector_retry: ConnectorRetry::default(),
             },
         );
 
@@ -465,6 +492,38 @@ impl NativeState {
         node: DrmNode,
         handle: &LoopHandle<'_, NativeState>,
     ) -> Result<(), Box<dyn Error>> {
+        if let Some(backend) = self.backends.get_mut(&node) {
+            backend.connector_retry = ConnectorRetry::default();
+        }
+        self.probe_connectors(node, handle)
+    }
+
+    fn probe_connectors(
+        &mut self,
+        node: DrmNode,
+        handle: &LoopHandle<'_, NativeState>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut incomplete = false;
+        let result = self.probe_outputs(node, handle, &mut incomplete);
+        if (result.is_err() || incomplete)
+            && let Some(backend) = self.backends.get_mut(&node)
+        {
+            backend.connector_retry.incomplete(Instant::now());
+            if backend.connector_retry.due.is_none() {
+                warn!(
+                    "DRM connector retries exhausted for {node}; waiting for hotplug or session activation"
+                );
+            }
+        }
+        result
+    }
+
+    fn probe_outputs(
+        &mut self,
+        node: DrmNode,
+        handle: &LoopHandle<'_, NativeState>,
+        incomplete: &mut bool,
+    ) -> Result<(), Box<dyn Error>> {
         if self.paused {
             return Ok(());
         }
@@ -481,8 +540,14 @@ impl NativeState {
             let mut infos = Vec::with_capacity(res_handles.connectors().len());
             for &conn_handle in res_handles.connectors() {
                 match device.get_connector(conn_handle, true) {
-                    Ok(info) => infos.push((conn_handle, info)),
-                    Err(err) => warn!("failed probing DRM connector {conn_handle:?}: {err}"),
+                    Ok(info) => {
+                        *incomplete |= info.state() == connector::State::Unknown;
+                        infos.push((conn_handle, info));
+                    }
+                    Err(err) => {
+                        *incomplete = true;
+                        warn!("failed probing DRM connector {conn_handle:?}: {err}");
+                    }
                 }
             }
             (res_handles, infos, backend.render_node)
@@ -544,6 +609,7 @@ impl NativeState {
             }
 
             let Some(drm_mode) = select_preferred_drm_mode(info.modes()) else {
+                *incomplete = true;
                 warn!("connector {:?} has no usable display modes", conn_handle);
                 continue;
             };
@@ -674,6 +740,7 @@ impl NativeState {
                     layout_changed = true;
                 }
                 Err(err) => {
+                    *incomplete = true;
                     warn!("failed initializing DRM output {name}: {err}");
                 }
             }
@@ -774,6 +841,7 @@ impl NativeState {
                 );
                 for backend in self.backends.values_mut() {
                     backend.resume_retry = None;
+                    backend.connector_retry = ConnectorRetry::default();
                     backend.drm_output_manager.pause();
                     for surface in backend.surfaces.values_mut() {
                         if let Some(token) = surface.retry_token.take() {
@@ -834,7 +902,7 @@ impl NativeState {
         true
     }
 
-    fn retry_drm_resume(&mut self, now: Instant, handle: &LoopHandle<'_, NativeState>) -> bool {
+    fn retry_drm_devices(&mut self, now: Instant, handle: &LoopHandle<'_, NativeState>) -> bool {
         if self.paused {
             return false;
         }
@@ -846,7 +914,21 @@ impl NativeState {
                 (now >= deadline).then_some((node, retries))
             })
             .collect();
+        let probes: Vec<_> = self
+            .backends
+            .iter_mut()
+            .filter_map(|(&node, backend)| {
+                (backend.resume_retry.is_none() && backend.connector_retry.take_due(now))
+                    .then_some(node)
+            })
+            .collect();
         let mut redraw = false;
+        for node in probes {
+            if let Err(err) = self.probe_connectors(node, handle) {
+                warn!("DRM connector rescan on {node} failed: {err}");
+            }
+            redraw = true;
+        }
         for (node, retries) in ready {
             redraw |= self.resume_drm_device(node, retries, handle);
         }
@@ -1304,7 +1386,7 @@ pub(crate) fn run_with_readiness(
                 redraw_all = true;
             }
         }
-        redraw_all |= state.retry_drm_resume(Instant::now(), &handle);
+        redraw_all |= state.retry_drm_devices(Instant::now(), &handle);
 
         let udev_events = std::mem::take(&mut state.udev_events);
         if !udev_events.is_empty() {
@@ -1446,6 +1528,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_retry_preserves_deadline_and_stops_after_five_rescans() {
+        let mut retry = ConnectorRetry::default();
+        let mut now = Instant::now();
+        assert!(!retry.take_due(now));
+        for millis in [100, 200, 400, 800, 1600] {
+            retry.incomplete(now);
+            now += Duration::from_millis(millis);
+            assert!(!retry.take_due(now - Duration::from_millis(1)));
+            assert!(retry.take_due(now));
+            assert!(!retry.take_due(now));
+        }
+        retry.incomplete(now);
+        assert!(!retry.take_due(now + Duration::from_secs(60)));
+    }
 
     #[test]
     fn frame_failure_backoff_is_bounded_even_after_counter_saturation() {
