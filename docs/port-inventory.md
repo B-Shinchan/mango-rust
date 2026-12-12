@@ -3,6 +3,16 @@
 Upstream C baseline: **`da23e6ce9eb0a3f13ceb0c609824fe19c815d638`** (`Mango 0.19.13`, detached C reference checkout `mango-c-ref`, plus upstream follow-up fixes [`b9406ce`](https://github.com/mangowm/mango/commit/b9406ce4e5d32e4adad23188b1ac53ce6a4a6379) for swallow tab-bar hiding and [`24fbf2e`](https://github.com/mangowm/mango/commit/24fbf2e47652b088f2ea106b9a0cc8648352938b) for `focusdir` in overview).
 Branch: `antigravity/complete-c-parity` (atop `work/integrated-native-rust` `2177460` and `main` `6ea3fda`; earlier `main` consolidated `8f84d10` `integration/native-layouts`, `99129b1` `origin/rust-port`, and `991a64b`).
 
+## Focused regression evidence after ff95995
+
+| C behavior or integration requirement | Rust entry point | Passing check | Still open |
+|---|---|---|---|
+| Device grouping and the initial null device watch event in `src/ipc/ipc.c` | `mmsg get all-devices`, `mmsg watch all-devices`, `rust/backend/devices.rs` | `group_identity_is_distinct_from_model_and_types_are_unique`, `device_watch_starts_without_a_triggering_device` | Physical hotplug, repeated events over IPC and device rules |
+| Split along the longer axis in `src/layout/dwindle.c` | `setlayout,dwindle` | `portrait_nested_output_splits_top_then_left_on_batch_insert` at 954×1038 | Live nested smoke in both orientations |
+| Trusted spawn tokens in `src/ext-protocol/xdg-activation.c` | `Desktop::spawn_environment` | `spawned_clients_receive_distinct_trusted_tokens_and_expired_tokens_are_pruned` | Live activation, bypass and urgency |
+| Native GPU startup in `src/main.c` | `mango --native` | `gpu_startup_reports_each_failed_stage_separately_from_empty_seat` checks error formatting | EGL linkage, scanout, VT resume and shutdown |
+| Host graphics compatibility | NixOS and Home Manager package defaults | Both module defaults evaluated against cached 26.11 nixpkgs | Generation build and installed session |
+
 Rules for status tracking:
 - **Verified**: End-to-end or unit/smoke-tested in Rust against observable upstream behavior, with exact Rust module and test/check evidence listed.
 - **Partial**: Compiled and exercised in part; remaining upstream behaviors or runtime hardware paths are explicitly listed under Gaps.
@@ -88,7 +98,7 @@ No upstream C source files are compiled or linked into the Cargo/Nix Rust build 
 
 | Upstream C / Tool / Doc | Upstream Behavior | Rust Replacement | Verification Evidence | Status & Gaps |
 | :--- | :--- | :--- | :--- | :--- |
-| `src/ipc/ipc.c`, `include/mango/ipc/ipc.h`, `mmsg/mmsg.c`, `mmsg/mmsg.1.in` | Unix socket IPC (`MANGO_INSTANCE_SIGNATURE`, JSON lines, `get`/`watch`/`dispatch`), `mmsg` CLI & man page | `rust/ipc/{mod.rs,commands.rs}`, `rust/mmsg.rs`, `mmsg/mmsg.1.in` | `cargo test --locked` (`mmsg` 3 tests, `ipc::commands::tests`), `smoke-test.sh` checks `version`, `all-monitors`, `focusing-client`, `client`, `tag`, `watch tags`, `layouts`, `all-clients`, `dispatch` | **Partial**: All standard `get` and `watch` queries (`version`, `cursorpos`, `keymode`, `keyboardlayout`, `last_open_surface`, `layouts`, `all-layers`, `all-devices`, `monitor`, `all-monitors`, `tag`, `tags`, `all-tags`, `client`, `all-clients`, `focusing-client`) report live runtime `key_mode` and `keyboardlayout`, and `dispatch <func>[,arg...] [client,<id>]` shares `DispatchAction` with keybindings; live libinput device enumeration in `all-devices` and remaining window metadata fields remain pending (`mmsg` man page kept unchanged). |
+| `src/ipc/ipc.c`, `include/mango/ipc/ipc.h`, `mmsg/mmsg.c`, `mmsg/mmsg.1.in` | Unix socket IPC (`MANGO_INSTANCE_SIGNATURE`, JSON lines, `get`/`watch`/`dispatch`), `mmsg` CLI & man page | `rust/ipc/{mod.rs,commands.rs}`, `rust/mmsg.rs`, `mmsg/mmsg.1.in` | `cargo test --locked` (`mmsg` 3 tests, `ipc::commands::tests`), `smoke-test.sh` checks `version`, `all-monitors`, `focusing-client`, `client`, `tag`, `watch tags`, `layouts`, `all-clients`, `dispatch` | **Partial**: All standard `get` and `watch` queries (`version`, `cursorpos`, `keymode`, `keyboardlayout`, `last_open_surface`, `layouts`, `all-layers`, `all-devices`, `monitor`, `all-monitors`, `tag`, `tags`, `all-tags`, `client`, `all-clients`, `focusing-client`) report live runtime `key_mode` and `keyboardlayout`, and `dispatch <func>[,arg...] [client,<id>]` shares `DispatchAction` with keybindings; native `get all-devices` groups libinput interfaces and `watch all-devices` streams input sources. Device rules, live hardware validation and remaining window metadata fields are pending (`mmsg` man page kept unchanged). |
 | `mangonag/mangonag.c`, `mangonag/mangonag.1.in` | Layer-shell top/bottom notification bar with buttons, colors, border, font, Pango/Cairo rendering | `rust/mangonag.rs`, `rust/mangonag/options.rs`, `rust/mangonag/style.rs` | CLI help check and nested smoke coverage for mapping and timed dismissal | **Partial**: Layer-shell client with Pango/Cairo, output and edge selection, timeout, clickable buttons, and ANSI and severity-tag styling. Exact text clipping parity and automatic launch for configuration errors remain pending. |
 
 ---
