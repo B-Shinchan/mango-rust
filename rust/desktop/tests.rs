@@ -736,8 +736,11 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
                 task_window::Event::AppId { app_id } => entry.app_id = app_id,
                 task_window::Event::State { state } => {
                     entry.states = state
-                        .chunks_exact(4)
-                        .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_ne_bytes)
                         .collect();
                 }
                 task_window::Event::OutputEnter { output } => entry.output = Some(output),
