@@ -10,8 +10,6 @@ use crate::{
 #[derive(Clone, Copy)]
 enum WindowRuleValueKind {
     BoolInt,
-    Int,
-    PositiveFloat,
     UnitFloat,
     NonEmpty,
     GlobalKeyBinding,
@@ -32,52 +30,10 @@ const UNSUPPORTED_WINDOW_RULE_FIELDS: &[(&str, &str, WindowRuleValueKind, &str)]
         DEFER_WIN_RULE_PLACEMENT,
     ),
     (
-        "width",
-        "window_rule.width",
-        WindowRuleValueKind::PositiveFloat,
-        DEFER_WIN_RULE_PLACEMENT,
-    ),
-    (
-        "height",
-        "window_rule.height",
-        WindowRuleValueKind::PositiveFloat,
-        DEFER_WIN_RULE_PLACEMENT,
-    ),
-    (
-        "offset_x",
-        "window_rule.offset_x",
-        WindowRuleValueKind::Int,
-        DEFER_WIN_RULE_PLACEMENT,
-    ),
-    (
-        "offset_y",
-        "window_rule.offset_y",
-        WindowRuleValueKind::Int,
-        DEFER_WIN_RULE_PLACEMENT,
-    ),
-    (
-        "no_force_center",
-        "window_rule.no_force_center",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_PLACEMENT,
-    ),
-    (
         "no_size_hint",
         "window_rule.no_size_hint",
         WindowRuleValueKind::BoolInt,
         DEFER_WIN_RULE_PLACEMENT,
-    ),
-    (
-        "is_fullscreen",
-        "window_rule.is_fullscreen",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_STATE,
-    ),
-    (
-        "is_maximized",
-        "window_rule.is_maximized",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_STATE,
     ),
     (
         "is_fake_fullscreen",
@@ -116,12 +72,6 @@ const UNSUPPORTED_WINDOW_RULE_FIELDS: &[(&str, &str, WindowRuleValueKind, &str)]
         DEFER_WIN_RULE_STATE,
     ),
     (
-        "no_focus",
-        "window_rule.no_focus",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_STATE,
-    ),
-    (
         "force_fake_maximize",
         "window_rule.force_fake_maximize",
         WindowRuleValueKind::BoolInt,
@@ -144,18 +94,6 @@ const UNSUPPORTED_WINDOW_RULE_FIELDS: &[(&str, &str, WindowRuleValueKind, &str)]
         "window_rule.ignore_minimize",
         WindowRuleValueKind::BoolInt,
         DEFER_WIN_RULE_STATE,
-    ),
-    (
-        "no_border",
-        "window_rule.no_border",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_VISUAL,
-    ),
-    (
-        "no_shadow",
-        "window_rule.no_shadow",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_VISUAL,
     ),
     (
         "no_radius",
@@ -200,18 +138,6 @@ const UNSUPPORTED_WINDOW_RULE_FIELDS: &[(&str, &str, WindowRuleValueKind, &str)]
         DEFER_WIN_RULE_VISUAL,
     ),
     (
-        "focused_opacity",
-        "window_rule.focused_opacity",
-        WindowRuleValueKind::UnitFloat,
-        DEFER_WIN_RULE_VISUAL,
-    ),
-    (
-        "unfocused_opacity",
-        "window_rule.unfocused_opacity",
-        WindowRuleValueKind::UnitFloat,
-        DEFER_WIN_RULE_VISUAL,
-    ),
-    (
         "force_render",
         "window_rule.force_render",
         WindowRuleValueKind::BoolInt,
@@ -244,12 +170,6 @@ const UNSUPPORTED_WINDOW_RULE_FIELDS: &[(&str, &str, WindowRuleValueKind, &str)]
     (
         "no_swallow",
         "window_rule.no_swallow",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_BEHAVIOR,
-    ),
-    (
-        "allow_csd",
-        "window_rule.allow_csd",
         WindowRuleValueKind::BoolInt,
         DEFER_WIN_RULE_BEHAVIOR,
     ),
@@ -309,8 +229,21 @@ pub(crate) fn parse_window_rule_pairs(
     let mut title: Option<String> = None;
     let mut title_regex: Option<Regex> = None;
     let mut is_floating: Option<bool> = None;
+    let mut is_fullscreen: Option<bool> = None;
+    let mut is_maximized: Option<bool> = None;
     let mut is_open_silent: Option<bool> = None;
     let mut is_tag_silent: Option<bool> = None;
+    let mut no_focus: Option<bool> = None;
+    let mut no_border: Option<bool> = None;
+    let mut no_shadow: Option<bool> = None;
+    let mut no_force_center: Option<bool> = None;
+    let mut allow_csd: Option<bool> = None;
+    let mut width: Option<f32> = None;
+    let mut height: Option<f32> = None;
+    let mut offset_x: Option<i32> = None;
+    let mut offset_y: Option<i32> = None;
+    let mut focused_opacity: Option<f32> = None;
+    let mut unfocused_opacity: Option<f32> = None;
     let mut tags_mask: Option<u32> = None;
     let mut deferred_notes: Vec<DeferredNote> = Vec::new();
     let mut has_error = false;
@@ -356,14 +289,91 @@ pub(crate) fn parse_window_rule_pairs(
                     has_error = true;
                 }
             },
-            "is_floating" | "is_open_silent" | "is_tag_silent" => {
+            "is_floating" | "is_fullscreen" | "is_maximized" | "is_open_silent"
+            | "is_tag_silent" | "no_focus" | "no_border" | "no_shadow" | "no_force_center"
+            | "allow_csd" => {
                 let (property, label) = match key {
                     "is_floating" => (&mut is_floating, "window_rule.is_floating"),
+                    "is_fullscreen" => (&mut is_fullscreen, "window_rule.is_fullscreen"),
+                    "is_maximized" => (&mut is_maximized, "window_rule.is_maximized"),
                     "is_open_silent" => (&mut is_open_silent, "window_rule.is_open_silent"),
-                    _ => (&mut is_tag_silent, "window_rule.is_tag_silent"),
+                    "is_tag_silent" => (&mut is_tag_silent, "window_rule.is_tag_silent"),
+                    "no_focus" => (&mut no_focus, "window_rule.no_focus"),
+                    "no_border" => (&mut no_border, "window_rule.no_border"),
+                    "no_shadow" => (&mut no_shadow, "window_rule.no_shadow"),
+                    "no_force_center" => (&mut no_force_center, "window_rule.no_force_center"),
+                    _ => (&mut allow_csd, "window_rule.allow_csd"),
                 };
                 if let Some(value) = parse_strict_bool(label, val, file, line, raw_line, errors) {
                     *property = Some(value);
+                } else {
+                    has_error = true;
+                }
+            }
+            "width" | "height" => {
+                let label = if key == "width" {
+                    "window_rule.width"
+                } else {
+                    "window_rule.height"
+                };
+                match val.parse::<f32>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => {
+                        if key == "width" {
+                            width = Some(v);
+                        } else {
+                            height = Some(v);
+                        }
+                    }
+                    _ => {
+                        errors.record_error(
+                            Some(file),
+                            line,
+                            Some(raw_line),
+                            format!("invalid positive number '{val}' for key '{label}'"),
+                        );
+                        has_error = true;
+                    }
+                }
+            }
+            "offset_x" | "offset_y" => {
+                let label = if key == "offset_x" {
+                    "window_rule.offset_x"
+                } else {
+                    "window_rule.offset_y"
+                };
+                match val.parse::<i32>() {
+                    Ok(v) => {
+                        if key == "offset_x" {
+                            offset_x = Some(v);
+                        } else {
+                            offset_y = Some(v);
+                        }
+                    }
+                    Err(_) => {
+                        errors.record_error(
+                            Some(file),
+                            line,
+                            Some(raw_line),
+                            format!("invalid integer value '{val}' for key '{label}'"),
+                        );
+                        has_error = true;
+                    }
+                }
+            }
+            "focused_opacity" | "unfocused_opacity" => {
+                let label = if key == "focused_opacity" {
+                    "window_rule.focused_opacity"
+                } else {
+                    "window_rule.unfocused_opacity"
+                };
+                if let Some(v) =
+                    parse_ranged_f32(label, val, 0.0, 1.0, file, line, raw_line, errors)
+                {
+                    if key == "focused_opacity" {
+                        focused_opacity = Some(v);
+                    } else {
+                        unfocused_opacity = Some(v);
+                    }
                 } else {
                     has_error = true;
                 }
@@ -397,36 +407,6 @@ pub(crate) fn parse_window_rule_pairs(
                     let valid = match kind {
                         WindowRuleValueKind::BoolInt => {
                             parse_strict_bool(full_key, val, file, line, raw_line, errors).is_some()
-                        }
-                        WindowRuleValueKind::Int => {
-                            if val.parse::<i32>().is_err() {
-                                errors.record_error(
-                                    Some(file),
-                                    line,
-                                    Some(raw_line),
-                                    format!("invalid integer value '{val}' for key '{full_key}'"),
-                                );
-                                false
-                            } else {
-                                true
-                            }
-                        }
-                        WindowRuleValueKind::PositiveFloat => {
-                            if val
-                                .parse::<f32>()
-                                .ok()
-                                .is_none_or(|v| !v.is_finite() || v <= 0.0)
-                            {
-                                errors.record_error(
-                                    Some(file),
-                                    line,
-                                    Some(raw_line),
-                                    format!("invalid positive number '{val}' for key '{full_key}'"),
-                                );
-                                false
-                            } else {
-                                true
-                            }
                         }
                         WindowRuleValueKind::UnitFloat => {
                             parse_ranged_f32(full_key, val, 0.0, 1.0, file, line, raw_line, errors)
@@ -495,8 +475,21 @@ pub(crate) fn parse_window_rule_pairs(
                 app_id,
                 title,
                 is_floating,
+                is_fullscreen,
+                is_maximized,
                 is_open_silent,
                 is_tag_silent,
+                no_focus,
+                no_border,
+                no_shadow,
+                no_force_center,
+                allow_csd,
+                width,
+                height,
+                offset_x,
+                offset_y,
+                focused_opacity,
+                unfocused_opacity,
                 tags_mask,
                 app_id_regex,
                 title_regex,

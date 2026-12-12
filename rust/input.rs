@@ -1,7 +1,9 @@
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+        GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
+        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch,
+        SwitchState, SwitchToggleEvent,
     },
     desktop::Space,
     input::{
@@ -9,9 +11,14 @@ use smithay::{
         pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
+    wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint},
 };
 
-use crate::{config::binding::BindModifiers, desktop::Desktop, dispatch::DispatchAction};
+use crate::{
+    config::binding::{AxisDirection, BindModifiers, GestureDirection, SwitchEventKind},
+    desktop::{Desktop, SwipeGestureState},
+    dispatch::DispatchAction,
+};
 
 #[cfg(test)]
 fn vt_for_key(sym: Keysym, mods: ModifiersState) -> Option<i32> {
@@ -45,6 +52,47 @@ fn vt_for_key(sym: Keysym, mods: ModifiersState) -> Option<i32> {
         return Some((raw - keysyms::KEY_F1 + 1) as i32);
     }
     None
+}
+
+/// Resolves the dominant scroll axis direction from vertical/horizontal scroll deltas.
+pub(crate) fn axis_direction_from_deltas(horiz: f64, vert: f64) -> Option<AxisDirection> {
+    if vert == 0.0 && horiz == 0.0 {
+        return None;
+    }
+    if vert.abs() >= horiz.abs() {
+        if vert < 0.0 {
+            Some(AxisDirection::Up)
+        } else {
+            Some(AxisDirection::Down)
+        }
+    } else if horiz < 0.0 {
+        Some(AxisDirection::Left)
+    } else {
+        Some(AxisDirection::Right)
+    }
+}
+
+/// Resolves the dominant 4-way swipe gesture direction when distance exceeds `threshold`.
+pub(crate) fn swipe_direction_from_delta(
+    dx: f64,
+    dy: f64,
+    threshold: f64,
+) -> Option<GestureDirection> {
+    let dist = dx.hypot(dy);
+    if dist < threshold.max(0.0) || dist == 0.0 {
+        return None;
+    }
+    if dx.abs() >= dy.abs() {
+        if dx < 0.0 {
+            Some(GestureDirection::Left)
+        } else {
+            Some(GestureDirection::Right)
+        }
+    } else if dy < 0.0 {
+        Some(GestureDirection::Up)
+    } else {
+        Some(GestureDirection::Down)
+    }
 }
 
 /// Clamps `candidate` so it always lands inside one of the mapped output rectangles.
@@ -102,6 +150,118 @@ fn clamp_point_to_space(
 }
 
 impl Desktop {
+    fn current_modifiers(&self) -> BindModifiers {
+        self.seat
+            .get_keyboard()
+            .map(|kbd| BindModifiers::from_smithay(kbd.modifier_state()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn trigger_mouse_binding(&mut self, button_code: u32, state: ButtonState) -> bool {
+        if state == ButtonState::Released {
+            let intercepted = self.held_mouse_bindings.remove(&button_code);
+            if intercepted {
+                self.finish_drag(Some(button_code));
+            }
+            return intercepted;
+        }
+        let mods = self.current_modifiers();
+        let matched = self
+            .config
+            .mouse_bindings
+            .iter()
+            .find(|b| b.matches_mode(&self.key_mode) && b.mods == mods && b.button.0 == button_code)
+            .map(|b| b.action.clone());
+        let Some(action) = matched else {
+            return false;
+        };
+        self.held_mouse_bindings.insert(button_code);
+        match action {
+            DispatchAction::MoveResize(mode) => {
+                self.start_compositor_drag(mode, button_code);
+            }
+            other => {
+                if let Err(err) = self.execute_dispatch(other, None) {
+                    tracing::warn!("mousebind dispatch failed: {err}");
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn trigger_axis_binding(
+        &mut self,
+        direction: AxisDirection,
+        time_msec: u32,
+    ) -> bool {
+        let mods = self.current_modifiers();
+        let matched = self
+            .config
+            .axis_bindings
+            .iter()
+            .find(|b| b.matches_mode(&self.key_mode) && b.mods == mods && b.direction == direction)
+            .map(|b| b.action.clone());
+        let Some(action) = matched else {
+            return false;
+        };
+        let timeout = self.config.layout.axis_bind_apply_timeout;
+        if let Some(last_ms) = self.last_axis_bind_ms
+            && time_msec.wrapping_sub(last_ms) < timeout
+        {
+            return true;
+        }
+        self.last_axis_bind_ms = Some(time_msec);
+        if let Err(err) = self.execute_dispatch(action, None) {
+            tracing::warn!("axisbind dispatch failed: {err}");
+        }
+        true
+    }
+
+    pub(crate) fn trigger_gesture_binding(
+        &mut self,
+        fingers: u32,
+        direction: GestureDirection,
+    ) -> bool {
+        let mods = self.current_modifiers();
+        let matched = self
+            .config
+            .gesture_bindings
+            .iter()
+            .find(|b| {
+                b.matches_mode(&self.key_mode)
+                    && b.mods == mods
+                    && b.fingers == fingers
+                    && b.direction == direction
+            })
+            .map(|b| b.action.clone());
+        let Some(action) = matched else {
+            return false;
+        };
+        if let Err(err) = self.execute_dispatch(action, None) {
+            tracing::warn!("gesturebind dispatch failed: {err}");
+        }
+        true
+    }
+
+    pub(crate) fn trigger_switch_binding(&mut self, event: SwitchEventKind) -> bool {
+        let actions: Vec<DispatchAction> = self
+            .config
+            .switch_bindings
+            .iter()
+            .filter(|b| b.matches_mode(&self.key_mode) && b.event == event)
+            .map(|b| b.action.clone())
+            .collect();
+        if actions.is_empty() {
+            return false;
+        }
+        for action in actions {
+            if let Err(err) = self.execute_dispatch(action, None) {
+                tracing::warn!("switchbind dispatch failed: {err}");
+            }
+        }
+        true
+    }
+
     pub(crate) fn key(&mut self, code: Keycode, state: KeyState, time: u32) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
@@ -216,6 +376,8 @@ impl Desktop {
 
     pub(crate) fn release_host_input(&mut self, time: u32) {
         self.finish_drag(None);
+        self.held_mouse_bindings.clear();
+        self.active_swipe = None;
         self.last_hold_keycode = None;
         if let Some(keyboard) = self.seat.get_keyboard() {
             for key in keyboard.pressed_keys() {
@@ -235,17 +397,46 @@ impl Desktop {
                 };
                 let origin = pointer.current_location();
                 let delta = event.delta();
+                let under_origin = self.surface_under(origin);
                 pointer.relative_motion(
                     self,
-                    self.surface_under(origin),
+                    under_origin.clone(),
                     &RelativeMotionEvent {
                         delta,
                         delta_unaccel: event.delta_unaccel(),
                         utime: event.time(),
                     },
                 );
-                let point = clamp_point_to_space(&self.space, origin + delta);
+                let mut point = clamp_point_to_space(&self.space, origin + delta);
+                if let Some((ref surface, _)) = under_origin {
+                    let mut locked = false;
+                    let mut confined = false;
+                    with_pointer_constraint(surface, &pointer, |constraint| {
+                        if let Some(constraint) = constraint {
+                            if !constraint.is_active() {
+                                constraint.activate();
+                            }
+                            match &*constraint {
+                                PointerConstraint::Locked(_) => locked = true,
+                                PointerConstraint::Confined(_) => confined = true,
+                            }
+                        }
+                    });
+                    if locked {
+                        point = origin;
+                    } else if confined {
+                        let still_inside = self
+                            .surface_under(point)
+                            .is_some_and(|(target, _)| &target == surface);
+                        if !still_inside {
+                            point = origin;
+                        }
+                    }
+                }
                 self.update_window_drag(point);
+                if !self.is_dragging() && !pointer.is_grabbed() {
+                    self.focus_window_under_pointer_sloppy(point);
+                }
                 pointer.motion(
                     self,
                     self.surface_under(point),
@@ -275,6 +466,9 @@ impl Desktop {
                     event.position_transformed(bounds.size) + bounds.loc.to_f64(),
                 );
                 self.update_window_drag(point);
+                if !self.is_dragging() && !pointer.is_grabbed() {
+                    self.focus_window_under_pointer_sloppy(point);
+                }
                 pointer.motion(
                     self,
                     self.surface_under(point),
@@ -293,8 +487,22 @@ impl Desktop {
                 let location = pointer.current_location();
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = event.time_msec();
+                let button_code = event.button_code();
                 if event.state() == ButtonState::Pressed {
                     self.last_hold_keycode = None;
+                }
+                if self.trigger_mouse_binding(button_code, event.state()) {
+                    pointer.motion(
+                        self,
+                        self.surface_under(location),
+                        &MotionEvent {
+                            location,
+                            serial,
+                            time,
+                        },
+                    );
+                    pointer.frame(self);
+                    return;
                 }
                 if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
                     self.focus_under_pointer(location);
@@ -313,12 +521,12 @@ impl Desktop {
                     &ButtonEvent {
                         serial,
                         time,
-                        button: event.button_code(),
+                        button: button_code,
                         state: event.state(),
                     },
                 );
                 if event.state() == ButtonState::Released {
-                    self.finish_drag(Some(event.button_code()));
+                    self.finish_drag(Some(button_code));
                 }
                 pointer.frame(self);
             }
@@ -327,17 +535,34 @@ impl Desktop {
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
+                let horiz = event
+                    .amount(Axis::Horizontal)
+                    .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) / 8.0);
+                let vert = event
+                    .amount(Axis::Vertical)
+                    .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) / 8.0);
+                if let Some(dir) = axis_direction_from_deltas(horiz, vert)
+                    && self.trigger_axis_binding(dir, event.time_msec())
+                {
+                    return;
+                }
                 let source = event.source();
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
+                let scroll_factor = if source == AxisSource::Finger {
+                    self.config.input.trackpad_scroll_factor
+                } else {
+                    self.config.input.axis_scroll_factor
+                };
                 for axis in [Axis::Horizontal, Axis::Vertical] {
                     let discrete = event.amount_v120(axis);
                     let delta = event
                         .amount(axis)
-                        .unwrap_or_else(|| discrete.unwrap_or(0.0) / 8.0);
+                        .unwrap_or_else(|| discrete.unwrap_or(0.0) / 8.0)
+                        * scroll_factor;
                     if delta != 0.0 {
                         frame = frame.value(axis, delta);
                         if let Some(value) = discrete {
-                            frame = frame.v120(axis, value as i32);
+                            frame = frame.v120(axis, (value * scroll_factor).round() as i32);
                         }
                     } else if source == AxisSource::Finger && event.amount(axis) == Some(0.0) {
                         frame = frame.stop(axis);
@@ -345,6 +570,38 @@ impl Desktop {
                 }
                 pointer.axis(self, frame);
                 pointer.frame(self);
+            }
+            InputEvent::GestureSwipeBegin { event, .. } => {
+                self.active_swipe = Some(SwipeGestureState {
+                    fingers: event.fingers(),
+                    dx: 0.0,
+                    dy: 0.0,
+                });
+            }
+            InputEvent::GestureSwipeUpdate { event, .. } => {
+                if let Some(swipe) = &mut self.active_swipe {
+                    swipe.dx += event.delta_x();
+                    swipe.dy += event.delta_y();
+                }
+            }
+            InputEvent::GestureSwipeEnd { event, .. } => {
+                if let Some(swipe) = self.active_swipe.take()
+                    && !event.cancelled()
+                    && let Some(dir) = swipe_direction_from_delta(
+                        swipe.dx,
+                        swipe.dy,
+                        self.config.layout.swipe_min_threshold,
+                    )
+                {
+                    let _ = self.trigger_gesture_binding(swipe.fingers, dir);
+                }
+            }
+            InputEvent::SwitchToggle { event, .. } if event.switch() == Some(Switch::Lid) => {
+                let kind = match event.state() {
+                    SwitchState::On => SwitchEventKind::Fold,
+                    SwitchState::Off => SwitchEventKind::Unfold,
+                };
+                let _ = self.trigger_switch_binding(kind);
             }
             _ => {}
         }
@@ -400,5 +657,44 @@ mod tests {
         let below_first = clamp_point_to_regions((500.0, 1200.0).into(), &regions);
         assert!((below_first.x - 500.0).abs() < 1e-6);
         assert!(below_first.y < 1080.0 && below_first.y > 1079.9);
+    }
+
+    #[test]
+    fn axis_and_swipe_direction_resolution_honors_dominant_axis_and_threshold() {
+        assert_eq!(
+            axis_direction_from_deltas(0.0, -15.0),
+            Some(AxisDirection::Up)
+        );
+        assert_eq!(
+            axis_direction_from_deltas(0.0, 15.0),
+            Some(AxisDirection::Down)
+        );
+        assert_eq!(
+            axis_direction_from_deltas(-20.0, 5.0),
+            Some(AxisDirection::Left)
+        );
+        assert_eq!(
+            axis_direction_from_deltas(20.0, -5.0),
+            Some(AxisDirection::Right)
+        );
+        assert_eq!(axis_direction_from_deltas(0.0, 0.0), None);
+
+        assert_eq!(swipe_direction_from_delta(1.0, 1.0, 5.0), None);
+        assert_eq!(
+            swipe_direction_from_delta(-12.0, 3.0, 5.0),
+            Some(GestureDirection::Left)
+        );
+        assert_eq!(
+            swipe_direction_from_delta(12.0, -2.0, 5.0),
+            Some(GestureDirection::Right)
+        );
+        assert_eq!(
+            swipe_direction_from_delta(2.0, -18.0, 5.0),
+            Some(GestureDirection::Up)
+        );
+        assert_eq!(
+            swipe_direction_from_delta(-1.0, 18.0, 5.0),
+            Some(GestureDirection::Down)
+        );
     }
 }

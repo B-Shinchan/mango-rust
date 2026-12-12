@@ -24,6 +24,7 @@ pub(crate) struct OutputState {
     pub(crate) master_counts: [usize; MAX_TAGS],
     pub(crate) master_factors: [f32; MAX_TAGS],
     pub(crate) scroller_defaults: [TagScrollerDefaults; MAX_TAGS],
+    pub(crate) render_borders: [bool; MAX_TAGS],
     pub(crate) focus_by_tag: [Option<Window>; MAX_TAGS],
     pub(crate) prev_focus_by_tag: [Option<Window>; MAX_TAGS],
     pub(crate) dwindle_trees: [Option<DwindleTree>; MAX_TAGS],
@@ -60,6 +61,11 @@ impl OutputState {
                     default_proportion_single: resolved.scroller_default_proportion_single,
                     ignore_proportion_single: resolved.scroller_ignore_proportion_single,
                 }
+            }),
+            render_borders: std::array::from_fn(|index| {
+                !config
+                    .resolve_tag_settings(index + 1, monitor)
+                    .no_render_border
             }),
             focus_by_tag: std::array::from_fn(|_| None),
             prev_focus_by_tag: std::array::from_fn(|_| None),
@@ -108,6 +114,9 @@ impl OutputState {
                 default_proportion_single: new_tag.scroller_default_proportion_single,
                 ignore_proportion_single: new_tag.scroller_ignore_proportion_single,
             };
+            if old_tag.no_render_border != new_tag.no_render_border {
+                self.render_borders[index] = !new_tag.no_render_border;
+            }
         }
     }
 
@@ -129,6 +138,7 @@ impl OutputState {
             default_proportion_single: resolved.scroller_default_proportion_single,
             ignore_proportion_single: resolved.scroller_ignore_proportion_single,
         };
+        self.render_borders[slot_idx] = !resolved.no_render_border;
         self.focus_by_tag[slot_idx] = None;
         self.prev_focus_by_tag[slot_idx] = None;
         self.dwindle_trees[slot_idx] = None;
@@ -149,6 +159,7 @@ impl OutputState {
         self.master_counts[dst_idx] = self.master_counts[src_idx];
         self.master_factors[dst_idx] = self.master_factors[src_idx];
         self.scroller_defaults[dst_idx] = self.scroller_defaults[src_idx];
+        self.render_borders[dst_idx] = self.render_borders[src_idx];
         self.focus_by_tag[dst_idx] = self.focus_by_tag[src_idx].take();
         self.prev_focus_by_tag[dst_idx] = self.prev_focus_by_tag[src_idx].take();
         self.dwindle_trees[dst_idx] = self.dwindle_trees[src_idx].take();
@@ -342,6 +353,10 @@ impl OutputRegistry {
 
     pub(crate) fn layout_for(&self, output_name: &str, index: usize) -> Layout {
         self.state_for(Some(output_name)).layouts[index]
+    }
+
+    pub(crate) fn render_borders_for(&self, output_name: &str, index: usize) -> bool {
+        self.state_for(Some(output_name)).render_borders[index]
     }
 
     pub(crate) fn view_for(&self, output_name: &str) -> TagSet {

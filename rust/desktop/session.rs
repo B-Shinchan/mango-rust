@@ -173,6 +173,9 @@ impl Desktop {
                 self.reload_config(path.as_deref().map(std::path::Path::new))?;
             }
             DispatchAction::SetOption(key, value) => self.set_option(&key, &value)?,
+            DispatchAction::MoveResize(mode) => self.start_compositor_drag(mode, 0),
+            DispatchAction::ToggleRenderBorder => self.toggle_render_border(),
+            DispatchAction::SwitchKeyboardLayout => self.switch_keyboard_layout(),
             DispatchAction::Spawn(cmd, via_shell) => self.spawn_command(&cmd, via_shell),
             DispatchAction::SpawnOnEmpty(cmd, tags) => self.spawn_on_empty(&cmd, tags),
             DispatchAction::SetKeyMode(mode) => self.set_key_mode(&mode),

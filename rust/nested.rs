@@ -12,7 +12,6 @@ use smithay::{
         renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
-    desktop::space::{SpaceRenderElements, space_render_elements},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{EventLoop, Interest, Mode as PollMode, PostAction, generic::Generic},
@@ -22,9 +21,7 @@ use smithay::{
     wayland::socket::ListeningSocketSource,
 };
 
-use crate::{
-    config::MangoConfig, desktop::Desktop, ipc, layer_shell::LayerPass, protocols::ClientState,
-};
+use crate::{config::MangoConfig, desktop::Desktop, ipc, protocols::ClientState, render};
 
 const REFRESH_HZ: u64 = 60;
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / REFRESH_HZ);
@@ -202,47 +199,8 @@ fn draw(
         let (renderer, mut framebuffer) = backend
             .bind()
             .map_err(|error| io::Error::other(format!("binding nested frame: {error}")))?;
-        let origin = desktop
-            .space
-            .output_geometry(output)
-            .unwrap_or_default()
-            .loc;
-        let fullscreen = desktop.fullscreen_window(output);
-        let front = if fullscreen.is_some() {
-            LayerPass::Overlay
-        } else {
-            LayerPass::Above
-        };
-        let mut elements: Vec<_> = desktop
-            .layers
-            .render_elements(renderer, output, origin, front)
-            .into_iter()
-            .map(SpaceRenderElements::Surface)
-            .collect();
-        let clear_color = if let Some(window) = fullscreen {
-            elements.extend(
-                desktop
-                    .fullscreen_elements(renderer, output, window, origin)
-                    .into_iter()
-                    .map(SpaceRenderElements::Surface),
-            );
-            [0.0, 0.0, 0.0, 1.0]
-        } else {
-            elements.extend(space_render_elements(
-                renderer,
-                [&desktop.space],
-                output,
-                1.0,
-            )?);
-            elements.extend(
-                desktop
-                    .layers
-                    .render_elements(renderer, output, origin, LayerPass::Below)
-                    .into_iter()
-                    .map(SpaceRenderElements::Surface),
-            );
-            [0.08, 0.09, 0.11, 1.0]
-        };
+        let elements = render::collect_output_render_elements(renderer, desktop, output);
+        let clear_color = render::clear_color_for_output(desktop, output);
         damage
             .render_output(
                 renderer,

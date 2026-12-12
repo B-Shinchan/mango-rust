@@ -57,19 +57,16 @@ impl Desktop {
         };
         let geometry = surface.geometry();
         let index = self.windows.len();
-        self.windows.push(ClientWindow {
-            id: self.next_window_id,
-            window: Window::new_x11_window(surface),
-            tags: self.view(),
-            output_name: self.active_output_name(),
+        self.windows.push(ClientWindow::new(
+            self.next_window_id,
+            Window::new_x11_window(surface),
+            self.view(),
+            self.active_output_name(),
             geometry,
             presentation,
             floating,
-            scratchpad: None,
-            float_geometry: floating.then_some(geometry),
-            tiled_geometry: Rectangle::default(),
-            mapped: false,
-        });
+            floating.then_some(geometry),
+        ));
         self.next_window_id += 1;
         if buffered {
             self.map_x11_window(index);

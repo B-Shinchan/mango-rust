@@ -13,8 +13,9 @@ use crate::{
     config::{
         ConfigSourceKind, MangoConfig, UnappliedOption,
         binding::{
-            BindFlags, KeyBinding, KeyboardConfig, default_vt_bindings, parse_conf_key_binding,
-            parse_toml_key_binding, resolve_and_check_conflicts, validate_non_key_binding,
+            AxisBinding, BindFlags, GestureBinding, KeyBinding, KeyboardConfig, MouseBinding,
+            ParsedNonKeyBinding, SwitchBinding, default_vt_bindings, parse_conf_key_binding,
+            parse_non_key_binding, parse_toml_key_binding, resolve_and_check_conflicts,
         },
         error_store::ConfigErrorStore,
         schema::{
@@ -144,8 +145,14 @@ pub(crate) fn load_config(
         source_path: Some(entry_path),
         loaded_files: state.loaded_files,
         layout: state.layout,
+        visual: state.visual,
+        input: state.input,
         keyboard: state.keyboard,
         key_bindings: state.key_bindings,
+        mouse_bindings: state.mouse_bindings,
+        axis_bindings: state.axis_bindings,
+        gesture_bindings: state.gesture_bindings,
+        switch_bindings: state.switch_bindings,
         env: state.env,
         exec: state.exec,
         exec_once: state.exec_once,
@@ -163,9 +170,15 @@ struct LoadState {
     loaded_files: Vec<PathBuf>,
     include_stack: HashSet<PathBuf>,
     layout: crate::config::LayoutConfig,
+    visual: crate::config::VisualConfig,
+    input: crate::config::InputConfig,
     keyboard: KeyboardConfig,
     key_mode: String,
     key_bindings: Vec<KeyBinding>,
+    mouse_bindings: Vec<MouseBinding>,
+    axis_bindings: Vec<AxisBinding>,
+    gesture_bindings: Vec<GestureBinding>,
+    switch_bindings: Vec<SwitchBinding>,
     env: Vec<(String, String)>,
     exec: Vec<String>,
     exec_once: Vec<String>,
@@ -182,9 +195,15 @@ impl Default for LoadState {
             loaded_files: Vec::new(),
             include_stack: HashSet::new(),
             layout: crate::config::LayoutConfig::default(),
+            visual: crate::config::VisualConfig::default(),
+            input: crate::config::InputConfig::default(),
             keyboard: KeyboardConfig::default(),
             key_mode: "default".to_owned(),
             key_bindings: Vec::new(),
+            mouse_bindings: Vec::new(),
+            axis_bindings: Vec::new(),
+            gesture_bindings: Vec::new(),
+            switch_bindings: Vec::new(),
             env: Vec::new(),
             exec: Vec::new(),
             exec_once: Vec::new(),
@@ -223,6 +242,29 @@ impl LoadState {
                 reason,
                 count: 1,
             });
+    }
+
+    fn push_non_key_binding(
+        &mut self,
+        bind_kind: &str,
+        parsed: ParsedNonKeyBinding,
+        file: &Path,
+        line: usize,
+    ) {
+        if let Some(action_name) = parsed.action().unimplemented_name() {
+            self.record_unapplied(
+                format!("{bind_kind}:{action_name}"),
+                file,
+                line,
+                "binding action is not implemented yet",
+            );
+        }
+        match parsed {
+            ParsedNonKeyBinding::Mouse(binding) => self.mouse_bindings.push(binding),
+            ParsedNonKeyBinding::Axis(binding) => self.axis_bindings.push(binding),
+            ParsedNonKeyBinding::Gesture(binding) => self.gesture_bindings.push(binding),
+            ParsedNonKeyBinding::Switch(binding) => self.switch_bindings.push(binding),
+        }
     }
 
     fn load_file(
@@ -536,8 +578,9 @@ impl LoadState {
                         self.key_bindings.push(binding);
                     }
                 } else if let Some(base_kind) = non_key_bind_kind(bind_key)
-                    && validate_non_key_binding(
+                    && let Some(parsed) = parse_non_key_binding(
                         base_kind,
+                        &self.key_mode,
                         value,
                         file,
                         line,
@@ -545,12 +588,7 @@ impl LoadState {
                         &mut self.errors,
                     )
                 {
-                    self.record_unapplied(
-                        bind_key,
-                        file,
-                        line,
-                        "mouse, axis, switch, and gesture bindings are pending",
-                    );
+                    self.push_non_key_binding(base_kind, parsed, file, line);
                 }
             }
             _ => {
@@ -558,6 +596,8 @@ impl LoadState {
                     if let Some(reason) = parse_and_apply_global(
                         AppliedTargets {
                             layout: &mut self.layout,
+                            visual: &mut self.visual,
+                            input: &mut self.input,
                             keyboard: &mut self.keyboard,
                         },
                         spec,
@@ -1289,20 +1329,16 @@ impl LoadState {
                         } else if let Some(formatted) =
                             format_toml_non_key_binding(bindtype, &expanded_combo, &expanded_action)
                         {
-                            if validate_non_key_binding(
+                            if let Some(parsed) = parse_non_key_binding(
                                 bindtype,
+                                &mode,
                                 &formatted,
                                 file,
                                 kline,
                                 kraw,
                                 &mut self.errors,
                             ) {
-                                self.record_unapplied(
-                                    bindtype,
-                                    file,
-                                    kline,
-                                    "mouse, axis, switch, and gesture bindings are pending",
-                                );
+                                self.push_non_key_binding(bindtype, parsed, file, kline);
                             }
                         } else {
                             self.errors.record_error(

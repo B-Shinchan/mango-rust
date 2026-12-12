@@ -504,15 +504,225 @@ fn build_key_binding(
     })
 }
 
-/// Validates syntax and dispatch action name for non-keyboard bindings (`mousebind`/`axisbind`/`switchbind`/`gesturebind`).
-pub(crate) fn validate_non_key_binding(
+/// Evdev mouse button trigger for `mousebind` (`binding_parse.c:167`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MouseButton(pub u32);
+
+impl MouseButton {
+    pub const LEFT: Self = Self(272);
+    pub const RIGHT: Self = Self(273);
+    pub const MIDDLE: Self = Self(274);
+    pub const SIDE: Self = Self(275);
+    pub const EXTRA: Self = Self(276);
+    pub const FORWARD: Self = Self(277);
+    pub const BACK: Self = Self(278);
+    pub const TASK: Self = Self(279);
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "btn_left" | "left" => Ok(Self::LEFT),
+            "btn_right" | "right" => Ok(Self::RIGHT),
+            "btn_middle" | "middle" => Ok(Self::MIDDLE),
+            "btn_side" | "side" => Ok(Self::SIDE),
+            "btn_extra" | "extra" => Ok(Self::EXTRA),
+            "btn_forward" | "forward" => Ok(Self::FORWARD),
+            "btn_back" | "back" => Ok(Self::BACK),
+            "btn_task" | "task" => Ok(Self::TASK),
+            _ => {
+                let code_str = lower.strip_prefix("code:").unwrap_or(&lower);
+                let code = code_str
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("unknown mouse button '{trimmed}'"))?;
+                if code == 0 {
+                    return Err(format!("invalid mouse button '{trimmed}'"));
+                }
+                Ok(Self(code))
+            }
+        }
+    }
+}
+
+/// Pointer scroll axis direction for `axisbind` (`binding_parse.c:195`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AxisDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl AxisDirection {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            other => Err(format!("unknown axis direction '{other}'")),
+        }
+    }
+}
+
+/// Trackpad swipe direction for `gesturebind` (`binding_parse.c:220`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GestureDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl GestureDirection {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            other => Err(format!("unknown gesture direction '{other}'")),
+        }
+    }
+}
+
+/// Lid/tablet switch trigger for `switchbind` (`binding_parse.c:248`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SwitchEventKind {
+    Fold,
+    Unfold,
+}
+
+impl SwitchEventKind {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fold" | "on" | "close" => Ok(Self::Fold),
+            "unfold" | "off" | "open" => Ok(Self::Unfold),
+            other => Err(format!("unknown switch event '{other}'")),
+        }
+    }
+}
+
+/// Configured mouse button binding (`mousebind`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MouseBinding {
+    pub(crate) mode: String,
+    pub(crate) is_common_mode: bool,
+    pub(crate) is_default_mode: bool,
+    pub(crate) mods: BindModifiers,
+    pub(crate) button: MouseButton,
+    pub(crate) action: DispatchAction,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) line: usize,
+}
+
+impl MouseBinding {
+    #[must_use]
+    pub fn matches_mode(&self, current_mode: &str) -> bool {
+        self.is_common_mode
+            || (self.is_default_mode && current_mode == "default")
+            || self.mode == current_mode
+    }
+}
+
+/// Configured scroll axis binding (`axisbind`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AxisBinding {
+    pub(crate) mode: String,
+    pub(crate) is_common_mode: bool,
+    pub(crate) is_default_mode: bool,
+    pub(crate) mods: BindModifiers,
+    pub(crate) direction: AxisDirection,
+    pub(crate) action: DispatchAction,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) line: usize,
+}
+
+impl AxisBinding {
+    #[must_use]
+    pub fn matches_mode(&self, current_mode: &str) -> bool {
+        self.is_common_mode
+            || (self.is_default_mode && current_mode == "default")
+            || self.mode == current_mode
+    }
+}
+
+/// Configured multi-finger trackpad swipe binding (`gesturebind`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GestureBinding {
+    pub(crate) mode: String,
+    pub(crate) is_common_mode: bool,
+    pub(crate) is_default_mode: bool,
+    pub(crate) mods: BindModifiers,
+    pub(crate) direction: GestureDirection,
+    pub(crate) fingers: u32,
+    pub(crate) action: DispatchAction,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) line: usize,
+}
+
+impl GestureBinding {
+    #[must_use]
+    pub fn matches_mode(&self, current_mode: &str) -> bool {
+        self.is_common_mode
+            || (self.is_default_mode && current_mode == "default")
+            || self.mode == current_mode
+    }
+}
+
+/// Configured hardware switch binding (`switchbind`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SwitchBinding {
+    pub(crate) mode: String,
+    pub(crate) is_common_mode: bool,
+    pub(crate) is_default_mode: bool,
+    pub(crate) event: SwitchEventKind,
+    pub(crate) action: DispatchAction,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) line: usize,
+}
+
+impl SwitchBinding {
+    #[must_use]
+    pub fn matches_mode(&self, current_mode: &str) -> bool {
+        self.is_common_mode
+            || (self.is_default_mode && current_mode == "default")
+            || self.mode == current_mode
+    }
+}
+
+/// Parsed non-keyboard binding returned by [`parse_non_key_binding`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ParsedNonKeyBinding {
+    Mouse(MouseBinding),
+    Axis(AxisBinding),
+    Gesture(GestureBinding),
+    Switch(SwitchBinding),
+}
+
+impl ParsedNonKeyBinding {
+    pub(crate) fn action(&self) -> &DispatchAction {
+        match self {
+            Self::Mouse(b) => &b.action,
+            Self::Axis(b) => &b.action,
+            Self::Gesture(b) => &b.action,
+            Self::Switch(b) => &b.action,
+        }
+    }
+}
+
+/// Parses and validates `mousebind`/`axisbind`/`switchbind`/`gesturebind` into runtime bindings.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_non_key_binding(
     base_kind: &str,
+    mode: &str,
     raw_value: &str,
     file: &Path,
     line: usize,
     raw_line: &str,
     errors: &mut ConfigErrorStore,
-) -> bool {
+) -> Option<ParsedNonKeyBinding> {
     let file_str = file.to_string_lossy();
     let (mod_str, rest_after_mod) = match base_kind {
         "switchbind" => ("none", raw_value),
@@ -524,101 +734,182 @@ pub(crate) fn validate_non_key_binding(
                     Some(raw_line),
                     format!("malformed {base_kind} specification '{raw_value}'"),
                 );
-                return false;
+                return None;
             };
             (m.trim(), r)
         }
     };
 
-    if let Err(msg) = BindModifiers::parse(mod_str) {
-        errors.record_error(
-            Some(&file_str),
-            line,
-            Some(raw_line),
-            format!("{msg} in {base_kind}"),
-        );
-        return false;
-    }
+    let mods = match BindModifiers::parse(mod_str) {
+        Ok(m) => m,
+        Err(msg) => {
+            errors.record_error(
+                Some(&file_str),
+                line,
+                Some(raw_line),
+                format!("{msg} in {base_kind}"),
+            );
+            return None;
+        }
+    };
 
-    let dispatch_str = match base_kind {
-        "mousebind" | "axisbind" | "switchbind" => {
+    let parse_action =
+        |dispatch_str: &str, errors: &mut ConfigErrorStore| -> Option<DispatchAction> {
+            let (func_name, raw_args) = match dispatch_str.split_once(',') {
+                Some((f, r)) => (f.trim(), Some(r)),
+                None => (dispatch_str.trim(), None),
+            };
+            match DispatchAction::parse_bind_parts(func_name, raw_args) {
+                Ok(action) => Some(action),
+                Err(msg) => {
+                    errors.record_error(
+                        Some(&file_str),
+                        line,
+                        Some(raw_line),
+                        format!("invalid dispatch '{func_name}' in {base_kind}: {msg}"),
+                    );
+                    None
+                }
+            }
+        };
+
+    let is_common_mode = mode == "common";
+    let is_default_mode = mode == "default";
+
+    match base_kind {
+        "mousebind" => {
             let Some((trigger, d)) = rest_after_mod.split_once(',') else {
                 errors.record_error(
                     Some(&file_str),
                     line,
                     Some(raw_line),
-                    format!("malformed {base_kind} specification '{raw_value}'"),
+                    format!("malformed mousebind specification '{raw_value}'"),
                 );
-                return false;
+                return None;
             };
-            if trigger.trim().is_empty() {
+            let button = match MouseButton::parse(trigger) {
+                Ok(btn) => btn,
+                Err(msg) => {
+                    errors.record_error(Some(&file_str), line, Some(raw_line), msg);
+                    return None;
+                }
+            };
+            let action = parse_action(d.trim(), errors)?;
+            Some(ParsedNonKeyBinding::Mouse(MouseBinding {
+                mode: mode.to_owned(),
+                is_common_mode,
+                is_default_mode,
+                mods,
+                button,
+                action,
+                file: Some(file.to_path_buf()),
+                line,
+            }))
+        }
+        "axisbind" => {
+            let Some((trigger, d)) = rest_after_mod.split_once(',') else {
                 errors.record_error(
                     Some(&file_str),
                     line,
                     Some(raw_line),
-                    format!("missing trigger in {base_kind}"),
+                    format!("malformed axisbind specification '{raw_value}'"),
                 );
-                return false;
-            }
-            d.trim()
+                return None;
+            };
+            let direction = match AxisDirection::parse(trigger) {
+                Ok(dir) => dir,
+                Err(msg) => {
+                    errors.record_error(Some(&file_str), line, Some(raw_line), msg);
+                    return None;
+                }
+            };
+            let action = parse_action(d.trim(), errors)?;
+            Some(ParsedNonKeyBinding::Axis(AxisBinding {
+                mode: mode.to_owned(),
+                is_common_mode,
+                is_default_mode,
+                mods,
+                direction,
+                action,
+                file: Some(file.to_path_buf()),
+                line,
+            }))
+        }
+        "switchbind" => {
+            let Some((trigger, d)) = rest_after_mod.split_once(',') else {
+                errors.record_error(
+                    Some(&file_str),
+                    line,
+                    Some(raw_line),
+                    format!("malformed switchbind specification '{raw_value}'"),
+                );
+                return None;
+            };
+            let event = match SwitchEventKind::parse(trigger) {
+                Ok(ev) => ev,
+                Err(msg) => {
+                    errors.record_error(Some(&file_str), line, Some(raw_line), msg);
+                    return None;
+                }
+            };
+            let action = parse_action(d.trim(), errors)?;
+            Some(ParsedNonKeyBinding::Switch(SwitchBinding {
+                mode: mode.to_owned(),
+                is_common_mode,
+                is_default_mode,
+                event,
+                action,
+                file: Some(file.to_path_buf()),
+                line,
+            }))
         }
         "gesturebind" => {
             let mut parts = rest_after_mod.splitn(3, ',');
-            let Some(dir) = parts.next() else {
+            let (Some(dir_raw), Some(fingers_raw), Some(d)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
                 errors.record_error(
                     Some(&file_str),
                     line,
                     Some(raw_line),
                     format!("malformed gesturebind specification '{raw_value}'"),
                 );
-                return false;
+                return None;
             };
-            let Some(fingers) = parts.next() else {
-                errors.record_error(
-                    Some(&file_str),
-                    line,
-                    Some(raw_line),
-                    format!("malformed gesturebind specification '{raw_value}'"),
-                );
-                return false;
+            let direction = match GestureDirection::parse(dir_raw) {
+                Ok(dir) => dir,
+                Err(msg) => {
+                    errors.record_error(Some(&file_str), line, Some(raw_line), msg);
+                    return None;
+                }
             };
-            let Some(d) = parts.next() else {
-                errors.record_error(
-                    Some(&file_str),
-                    line,
-                    Some(raw_line),
-                    format!("malformed gesturebind specification '{raw_value}'"),
-                );
-                return false;
+            let fingers = match fingers_raw.trim().parse::<u32>() {
+                Ok(n) if (2..=10).contains(&n) => n,
+                _ => {
+                    errors.record_error(
+                        Some(&file_str),
+                        line,
+                        Some(raw_line),
+                        format!("invalid gesture finger count in '{raw_value}'"),
+                    );
+                    return None;
+                }
             };
-            if dir.trim().is_empty() || fingers.trim().parse::<u32>().is_err() {
-                errors.record_error(
-                    Some(&file_str),
-                    line,
-                    Some(raw_line),
-                    format!("invalid gesture direction or finger count in '{raw_value}'"),
-                );
-                return false;
-            }
-            d.trim()
+            let action = parse_action(d.trim(), errors)?;
+            Some(ParsedNonKeyBinding::Gesture(GestureBinding {
+                mode: mode.to_owned(),
+                is_common_mode,
+                is_default_mode,
+                mods,
+                direction,
+                fingers,
+                action,
+                file: Some(file.to_path_buf()),
+                line,
+            }))
         }
-        _ => return false,
-    };
-
-    let (func_name, raw_args) = match dispatch_str.split_once(',') {
-        Some((f, r)) => (f.trim(), Some(r)),
-        None => (dispatch_str.trim(), None),
-    };
-    if let Err(msg) = DispatchAction::parse_bind_parts(func_name, raw_args) {
-        errors.record_error(
-            Some(&file_str),
-            line,
-            Some(raw_line),
-            format!("invalid dispatch '{func_name}' in {base_kind}: {msg}"),
-        );
-        return false;
+        _ => None,
     }
-    true
 }
 
 /// Resolves binding keycodes against the configured XKB keymap and flags conflicts (`load.c:423-427`).

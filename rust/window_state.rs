@@ -172,11 +172,25 @@ pub(crate) struct WindowDrag {
     pub(crate) geometry: Rectangle<i32, Logical>,
 }
 
+pub(crate) fn nearest_resize_edge(
+    point: Point<f64, Logical>,
+    geometry: Rectangle<i32, Logical>,
+) -> ResizeEdge {
+    let center_x = f64::from(geometry.loc.x) + f64::from(geometry.size.w) / 2.0;
+    let center_y = f64::from(geometry.loc.y) + f64::from(geometry.size.h) / 2.0;
+    match (point.x < center_x, point.y < center_y) {
+        (true, true) => ResizeEdge::TopLeft,
+        (false, true) => ResizeEdge::TopRight,
+        (true, false) => ResizeEdge::BottomLeft,
+        (false, false) => ResizeEdge::BottomRight,
+    }
+}
+
 impl WindowDrag {
     pub(crate) fn at(
         self,
         point: Point<f64, Logical>,
-        surface: &ToplevelSurface,
+        surface: Option<&ToplevelSurface>,
     ) -> Rectangle<i32, Logical> {
         let delta = (point - self.pointer).to_i32_round();
         let mut geometry = self.geometry;
@@ -215,7 +229,10 @@ impl WindowDrag {
         } else {
             geometry.size.h
         };
-        let size = requested_size(surface, (width, height).into());
+        let size = match surface {
+            Some(surface) => requested_size(surface, (width, height).into()),
+            None => (width.max(1), height.max(1)).into(),
+        };
         if left {
             geometry.loc.x = geometry
                 .loc

@@ -371,7 +371,9 @@ fn live_config_shrinks_views_and_reapplies_monitor_rules() {
     assert_eq!(desktop.layout_for("DP-1", 3), Layout::Monocle);
     assert_eq!(desktop.output_states.master_settings_for("DP-1", 3).0, 3);
     assert_eq!(desktop.layout_for("DP-1", 30), Layout::Tile);
-    assert!(desktop.set_option("focus_on_activate", "0").is_err());
+    assert!(desktop.set_option("focus_on_activate", "0").is_ok());
+    assert!(!desktop.config.layout.focus_on_activate);
+    assert!(desktop.set_option("blur_radius", "5").is_err());
 }
 
 fn tap_key(desktop: &mut Desktop, code: Keycode, time: &mut u32) {
@@ -901,4 +903,78 @@ window_rule=title:broken,is_floating:1
 
     drop(cmd_tx);
     server.join().unwrap();
+}
+
+#[test]
+fn non_key_bindings_render_border_and_layout_switching_work_at_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("bindings.conf");
+    fs::write(
+        &cfg_path,
+        "\
+xkb_rules_layout=us,de
+tag_rule=id:2,no_render_border:1
+axis_bind_apply_timeout=100
+axisbind=NONE,DOWN,view,2,0
+axisbind=NONE,UP,view,1,0
+gesturebind=none,right,3,view,3,0
+switchbind=fold,toggle_render_border
+",
+    )
+    .unwrap();
+    let cfg = MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+    assert!(
+        !cfg.errors.has_errors(),
+        "{}",
+        cfg.errors.format_detailed_report()
+    );
+
+    let mut display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
+    let output = synthetic_output("DP-1", 0);
+    desktop.space.map_output(&output, (0, 0));
+    desktop.apply_tag_rules_for_output(&output);
+
+    // Tag 1 renders borders by default; tag 2 disabled via tag_rule.no_render_border.
+    assert!(desktop.render_borders_for("DP-1", 0));
+    assert!(!desktop.render_borders_for("DP-1", 1));
+
+    // Switch binding toggles render borders on active tag 1.
+    assert!(desktop.trigger_switch_binding(crate::config::binding::SwitchEventKind::Fold));
+    assert!(!desktop.render_borders_for("DP-1", 0));
+    desktop.toggle_render_border();
+    assert!(desktop.render_borders_for("DP-1", 0));
+
+    // Axis binding switches to tag 2 and debounces rapid repeated ticks within timeout.
+    assert!(desktop.trigger_axis_binding(crate::config::binding::AxisDirection::Down, 1_000));
+    assert_eq!(desktop.view_for("DP-1"), TagSet::single(1));
+    assert!(desktop.trigger_axis_binding(crate::config::binding::AxisDirection::Up, 1_050));
+    assert_eq!(
+        desktop.view_for("DP-1"),
+        TagSet::single(1),
+        "axis bind inside debounce window must be suppressed"
+    );
+    assert!(desktop.trigger_axis_binding(crate::config::binding::AxisDirection::Up, 1_150));
+    assert_eq!(desktop.view_for("DP-1"), TagSet::single(0));
+
+    // Gesture binding switches to tag 3.
+    assert!(desktop.trigger_gesture_binding(3, crate::config::binding::GestureDirection::Right));
+    assert_eq!(desktop.view_for("DP-1"), TagSet::single(2));
+
+    // Keyboard layout switching cycles between configured layouts.
+    assert_eq!(desktop.keyboard_layout_abbr(), "us");
+    desktop.switch_keyboard_layout();
+    assert_eq!(desktop.keyboard_layout_abbr(), "de");
+    desktop.switch_keyboard_layout();
+    assert_eq!(desktop.keyboard_layout_abbr(), "us");
+
+    // Visual and input options update cleanly via runtime set_option.
+    desktop.set_option("border_px", "7").unwrap();
+    desktop.set_option("shadows", "1").unwrap();
+    desktop.set_option("tap_to_click", "0").unwrap();
+    assert_eq!(desktop.config.visual.border_px, 7);
+    assert!(desktop.config.visual.shadows);
+    assert!(!desktop.config.input.tap_to_click);
+
+    let _ = display.flush_clients();
 }

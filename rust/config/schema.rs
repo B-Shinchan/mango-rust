@@ -8,7 +8,8 @@ use crate::{
     common::types::MAX_TAGS,
     common::util::{parse_bool_int, parse_color},
     config::{
-        LayoutConfig, TagRuleConfig,
+        AccelProfileConfig, InputConfig, LayoutConfig, TagRuleConfig, TapButtonMapConfig,
+        VisualConfig,
         binding::KeyboardConfig,
         error_store::ConfigErrorStore,
         preset::{AnimationEasing, LayoutDescriptor},
@@ -18,6 +19,8 @@ use crate::{
 
 pub(crate) struct AppliedTargets<'a> {
     pub(crate) layout: &'a mut LayoutConfig,
+    pub(crate) visual: &'a mut VisualConfig,
+    pub(crate) input: &'a mut InputConfig,
     pub(crate) keyboard: &'a mut KeyboardConfig,
 }
 
@@ -369,7 +372,7 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("auto_reload_config", DEFER_EXEC, GlobalValueKind::BoolInt),
     opt!(
         "no_border_when_single",
-        DEFER_RENDER,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
@@ -377,7 +380,11 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         DEFER_RENDER,
         GlobalValueKind::BoolInt
     ),
-    opt!("monocle_no_border", DEFER_RENDER, GlobalValueKind::BoolInt),
+    opt!(
+        "monocle_no_border",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!("monocle_no_radius", DEFER_RENDER, GlobalValueKind::BoolInt),
     opt!("snap_distance", DEFER_WM),
     opt!("enable_floating_snap", DEFER_WM, GlobalValueKind::BoolInt),
@@ -392,8 +399,16 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         GlobalValueKind::BoolInt
     ),
     opt!("jump_labels", DEFER_OVERVIEW),
-    opt!("focus_on_activate", DEFER_WM, GlobalValueKind::BoolInt),
-    opt!("sloppy_focus", DEFER_WM, GlobalValueKind::BoolInt),
+    opt!(
+        "focus_on_activate",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "sloppy_focus",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!("warp_cursor", DEFER_WM, GlobalValueKind::BoolInt),
     opt!("drag_corner", DEFER_WM),
     opt!("drag_warp_cursor", DEFER_WM, GlobalValueKind::BoolInt),
@@ -466,20 +481,24 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("blur_params_brightness", DEFER_RENDER),
     opt!("blur_params_contrast", DEFER_RENDER),
     opt!("blur_params_saturation", DEFER_RENDER),
-    opt!("shadows", DEFER_RENDER, GlobalValueKind::BoolInt),
+    opt!("shadows", OptionHandling::Applied, GlobalValueKind::BoolInt),
     opt!(
         "shadow_only_floating",
-        DEFER_RENDER,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("layer_shadows", DEFER_RENDER, GlobalValueKind::BoolInt),
-    opt!("shadows_size", DEFER_RENDER),
-    opt!("shadows_blur", DEFER_RENDER),
-    opt!("shadows_position_x", DEFER_RENDER),
-    opt!("shadows_position_y", DEFER_RENDER),
-    opt!("focused_opacity", DEFER_RENDER),
-    opt!("unfocused_opacity", DEFER_RENDER),
-    opt!("border_px", DEFER_RENDER, GlobalValueKind::BorderPx),
+    opt!("shadows_size", OptionHandling::Applied),
+    opt!("shadows_blur", OptionHandling::Applied),
+    opt!("shadows_position_x", OptionHandling::Applied),
+    opt!("shadows_position_y", OptionHandling::Applied),
+    opt!("focused_opacity", OptionHandling::Applied),
+    opt!("unfocused_opacity", OptionHandling::Applied),
+    opt!(
+        "border_px",
+        OptionHandling::Applied,
+        GlobalValueKind::BorderPx
+    ),
     opt!("group_bar_height", DEFER_RENDER),
     opt!("tab_bar_height", DEFER_RENDER),
     opt!("title_message_bar_height", DEFER_RENDER),
@@ -501,24 +520,76 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         DEFER_RENDER,
         GlobalValueKind::Color
     ),
-    opt!("root_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("shadows_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("dim_enable", DEFER_RENDER, GlobalValueKind::BoolInt),
-    opt!("dim_focused_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("dim_unfocused_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("border_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("drop_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("split_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("focus_color", DEFER_RENDER, GlobalValueKind::Color),
     opt!(
-        "maximized_screen_color",
-        DEFER_RENDER,
+        "root_color",
+        OptionHandling::Applied,
         GlobalValueKind::Color
     ),
-    opt!("urgent_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("scratchpad_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("global_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("overlay_color", DEFER_RENDER, GlobalValueKind::Color),
+    opt!(
+        "shadows_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "dim_enable",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "dim_focused_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "dim_unfocused_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "border_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "drop_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "split_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "focus_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "maximized_screen_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "urgent_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "scratchpad_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "global_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "overlay_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
     opt!("group_bar_decorate_font_desc", DEFER_RENDER),
     opt!(
         "group_bar_decorate_fg_color",
@@ -645,7 +716,7 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("xkb_rules_layout", OptionHandling::Applied),
     opt!("xkb_rules_variant", OptionHandling::Applied),
     opt!("xkb_rules_options", OptionHandling::Applied),
-    opt!("swipe_min_threshold", DEFER_INPUT),
+    opt!("swipe_min_threshold", OptionHandling::Applied),
     opt!("gesture_live", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!("gesture_swipe_distance", DEFER_INPUT),
     opt!("gesture_swipe_cancel_ratio", DEFER_INPUT),
@@ -656,50 +727,70 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         DEFER_INPUT,
         GlobalValueKind::BoolInt
     ),
-    opt!("axis_bind_apply_timeout", DEFER_INPUT),
+    opt!("axis_bind_apply_timeout", OptionHandling::Applied),
     opt!("numlock_on", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!(
         "idle_inhibit_ignore_visible",
-        DEFER_WM,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "idle_inhibit_when_fullscreen",
-        DEFER_WM,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("repeat_rate", OptionHandling::Applied),
     opt!("repeat_delay", OptionHandling::Applied),
-    opt!("disable_trackpad", DEFER_INPUT, GlobalValueKind::BoolInt),
+    opt!(
+        "disable_trackpad",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!("touch_enable", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!(
         "touch_enable_mouse_emulation",
         DEFER_INPUT,
         GlobalValueKind::BoolInt
     ),
-    opt!("tap_to_click", DEFER_INPUT, GlobalValueKind::BoolInt),
-    opt!("tap_and_drag", DEFER_INPUT, GlobalValueKind::BoolInt),
-    opt!("drag_lock", DEFER_INPUT, GlobalValueKind::BoolInt),
+    opt!(
+        "tap_to_click",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "tap_and_drag",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "drag_lock",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!(
         "mouse_natural_scrolling",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "trackpad_natural_scrolling",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("cursor_size", DEFER_INPUT),
     opt!("cursor_theme", DEFER_INPUT),
-    opt!("mouse_accel_profile", DEFER_INPUT),
-    opt!("mouse_accel_speed", DEFER_INPUT),
-    opt!("trackpad_accel_profile", DEFER_INPUT),
-    opt!("trackpad_accel_speed", DEFER_INPUT),
-    opt!("mouse_left_handed", DEFER_INPUT, GlobalValueKind::BoolInt),
+    opt!("mouse_accel_profile", OptionHandling::Applied),
+    opt!("mouse_accel_speed", OptionHandling::Applied),
+    opt!("trackpad_accel_profile", OptionHandling::Applied),
+    opt!("trackpad_accel_speed", OptionHandling::Applied),
+    opt!(
+        "mouse_left_handed",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!(
         "mouse_middle_button_emulation",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("mouse_scroll_method", DEFER_INPUT),
@@ -708,17 +799,17 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("mouse_send_events_mode", DEFER_INPUT),
     opt!(
         "trackpad_left_handed",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "trackpad_middle_button_emulation",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "trackpad_disable_while_typing",
-        DEFER_INPUT,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("trackpad_scroll_method", DEFER_INPUT),
@@ -726,9 +817,9 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("trackpad_click_method", DEFER_INPUT),
     opt!("trackpad_send_events_mode", DEFER_INPUT),
     opt!("send_events_mode", DEFER_INPUT),
-    opt!("button_map", DEFER_INPUT),
-    opt!("axis_scroll_factor", DEFER_INPUT),
-    opt!("trackpad_scroll_factor", DEFER_INPUT),
+    opt!("button_map", OptionHandling::Applied),
+    opt!("axis_scroll_factor", OptionHandling::Applied),
+    opt!("trackpad_scroll_factor", OptionHandling::Applied),
     // Conf directive / environment / exec keys
     opt!("key_mode", OptionHandling::LoaderDirective),
     opt!("env", OptionHandling::LoaderDirective),
@@ -792,6 +883,22 @@ pub(crate) fn parse_and_apply_global(
                 line,
                 raw_line,
                 errors,
+            ) && !apply_visual_option(
+                targets.visual,
+                spec.name,
+                value,
+                file,
+                line,
+                raw_line,
+                errors,
+            ) && !apply_input_option(
+                targets.input,
+                spec.name,
+                value,
+                file,
+                line,
+                raw_line,
+                errors,
             ) {
                 apply_layout_option(
                     targets.layout,
@@ -848,6 +955,238 @@ fn apply_keyboard_option(
                 parse_ranged_i32(key, trimmed, 1, 20000, file, line, raw_line, errors)
             {
                 keyboard.repeat_delay = delay;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_visual_option(
+    visual: &mut VisualConfig,
+    key: &str,
+    value: &str,
+    file: &str,
+    line: usize,
+    raw_line: &str,
+    errors: &mut ConfigErrorStore,
+) -> bool {
+    let trimmed = value.trim();
+    let mut parse_col = |target: &mut crate::common::types::ColorRgba| {
+        if let Some(color) = parse_color(trimmed) {
+            *target = color;
+        } else {
+            errors.record_error(
+                Some(file),
+                line,
+                Some(raw_line),
+                format!("invalid color value '{trimmed}' for key '{key}'"),
+            );
+        }
+    };
+    match key {
+        "border_px" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 200, file, line, raw_line, errors) {
+                visual.border_px = v;
+            }
+        }
+        "no_border_when_single" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                visual.no_border_when_single = v;
+            }
+        }
+        "monocle_no_border" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                visual.monocle_no_border = v;
+            }
+        }
+        "root_color" => parse_col(&mut visual.root_color),
+        "border_color" => parse_col(&mut visual.border_color),
+        "focus_color" => parse_col(&mut visual.focus_color),
+        "maximized_screen_color" => parse_col(&mut visual.maximized_screen_color),
+        "urgent_color" => parse_col(&mut visual.urgent_color),
+        "scratchpad_color" => parse_col(&mut visual.scratchpad_color),
+        "global_color" => parse_col(&mut visual.global_color),
+        "overlay_color" => parse_col(&mut visual.overlay_color),
+        "drop_color" => parse_col(&mut visual.drop_color),
+        "split_color" => parse_col(&mut visual.split_color),
+        "shadows_color" => parse_col(&mut visual.shadows_color),
+        "dim_focused_color" => parse_col(&mut visual.dim_focused_color),
+        "dim_unfocused_color" => parse_col(&mut visual.dim_unfocused_color),
+        "focused_opacity" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, 0.0, 1.0, file, line, raw_line, errors)
+            {
+                visual.focused_opacity = v;
+            }
+        }
+        "unfocused_opacity" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, 0.0, 1.0, file, line, raw_line, errors)
+            {
+                visual.unfocused_opacity = v;
+            }
+        }
+        "shadows" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                visual.shadows = v;
+            }
+        }
+        "shadow_only_floating" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                visual.shadow_only_floating = v;
+            }
+        }
+        "shadows_size" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 200, file, line, raw_line, errors) {
+                visual.shadows_size = v;
+            }
+        }
+        "shadows_blur" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 200, file, line, raw_line, errors) {
+                visual.shadows_blur = v;
+            }
+        }
+        "shadows_position_x" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, -200, 200, file, line, raw_line, errors)
+            {
+                visual.shadows_position_x = v;
+            }
+        }
+        "shadows_position_y" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, -200, 200, file, line, raw_line, errors)
+            {
+                visual.shadows_position_y = v;
+            }
+        }
+        "dim_enable" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                visual.dim_enable = v;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_input_option(
+    input: &mut InputConfig,
+    key: &str,
+    value: &str,
+    file: &str,
+    line: usize,
+    raw_line: &str,
+    errors: &mut ConfigErrorStore,
+) -> bool {
+    let trimmed = value.trim();
+    match key {
+        "disable_trackpad" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.disable_trackpad = v;
+            }
+        }
+        "tap_to_click" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.tap_to_click = v;
+            }
+        }
+        "tap_and_drag" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.tap_and_drag = v;
+            }
+        }
+        "drag_lock" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.drag_lock = v;
+            }
+        }
+        "trackpad_natural_scrolling" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.trackpad_natural_scrolling = v;
+            }
+        }
+        "trackpad_disable_while_typing" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.trackpad_disable_while_typing = v;
+            }
+        }
+        "trackpad_left_handed" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.trackpad_left_handed = v;
+            }
+        }
+        "trackpad_middle_button_emulation" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.trackpad_middle_button_emulation = v;
+            }
+        }
+        "mouse_natural_scrolling" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.mouse_natural_scrolling = v;
+            }
+        }
+        "mouse_left_handed" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.mouse_left_handed = v;
+            }
+        }
+        "mouse_middle_button_emulation" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                input.mouse_middle_button_emulation = v;
+            }
+        }
+        "mouse_accel_profile" | "trackpad_accel_profile" => {
+            let parsed = match trimmed.to_ascii_lowercase().as_str() {
+                "0" | "none" | "default" => Ok(None),
+                "1" | "flat" => Ok(Some(AccelProfileConfig::Flat)),
+                "2" | "adaptive" => Ok(Some(AccelProfileConfig::Adaptive)),
+                _ => Err(()),
+            };
+            match parsed {
+                Ok(profile) => {
+                    if key == "mouse_accel_profile" {
+                        input.mouse_accel_profile = profile;
+                    } else {
+                        input.trackpad_accel_profile = profile;
+                    }
+                }
+                Err(()) => errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("{key} must be 0/default, 1/flat, or 2/adaptive (got '{trimmed}')"),
+                ),
+            }
+        }
+        "mouse_accel_speed" | "trackpad_accel_speed" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, -1.0, 1.0, file, line, raw_line, errors)
+            {
+                if key == "mouse_accel_speed" {
+                    input.mouse_accel_speed = f64::from(v);
+                } else {
+                    input.trackpad_accel_speed = f64::from(v);
+                }
+            }
+        }
+        "button_map" => match trimmed.to_ascii_lowercase().as_str() {
+            "0" | "lrm" => input.button_map = TapButtonMapConfig::LeftRightMiddle,
+            "1" | "lmr" => input.button_map = TapButtonMapConfig::LeftMiddleRight,
+            _ => errors.record_error(
+                Some(file),
+                line,
+                Some(raw_line),
+                format!("button_map must be 0/lrm or 1/lmr (got '{trimmed}')"),
+            ),
+        },
+        "axis_scroll_factor" | "trackpad_scroll_factor" => {
+            if let Some(v) =
+                parse_ranged_f32(key, trimmed, 0.05, 20.0, file, line, raw_line, errors)
+            {
+                if key == "axis_scroll_factor" {
+                    input.axis_scroll_factor = f64::from(v);
+                } else {
+                    input.trackpad_scroll_factor = f64::from(v);
+                }
             }
         }
         _ => return false,
@@ -1115,6 +1454,39 @@ fn apply_layout_option(
             }
             if valid {
                 layout.circle_layout = list;
+            }
+        }
+        "sloppy_focus" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.sloppy_focus = v;
+            }
+        }
+        "focus_on_activate" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.focus_on_activate = v;
+            }
+        }
+        "axis_bind_apply_timeout" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 10_000, file, line, raw_line, errors)
+            {
+                layout.axis_bind_apply_timeout = v as u32;
+            }
+        }
+        "swipe_min_threshold" => {
+            if let Some(v) =
+                parse_ranged_f32(key, trimmed, 0.0, 1000.0, file, line, raw_line, errors)
+            {
+                layout.swipe_min_threshold = f64::from(v);
+            }
+        }
+        "idle_inhibit_ignore_visible" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.idle_inhibit_ignore_visible = v;
+            }
+        }
+        "idle_inhibit_when_fullscreen" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.idle_inhibit_when_fullscreen = v;
             }
         }
         _ => {}
@@ -1393,11 +1765,6 @@ pub(crate) fn parse_tag_rule_pairs(
                     errors,
                 ) {
                     rule.no_render_border = Some(b);
-                    deferred_notes.push(DeferredNote {
-                        key: "tag_rule.no_render_border",
-                        line,
-                        reason: "border rendering is not implemented yet",
-                    });
                 } else {
                     has_error = true;
                 }

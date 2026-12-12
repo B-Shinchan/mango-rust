@@ -916,6 +916,11 @@ offset_x = 20
     assert_eq!(r2.is_floating, Some(false));
     assert!(r2.matches(None, Some("Welcome to Mango")));
 
+    assert_eq!(r0.width, Some(800.0));
+    assert_eq!(r0.height, Some(600.0));
+    assert_eq!(r1.no_border, Some(true));
+    assert_eq!(conf.window_rules[3].offset_x, Some(20));
+
     let unapplied_keys: Vec<&str> = conf
         .unapplied_options
         .iter()
@@ -927,17 +932,24 @@ offset_x = 20
         .map(|u| u.key.as_str())
         .collect();
     assert_eq!(unapplied_keys, toml_unapplied_keys);
+    for applied_key in [
+        "window_rule.width",
+        "window_rule.height",
+        "window_rule.offset_x",
+        "window_rule.no_border",
+    ] {
+        assert!(
+            !unapplied_keys.contains(&applied_key),
+            "applied field '{applied_key}' should not be in {unapplied_keys:?}"
+        );
+    }
     for expected_key in [
         "window_rule.animation_type_open",
         "window_rule.global_key_binding",
-        "window_rule.height",
         "window_rule.is_named_scratchpad",
         "window_rule.monitor",
-        "window_rule.no_border",
-        "window_rule.offset_x",
         "window_rule.scroller_proportion",
         "window_rule.tags(0)",
-        "window_rule.width",
     ] {
         assert!(
             unapplied_keys.contains(&expected_key),
@@ -997,4 +1009,142 @@ unknown_toml_rule_key = 1
     assert!(treport.contains("window_rule.title"));
     assert!(treport.contains("unknown window rule option 'unknown_toml_rule_key'"));
     assert!(treport.contains("window_rule_once"));
+}
+
+#[test]
+fn visual_input_and_non_key_bindings_match_in_conf_and_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf_path = dir.path().join("full.conf");
+    let toml_path = dir.path().join("full.toml");
+
+    fs::write(
+        &conf_path,
+        "\
+border_px=6
+root_color=0x112233ff
+focus_color=0xabcdefcc
+focused_opacity=0.95
+unfocused_opacity=0.80
+shadows=1
+shadow_only_floating=0
+shadows_size=12
+shadows_blur=20
+shadows_position_x=3
+shadows_position_y=5
+dim_enable=1
+dim_unfocused_color=0x00000044
+no_border_when_single=1
+monocle_no_border=1
+sloppy_focus=0
+axis_bind_apply_timeout=250
+swipe_min_threshold=3.5
+tap_to_click=0
+trackpad_natural_scrolling=1
+mouse_accel_profile=flat
+mouse_accel_speed=-0.4
+button_map=lmr
+axis_scroll_factor=1.5
+trackpad_scroll_factor=0.75
+mousebind=SUPER,btn_left,moveresize,curmove
+mousebind=SUPER,btn_right,moveresize,curresize
+axisbind=SUPER,UP,viewtoleft_have_client
+gesturebind=none,left,3,focusdir,left
+switchbind=fold,toggle_render_border
+",
+    )
+    .unwrap();
+
+    fs::write(
+        &toml_path,
+        "\
+[global]
+border_px = 6
+root_color = \"0x112233ff\"
+focus_color = \"0xabcdefcc\"
+focused_opacity = 0.95
+unfocused_opacity = 0.80
+shadows = 1
+shadow_only_floating = 0
+shadows_size = 12
+shadows_blur = 20
+shadows_position_x = 3
+shadows_position_y = 5
+dim_enable = 1
+dim_unfocused_color = \"0x00000044\"
+no_border_when_single = 1
+monocle_no_border = 1
+sloppy_focus = 0
+axis_bind_apply_timeout = 250
+swipe_min_threshold = 3.5
+tap_to_click = 0
+trackpad_natural_scrolling = 1
+mouse_accel_profile = \"flat\"
+mouse_accel_speed = -0.4
+button_map = \"lmr\"
+axis_scroll_factor = 1.5
+trackpad_scroll_factor = 0.75
+
+[mousebind.default]
+\"SUPER+btn_left\" = \"moveresize,curmove\"
+\"SUPER+btn_right\" = \"moveresize,curresize\"
+
+[axisbind.default]
+\"SUPER+UP\" = \"viewtoleft_have_client\"
+
+[gesturebind.default]
+\"none+left+3\" = \"focusdir,left\"
+
+[switchbind.default]
+\"fold\" = \"toggle_render_border\"
+",
+    )
+    .unwrap();
+
+    let conf = MangoConfig::load_for_check(Some(&conf_path)).unwrap();
+    let toml_cfg = MangoConfig::load_for_check(Some(&toml_path)).unwrap();
+    assert!(
+        !conf.errors.has_errors(),
+        "{}",
+        conf.errors.format_detailed_report()
+    );
+    assert!(
+        !toml_cfg.errors.has_errors(),
+        "{}",
+        toml_cfg.errors.format_detailed_report()
+    );
+    assert_eq!(conf.visual, toml_cfg.visual);
+    assert_eq!(conf.input, toml_cfg.input);
+    assert_eq!(conf.visual.border_px, 6);
+    assert!(conf.visual.shadows);
+    assert!(!conf.visual.shadow_only_floating);
+    assert!(conf.visual.dim_enable);
+    assert!(conf.visual.no_border_when_single);
+    assert!(conf.visual.monocle_no_border);
+    assert!(!conf.layout.sloppy_focus);
+    assert_eq!(conf.layout.axis_bind_apply_timeout, 250);
+    assert!((conf.layout.swipe_min_threshold - 3.5).abs() < 1e-6);
+    assert!(!conf.input.tap_to_click);
+    assert!(conf.input.trackpad_natural_scrolling);
+    assert_eq!(
+        conf.input.mouse_accel_profile,
+        Some(crate::config::AccelProfileConfig::Flat)
+    );
+    assert!((conf.input.mouse_accel_speed - (-0.4)).abs() < 1e-5);
+    assert_eq!(
+        conf.input.button_map,
+        crate::config::TapButtonMapConfig::LeftMiddleRight
+    );
+    assert_eq!(conf.mouse_bindings.len(), 2);
+    assert_eq!(toml_cfg.mouse_bindings.len(), 2);
+    assert_eq!(conf.axis_bindings.len(), 1);
+    assert_eq!(toml_cfg.axis_bindings.len(), 1);
+    assert_eq!(conf.gesture_bindings.len(), 1);
+    assert_eq!(toml_cfg.gesture_bindings.len(), 1);
+    assert_eq!(conf.switch_bindings.len(), 1);
+    assert_eq!(toml_cfg.switch_bindings.len(), 1);
+    assert!(
+        conf.unapplied_options.is_empty(),
+        "unexpected unapplied options: {:?}",
+        conf.unapplied_options
+    );
 }

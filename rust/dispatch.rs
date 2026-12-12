@@ -20,6 +20,13 @@ use crate::{
     window_state::{AxisChange, Presentation},
 };
 
+/// Interactive pointer drag mode for `moveresize` (`curmove` / `curresize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveResizeMode {
+    CurMove,
+    CurResize,
+}
+
 /// Dispatch actions shared between configured keybindings (`binding_parse.c`) and IPC (`ipc.c`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DispatchAction {
@@ -44,6 +51,7 @@ pub(crate) enum DispatchAction {
     FocusStack(bool),
     ResizeWin(AxisChange, AxisChange),
     MoveWin(AxisChange, AxisChange),
+    MoveResize(MoveResizeMode),
     ToggleFloating,
     ToggleAllFloating,
     Minimize,
@@ -62,6 +70,8 @@ pub(crate) enum DispatchAction {
     Close,
     SmartClose,
     TogglePresentation(Presentation),
+    ToggleRenderBorder,
+    SwitchKeyboardLayout,
     AdjustGaps(i32, i32, i32, i32),
     ToggleGaps,
     ResetGaps,
@@ -94,14 +104,11 @@ const PENDING_UPSTREAM_ACTIONS: &[&str] = &[
     "togglejump",
     "switcher",
     "toggle_trackpad_enable",
-    "switch_keyboard_layout",
     "togglefakefullscreen",
     "toggleoverlay",
-    "toggle_render_border",
     "togglegroupbar",
     "create_virtual_output",
     "destroy_all_virtual_output",
-    "moveresize",
     "smartmovewin",
     "smartresizewin",
     "toggle_named_scratchpad",
@@ -399,6 +406,21 @@ impl DispatchAction {
             }
             ["movewin", x, y] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::parse(y)?),
             ["movewin", x] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::Relative(0)),
+            ["moveresize", mode] => match mode.to_ascii_lowercase().as_str() {
+                "curmove" | "move" => Self::MoveResize(MoveResizeMode::CurMove),
+                "curresize" | "resize" => Self::MoveResize(MoveResizeMode::CurResize),
+                _ => return Err("invalid moveresize mode"),
+            },
+            ["toggle_render_border"] => Self::ToggleRenderBorder,
+            ["toggle_render_border", flag] => {
+                check_optional_int(Some(flag))?;
+                Self::ToggleRenderBorder
+            }
+            ["switch_keyboard_layout"] => Self::SwitchKeyboardLayout,
+            ["switch_keyboard_layout", flag] => {
+                check_optional_int(Some(flag))?;
+                Self::SwitchKeyboardLayout
+            }
             ["togglefloating"] => Self::ToggleFloating,
             ["togglefloating", flag] => {
                 check_optional_int(Some(flag))?;
@@ -683,9 +705,15 @@ pub(crate) fn spawn_configured_command(
     label: &str,
 ) -> io::Result<()> {
     let mut has_explicit_display = false;
+    let mut has_explicit_session_type = false;
+    let mut has_explicit_current_desktop = false;
     for (k, v) in extra_env {
         if k == "DISPLAY" {
             has_explicit_display = true;
+        } else if k == "XDG_SESSION_TYPE" {
+            has_explicit_session_type = true;
+        } else if k == "XDG_CURRENT_DESKTOP" {
+            has_explicit_current_desktop = true;
         }
         cmd.env(k, v);
     }
@@ -699,6 +727,12 @@ pub(crate) fn spawn_configured_command(
     cmd.env_remove("WAYLAND_SOCKET");
     if let Some(sock) = wayland_display {
         cmd.env("WAYLAND_DISPLAY", sock);
+        if !has_explicit_session_type {
+            cmd.env("XDG_SESSION_TYPE", "wayland");
+        }
+        if !has_explicit_current_desktop && env::var_os("XDG_CURRENT_DESKTOP").is_none() {
+            cmd.env("XDG_CURRENT_DESKTOP", "mango");
+        }
     }
     if let Some(ipc) = ipc_path {
         cmd.env("MANGO_INSTANCE_SIGNATURE", ipc);

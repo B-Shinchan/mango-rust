@@ -40,7 +40,6 @@ use smithay::{
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
-    desktop::space::{SpaceRenderElements, space_render_elements},
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -51,7 +50,7 @@ use smithay::{
             timer::{TimeoutAction, Timer},
         },
         drm::control::{Device as ControlDevice, Mode as DrmMode, ModeTypeFlags, connector, crtc},
-        input::Libinput,
+        input::{AccelProfile, Device as LibinputDevice, Libinput, SendEventsMode, TapButtonMap},
         rustix::fs::OFlags,
         wayland_server::{Display, backend::GlobalId},
     },
@@ -65,12 +64,15 @@ use tracing::{debug, error, info, warn};
 
 use super::{OutputSerial, edid::Identity};
 use crate::{
-    backend, config::MangoConfig, desktop::Desktop, ipc, layer_shell::LayerPass,
+    backend,
+    config::{AccelProfileConfig, InputConfig, MangoConfig, TapButtonMapConfig},
+    desktop::Desktop,
+    ipc,
     protocols::ClientState,
+    render::{self, CompositorRenderElement},
 };
 
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
-const CLEAR_COLOR: [f32; 4] = [0.08, 0.09, 0.11, 1.0];
 const CURSOR_SIZE: i32 = 64;
 const CURSOR_ARROW_HEIGHT: i32 = 16;
 
@@ -87,7 +89,7 @@ type NativeDrmOutput =
 
 render_elements! {
     pub NativeRenderElements<='a, NativeRenderer<'a>>;
-    Space = SpaceRenderElements<NativeRenderer<'a>, WaylandSurfaceRenderElement<NativeRenderer<'a>>>,
+    Compositor = CompositorRenderElement<NativeRenderer<'a>>,
     CursorSurface = WaylandSurfaceRenderElement<NativeRenderer<'a>>,
     CursorMemory = MemoryRenderBufferRenderElement<NativeRenderer<'a>>,
 }
@@ -116,6 +118,8 @@ struct NativeState {
     backends: HashMap<DrmNode, GpuBackend>,
     gpu_manager: Rc<RefCell<GpuManager<BackendApi>>>,
     libinput: Libinput,
+    libinput_devices: Vec<LibinputDevice>,
+    applied_input_config: InputConfig,
     session: LibSeatSession,
     primary_node: DrmNode,
     dmabuf_initialized: bool,
@@ -277,6 +281,68 @@ fn device_is_primary_kms(dev: u64) -> Result<DrmNode, Box<dyn Error>> {
         .into());
     }
     Ok(node)
+}
+
+fn configure_libinput_device(device: &mut LibinputDevice, cfg: &InputConfig) {
+    let is_touchpad = device.config_tap_finger_count() > 0;
+    if is_touchpad {
+        if cfg.disable_trackpad {
+            let _ = device.config_send_events_set_mode(SendEventsMode::DISABLED);
+        } else {
+            let _ = device.config_send_events_set_mode(SendEventsMode::ENABLED);
+        }
+        let _ = device.config_tap_set_enabled(cfg.tap_to_click);
+        let _ = device.config_tap_set_drag_enabled(cfg.tap_and_drag);
+        let _ = device.config_tap_set_drag_lock_enabled(cfg.drag_lock);
+        let map = match cfg.button_map {
+            TapButtonMapConfig::LeftRightMiddle => TapButtonMap::LeftRightMiddle,
+            TapButtonMapConfig::LeftMiddleRight => TapButtonMap::LeftMiddleRight,
+        };
+        let _ = device.config_tap_set_button_map(map);
+        if device.config_scroll_has_natural_scroll() {
+            let _ = device.config_scroll_set_natural_scroll_enabled(cfg.trackpad_natural_scrolling);
+        }
+        if device.config_dwt_is_available() {
+            let _ = device.config_dwt_set_enabled(cfg.trackpad_disable_while_typing);
+        }
+        if device.config_left_handed_is_available() {
+            let _ = device.config_left_handed_set(cfg.trackpad_left_handed);
+        }
+        if device.config_middle_emulation_is_available() {
+            let _ =
+                device.config_middle_emulation_set_enabled(cfg.trackpad_middle_button_emulation);
+        }
+        if device.config_accel_is_available() {
+            if let Some(profile) = cfg.trackpad_accel_profile {
+                let target = match profile {
+                    AccelProfileConfig::Flat => AccelProfile::Flat,
+                    AccelProfileConfig::Adaptive => AccelProfile::Adaptive,
+                };
+                let _ = device.config_accel_set_profile(target);
+            }
+            let _ = device.config_accel_set_speed(cfg.trackpad_accel_speed.clamp(-1.0, 1.0));
+        }
+    } else {
+        if device.config_scroll_has_natural_scroll() {
+            let _ = device.config_scroll_set_natural_scroll_enabled(cfg.mouse_natural_scrolling);
+        }
+        if device.config_left_handed_is_available() {
+            let _ = device.config_left_handed_set(cfg.mouse_left_handed);
+        }
+        if device.config_middle_emulation_is_available() {
+            let _ = device.config_middle_emulation_set_enabled(cfg.mouse_middle_button_emulation);
+        }
+        if device.config_accel_is_available() {
+            if let Some(profile) = cfg.mouse_accel_profile {
+                let target = match profile {
+                    AccelProfileConfig::Flat => AccelProfile::Flat,
+                    AccelProfileConfig::Adaptive => AccelProfile::Adaptive,
+                };
+                let _ = device.config_accel_set_profile(target);
+            }
+            let _ = device.config_accel_set_speed(cfg.mouse_accel_speed.clamp(-1.0, 1.0));
+        }
+    }
 }
 
 impl NativeState {
@@ -802,45 +868,11 @@ impl NativeState {
             }
         }
 
-        if let Some(bounds) = desktop.space.output_geometry(output) {
-            let origin = bounds.loc;
-            let wrap_layer =
-                |element| NativeRenderElements::Space(SpaceRenderElements::Surface(element));
-            let fullscreen = desktop.fullscreen_window(output);
-            let front = if fullscreen.is_some() {
-                LayerPass::Overlay
-            } else {
-                LayerPass::Above
-            };
-            elements.extend(
-                desktop
-                    .layers
-                    .render_elements(renderer, output, origin, front)
-                    .into_iter()
-                    .map(wrap_layer),
-            );
-            if let Some(window) = fullscreen {
-                elements.extend(
-                    desktop
-                        .fullscreen_elements(renderer, output, window, origin)
-                        .into_iter()
-                        .map(wrap_layer),
-                );
-            } else {
-                if let Ok(space_elems) =
-                    space_render_elements(renderer, [&desktop.space], output, 1.0)
-                {
-                    elements.extend(space_elems.into_iter().map(NativeRenderElements::Space));
-                }
-                elements.extend(
-                    desktop
-                        .layers
-                        .render_elements(renderer, output, origin, LayerPass::Below)
-                        .into_iter()
-                        .map(wrap_layer),
-                );
-            }
-        }
+        elements.extend(
+            render::collect_output_render_elements(renderer, desktop, output)
+                .into_iter()
+                .map(NativeRenderElements::Compositor),
+        );
         elements
     }
 
@@ -889,11 +921,7 @@ impl NativeState {
             .get_mut(&crtc_handle)
             .expect("surface exists");
 
-        let clear_color = if self.desktop.fullscreen_window(&output).is_some() {
-            [0.0, 0.0, 0.0, 1.0]
-        } else {
-            CLEAR_COLOR
-        };
+        let clear_color = render::clear_color_for_output(&self.desktop, &output);
         let frame_res = surface.drm_output.render_frame(
             &mut renderer,
             &elements,
@@ -1022,11 +1050,14 @@ pub(crate) fn run_with_readiness(
         state.running = false;
     })?;
 
+    let applied_input_config = desktop.config.input.clone();
     let mut state = NativeState {
         desktop,
         backends: HashMap::new(),
         gpu_manager,
         libinput,
+        libinput_devices: Vec::new(),
+        applied_input_config,
         session,
         primary_node,
         dmabuf_initialized: false,
@@ -1130,10 +1161,14 @@ pub(crate) fn run_with_readiness(
             for event in input_events {
                 match &event {
                     InputEvent::DeviceAdded { device } => {
-                        debug!("libinput device added: {:?}", device);
+                        let mut dev = device.clone();
+                        configure_libinput_device(&mut dev, &state.desktop.config.input);
+                        debug!("libinput device added and configured: {:?}", dev);
+                        state.libinput_devices.push(dev);
                     }
                     InputEvent::DeviceRemoved { device } => {
                         debug!("libinput device removed: {:?}", device);
+                        state.libinput_devices.retain(|existing| existing != device);
                     }
                     _ => {}
                 }
@@ -1150,6 +1185,12 @@ pub(crate) fn run_with_readiness(
         let mut ipc_events = std::mem::take(&mut state.ipc_events);
         if ipc.process(&mut ipc_events, &mut state.desktop, &handle) {
             redraw_all = true;
+        }
+        if state.applied_input_config != state.desktop.config.input {
+            state.applied_input_config = state.desktop.config.input.clone();
+            for dev in &mut state.libinput_devices {
+                configure_libinput_device(dev, &state.applied_input_config);
+            }
         }
         ipc.publish(&state.desktop, &handle);
 
