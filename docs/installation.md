@@ -199,6 +199,8 @@ For a local build-only candidate, use a reviewed local branch and commit. This i
 inputs.mango-rust.url = "git+file:///absolute/path/to/mango-rust?ref=<branch>&rev=<verified-commit>";
 ```
 
+Both modules build Mango with the package set supplied by their host. Use Home Manager's `useGlobalPkgs` when sharing the NixOS package set. Overriding the package with a standalone flake output can mix an older glibc with newer Mesa drivers in `/run/opengl-driver`. Check EGL loader errors before assuming the GPU is missing. For build-only staging set `addLoginEntry = false;` and keep the current default session.
+
 Add `inputs.mango-rust.nixosModules.mango` to your host's module list and enable its session entry:
 
 ```nix
