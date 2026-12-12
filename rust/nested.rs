@@ -12,7 +12,7 @@ use smithay::{
         renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
-    desktop::space::{SpaceRenderElements, space_render_elements},
+    desktop::space::SpaceRenderElements,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{EventLoop, Interest, Mode as PollMode, PostAction, generic::Generic},
@@ -265,12 +265,7 @@ fn draw(
             );
             [0.0, 0.0, 0.0, 1.0]
         } else {
-            elements.extend(space_render_elements(
-                renderer,
-                [&desktop.space],
-                output,
-                1.0,
-            )?);
+            elements.extend(desktop.scene(renderer, output));
             elements.extend(
                 desktop
                     .layers
@@ -278,7 +273,7 @@ fn draw(
                     .into_iter()
                     .map(SpaceRenderElements::Surface),
             );
-            [0.08, 0.09, 0.11, 1.0]
+            desktop.config.layout.root_color.to_premultiplied()
         };
         damage
             .render_output(

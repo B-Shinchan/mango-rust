@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::common::types::ColorRgba;
 use fancy_regex::Regex;
 
 use crate::{layout::Layout, tags::TagSet};
@@ -51,6 +52,18 @@ pub struct LayoutConfig {
     pub gap_outer_vertical: i32,
     pub idle_inhibit_when_fullscreen: bool,
     pub idle_inhibit_ignore_visible: bool,
+    pub border_px: i32,
+    pub dim_enable: bool,
+    pub monocle_no_border: bool,
+    pub no_border_when_single: bool,
+    pub focused_opacity: f32,
+    pub unfocused_opacity: f32,
+    pub dim_focused_color: ColorRgba,
+    pub dim_unfocused_color: ColorRgba,
+    pub root_color: ColorRgba,
+    pub focus_color: ColorRgba,
+    pub border_color: ColorRgba,
+    pub urgent_color: ColorRgba,
     pub smart_gaps: bool,
     pub default_master_factor: f32,
     pub default_master_count: usize,
@@ -96,6 +109,18 @@ impl Default for LayoutConfig {
             gap_outer_vertical: 10,
             idle_inhibit_when_fullscreen: false,
             idle_inhibit_ignore_visible: false,
+            border_px: 4,
+            dim_enable: false,
+            monocle_no_border: false,
+            no_border_when_single: false,
+            focused_opacity: 1.,
+            unfocused_opacity: 1.,
+            dim_focused_color: ColorRgba::from_u32_rgba(0x00000000),
+            dim_unfocused_color: ColorRgba::from_u32_rgba(0x00000055),
+            root_color: ColorRgba::from_u32_rgba(0x323232ff),
+            focus_color: ColorRgba::from_u32_rgba(0xc66b25ff),
+            border_color: ColorRgba::from_u32_rgba(0x444444ff),
+            urgent_color: ColorRgba::from_u32_rgba(0xad401fff),
             smart_gaps: false,
             default_master_factor: 0.55,
             default_master_count: 1,
@@ -153,6 +178,7 @@ pub struct MonitorMatch<'a> {
 /// Effective layout, master, and scroller defaults resolved for one tag slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedTagSettings {
+    pub no_render_border: bool,
     pub layout: Layout,
     pub master_count: usize,
     pub master_factor: f32,
@@ -328,6 +354,7 @@ impl MangoConfig {
         monitor: Option<MonitorMatch<'_>>,
     ) -> ResolvedTagSettings {
         let mut resolved = ResolvedTagSettings {
+            no_render_border: false,
             layout: Layout::default(),
             master_count: self.layout.default_master_count,
             master_factor: self.layout.default_master_factor,
@@ -367,6 +394,9 @@ impl MangoConfig {
             }
             if let Some(ignore) = rule.scroller_ignore_proportion_single {
                 resolved.scroller_ignore_proportion_single = ignore;
+            }
+            if let Some(no_border) = rule.no_render_border {
+                resolved.no_render_border = no_border;
             }
             if let Some(open_float) = rule.open_as_floating {
                 resolved.open_as_floating = open_float;

@@ -67,6 +67,7 @@ impl Desktop {
             floating,
             scratchpad: None,
             urgent: false,
+            effects: Default::default(),
             allow_csd: false,
             activation_bypass: false,
             float_geometry: floating.then_some(geometry),

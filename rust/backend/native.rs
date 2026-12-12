@@ -40,7 +40,7 @@ use smithay::{
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
-    desktop::space::{SpaceRenderElements, space_render_elements},
+    desktop::space::SpaceRenderElements,
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -70,7 +70,6 @@ use crate::{
 };
 
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
-const CLEAR_COLOR: [f32; 4] = [0.08, 0.09, 0.11, 1.0];
 const CURSOR_SIZE: i32 = 64;
 const CURSOR_ARROW_HEIGHT: i32 = 16;
 const DRM_RESUME_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -93,7 +92,7 @@ type NativeDrmOutput = DrmOutput<
 
 render_elements! {
     pub NativeRenderElements<='a, NativeRenderer<'a>>;
-    Space = SpaceRenderElements<NativeRenderer<'a>, WaylandSurfaceRenderElement<NativeRenderer<'a>>>,
+    Space = crate::desktop::scene::SceneElement<NativeRenderer<'a>>,
     CursorSurface = WaylandSurfaceRenderElement<NativeRenderer<'a>>,
     CursorMemory = MemoryRenderBufferRenderElement<NativeRenderer<'a>>,
 }
@@ -946,11 +945,12 @@ impl NativeState {
                         .map(wrap_layer),
                 );
             } else {
-                if let Ok(space_elems) =
-                    space_render_elements(renderer, [&desktop.space], output, 1.0)
-                {
-                    elements.extend(space_elems.into_iter().map(NativeRenderElements::Space));
-                }
+                elements.extend(
+                    desktop
+                        .scene(renderer, output)
+                        .into_iter()
+                        .map(NativeRenderElements::Space),
+                );
                 elements.extend(
                     desktop
                         .layers
@@ -1016,7 +1016,7 @@ impl NativeState {
         {
             [0.0, 0.0, 0.0, 1.0]
         } else {
-            CLEAR_COLOR
+            self.desktop.config.layout.root_color.to_premultiplied()
         };
         if surface.last_lock_frame != self.desktop.session_lock.frame() {
             surface.drm_output.reset_buffers();

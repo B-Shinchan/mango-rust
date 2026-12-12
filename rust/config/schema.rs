@@ -370,7 +370,7 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("auto_reload_config", DEFER_EXEC, GlobalValueKind::BoolInt),
     opt!(
         "no_border_when_single",
-        DEFER_RENDER,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
@@ -378,7 +378,11 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         DEFER_RENDER,
         GlobalValueKind::BoolInt
     ),
-    opt!("monocle_no_border", DEFER_RENDER, GlobalValueKind::BoolInt),
+    opt!(
+        "monocle_no_border",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!("monocle_no_radius", DEFER_RENDER, GlobalValueKind::BoolInt),
     opt!("snap_distance", DEFER_WM),
     opt!("enable_floating_snap", DEFER_WM, GlobalValueKind::BoolInt),
@@ -478,9 +482,13 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("shadows_blur", DEFER_RENDER),
     opt!("shadows_position_x", DEFER_RENDER),
     opt!("shadows_position_y", DEFER_RENDER),
-    opt!("focused_opacity", DEFER_RENDER),
-    opt!("unfocused_opacity", DEFER_RENDER),
-    opt!("border_px", DEFER_RENDER, GlobalValueKind::BorderPx),
+    opt!("focused_opacity", OptionHandling::Applied),
+    opt!("unfocused_opacity", OptionHandling::Applied),
+    opt!(
+        "border_px",
+        OptionHandling::Applied,
+        GlobalValueKind::BorderPx
+    ),
     opt!("group_bar_height", DEFER_RENDER),
     opt!("tab_bar_height", DEFER_RENDER),
     opt!("title_message_bar_height", DEFER_RENDER),
@@ -502,21 +510,49 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         DEFER_RENDER,
         GlobalValueKind::Color
     ),
-    opt!("root_color", DEFER_RENDER, GlobalValueKind::Color),
+    opt!(
+        "root_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
     opt!("shadows_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("dim_enable", DEFER_RENDER, GlobalValueKind::BoolInt),
-    opt!("dim_focused_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("dim_unfocused_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("border_color", DEFER_RENDER, GlobalValueKind::Color),
+    opt!(
+        "dim_enable",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
+    opt!(
+        "dim_focused_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "dim_unfocused_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
+    opt!(
+        "border_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
     opt!("drop_color", DEFER_RENDER, GlobalValueKind::Color),
     opt!("split_color", DEFER_RENDER, GlobalValueKind::Color),
-    opt!("focus_color", DEFER_RENDER, GlobalValueKind::Color),
+    opt!(
+        "focus_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
     opt!(
         "maximized_screen_color",
         DEFER_RENDER,
         GlobalValueKind::Color
     ),
-    opt!("urgent_color", DEFER_RENDER, GlobalValueKind::Color),
+    opt!(
+        "urgent_color",
+        OptionHandling::Applied,
+        GlobalValueKind::Color
+    ),
     opt!("scratchpad_color", DEFER_RENDER, GlobalValueKind::Color),
     opt!("global_color", DEFER_RENDER, GlobalValueKind::Color),
     opt!("overlay_color", DEFER_RENDER, GlobalValueKind::Color),
@@ -1019,6 +1055,110 @@ fn apply_layout_option(
                 layout.idle_inhibit_ignore_visible = v;
             }
         }
+        "border_px" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 200, file, line, raw_line, errors) {
+                layout.border_px = v;
+            }
+        }
+        "dim_enable" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.dim_enable = v;
+            }
+        }
+        "monocle_no_border" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.monocle_no_border = v;
+            }
+        }
+        "no_border_when_single" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.no_border_when_single = v;
+            }
+        }
+        "focused_opacity" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, 0., 1., file, line, raw_line, errors) {
+                layout.focused_opacity = v;
+            }
+        }
+        "unfocused_opacity" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, 0., 1., file, line, raw_line, errors) {
+                layout.unfocused_opacity = v;
+            }
+        }
+        "dim_focused_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                layout.dim_focused_color = c;
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
+        "dim_unfocused_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                layout.dim_unfocused_color = c;
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
+        "focus_color" | "root_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                if key == "root_color" {
+                    layout.root_color = c;
+                } else {
+                    layout.focus_color = c;
+                }
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
+        "border_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                layout.border_color = c;
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
+        "urgent_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                layout.urgent_color = c;
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
         "smart_gaps" => {
             if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
                 layout.smart_gaps = v;
@@ -1502,11 +1642,6 @@ pub(crate) fn parse_tag_rule_pairs(
                     errors,
                 ) {
                     rule.no_render_border = Some(b);
-                    deferred_notes.push(DeferredNote {
-                        key: "tag_rule.no_render_border",
-                        line,
-                        reason: "border rendering is not implemented yet",
-                    });
                 } else {
                     has_error = true;
                 }

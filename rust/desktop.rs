@@ -2,6 +2,7 @@ mod activation;
 mod arrangement;
 mod config_runtime;
 mod output_state;
+pub(crate) mod scene;
 mod scratchpad;
 mod session;
 mod tag_navigation;
@@ -88,6 +89,7 @@ pub(crate) struct ClientWindow {
     pub(crate) floating: bool,
     pub(crate) scratchpad: Option<Scratchpad>,
     pub(crate) urgent: bool,
+    effects: std::cell::RefCell<[smithay::backend::renderer::element::solid::SolidColorBuffer; 5]>,
     allow_csd: bool,
     activation_bypass: bool,
     float_geometry: Option<Rectangle<i32, Logical>>,
@@ -359,6 +361,7 @@ impl Desktop {
             floating: false,
             scratchpad: None,
             urgent: false,
+            effects: Default::default(),
             allow_csd: false,
             activation_bypass: false,
             float_geometry: None,
