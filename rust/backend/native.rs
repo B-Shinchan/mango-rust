@@ -119,14 +119,14 @@ struct OutputSurface {
     retry_token: Option<RegistrationToken>,
 }
 
-// A hotplug event can precede usable EDID or seat access. Retry only
-// incomplete scans. A new event starts a fresh, bounded retry sequence.
+// A hotplug event can precede usable EDID or seat access. Retry failed
+// connector scans and libinput resume independently. A new event starts a fresh, bounded retry sequence.
 #[derive(Default)]
-struct ConnectorRetry {
+struct DeviceRetry {
     due: Option<Instant>,
     attempts: u8,
 }
-impl ConnectorRetry {
+impl DeviceRetry {
     fn incomplete(&mut self, now: Instant) {
         if self.attempts < 5 {
             self.due = Some(now + Duration::from_millis(100 << self.attempts));
@@ -145,7 +145,7 @@ impl ConnectorRetry {
 }
 
 struct GpuBackend {
-    connector_retry: ConnectorRetry,
+    connector_retry: DeviceRetry,
     drm_output_manager: NativeOutputManager,
     drm_token: RegistrationToken,
     render_node: DrmNode,
@@ -160,6 +160,7 @@ struct NativeState {
     gpu_manager: Rc<RefCell<GpuManager<BackendApi>>>,
     devices: Vec<smithay::reexports::input::Device>,
     libinput: Libinput,
+    input_retry: DeviceRetry,
     session: LibSeatSession,
     primary_node: DrmNode,
     dmabuf_initialized: bool,
@@ -454,7 +455,7 @@ impl NativeState {
                 surfaces: HashMap::new(),
                 connectors: HashMap::new(),
                 resume_retry: None,
-                connector_retry: ConnectorRetry::default(),
+                connector_retry: DeviceRetry::default(),
             },
         );
 
@@ -493,7 +494,7 @@ impl NativeState {
         handle: &LoopHandle<'_, NativeState>,
     ) -> Result<(), Box<dyn Error>> {
         if let Some(backend) = self.backends.get_mut(&node) {
-            backend.connector_retry = ConnectorRetry::default();
+            backend.connector_retry = DeviceRetry::default();
         }
         self.probe_connectors(node, handle)
     }
@@ -831,6 +832,7 @@ impl NativeState {
                 // Discard events collected under the previous DRM master.
                 self.drm_events.clear();
                 self.scheduled_redraws.clear();
+                self.input_retry = DeviceRetry::default();
                 self.libinput.suspend();
                 let time = self.clock.elapsed().as_millis() as u32;
                 pause_native_session(
@@ -841,7 +843,7 @@ impl NativeState {
                 );
                 for backend in self.backends.values_mut() {
                     backend.resume_retry = None;
-                    backend.connector_retry = ConnectorRetry::default();
+                    backend.connector_retry = DeviceRetry::default();
                     backend.drm_output_manager.pause();
                     for surface in backend.surfaces.values_mut() {
                         if let Some(token) = surface.retry_token.take() {
@@ -860,10 +862,22 @@ impl NativeState {
                 for node in nodes {
                     self.resume_drm_device(node, DRM_RESUME_RETRIES, handle);
                 }
-                if self.libinput.resume().is_err() {
-                    warn!("libinput.resume() failed after session activation");
-                }
+                self.input_retry = DeviceRetry::default();
+                self.resume_input();
             }
+        }
+    }
+
+    fn resume_input(&mut self) {
+        if self.libinput.resume().is_ok() {
+            self.input_retry = DeviceRetry::default();
+            return;
+        }
+        self.input_retry.incomplete(Instant::now());
+        if self.input_retry.due.is_some() {
+            warn!("libinput resume failed after VT activation, retrying");
+        } else {
+            error!("libinput still unavailable after five retries on the active VT");
         }
     }
 
@@ -1296,6 +1310,7 @@ pub(crate) fn run_with_readiness(
         backends: HashMap::new(),
         gpu_manager,
         libinput,
+        input_retry: DeviceRetry::default(),
         session,
         primary_node,
         dmabuf_initialized: false,
@@ -1385,6 +1400,9 @@ pub(crate) fn run_with_readiness(
             if activated {
                 redraw_all = true;
             }
+        }
+        if !state.paused && state.input_retry.take_due(Instant::now()) {
+            state.resume_input();
         }
         redraw_all |= state.retry_drm_devices(Instant::now(), &handle);
 
@@ -1530,8 +1548,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connector_retry_preserves_deadline_and_stops_after_five_rescans() {
-        let mut retry = ConnectorRetry::default();
+    fn device_retry_preserves_deadline_and_stops_after_five_attempts() {
+        let mut retry = DeviceRetry::default();
         let mut now = Instant::now();
         assert!(!retry.take_due(now));
         for millis in [100, 200, 400, 800, 1600] {
