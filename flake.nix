@@ -41,9 +41,11 @@
                 xauth
                 xterm
                 xvfb-run
+                xwayland
               ]);
             shellHook = (old.shellHook or "") + ''
-              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.wayland ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath mango.runtimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              export __EGL_VENDOR_LIBRARY_DIRS="''${__EGL_VENDOR_LIBRARY_DIRS:-${pkgs.mesa}/share/glvnd/egl_vendor.d}"
             '';
           };
         in

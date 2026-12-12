@@ -130,6 +130,7 @@ rustPlatform.buildRustPackage {
 
   passthru = {
     providedSessions = [ "mango" ];
+    inherit runtimeLibs;
   };
 
   meta = {
