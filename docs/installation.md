@@ -157,6 +157,8 @@ command -v kitty &&
 Inside Mango, use **Alt+Enter** to open another terminal and **Alt+Shift+Q** to exit. Check that keyboard and pointer input work, both terminals can open, and the compositor exits cleanly. For development and the packaged smoke test, run:
 
 ```bash
+bash rust/test-package.sh "$mango_package"
+bash rust/test-login-session.sh
 nix develop -c cargo test --locked
 nix develop -c env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 \
   MANGO_EXPECT_XWAYLAND=1 xvfb-run -a bash rust/smoke-test.sh \
@@ -193,10 +195,10 @@ Add the Rust flake to your existing system configuration. Substitute a verified 
 inputs.mango-rust.url = "github:B-Shinchan/mangowm-rust/<verified-commit>";
 ```
 
-For a local build-only candidate, use a reviewed local branch and commit. This input path is specific to the machine. [Nix flake references](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix3-flake.html)
+For a local build-only candidate, use a reviewed commit on main. This input path is specific to the machine. [Nix flake references](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix3-flake.html)
 
 ```nix
-inputs.mango-rust.url = "git+file:///absolute/path/to/mangowm-rust?ref=<branch>&rev=<verified-commit>";
+inputs.mango-rust.url = "git+file:///absolute/path/to/mangowm-rust?ref=main&rev=<verified-commit>";
 ```
 
 Both modules build Mango with the package set supplied by their host. Use Home Manager's `useGlobalPkgs` when sharing the NixOS package set. Overriding the package with a standalone flake output can mix an older glibc with newer Mesa drivers in `/run/opengl-driver`. Check EGL loader errors before assuming the GPU is missing. For build-only staging set `addLoginEntry = false;` and keep the current default session.

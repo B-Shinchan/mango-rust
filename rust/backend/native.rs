@@ -316,6 +316,27 @@ fn connector_is_disconnected(listed: bool, state: Option<connector::State>) -> b
     !listed || state == Some(connector::State::Disconnected)
 }
 
+// Return false on a termination signal so the caller exits before opening devices.
+fn wait_for_initial_seat(
+    seat: &str,
+    timeout: Duration,
+    mut dispatch: impl FnMut(Duration) -> Result<(bool, bool), Box<dyn Error>>,
+) -> Result<bool, Box<dyn Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut,
+                format!("libseat did not activate {seat} within {timeout:?}. Check that the login owns the active VT before starting Mango")
+            ).into());
+        }
+        let (running, active) = dispatch(remaining)?;
+        if !running || active {
+            return Ok(running);
+        }
+    }
+}
+
 fn startup_gpu_error(seat: &str, failures: &[String]) -> io::Error {
     if failures.is_empty() {
         return io::Error::new(
@@ -1247,54 +1268,7 @@ pub(crate) fn run_with_readiness(
     let primary_node = resolve_render_node(DrmNode::from_path(&primary_path)?);
     let gpu_manager = Rc::new(RefCell::new(GpuManager::new(BackendApi::default())?));
 
-    let udev = UdevBackend::new(&seat_name)?;
-    let initial_devices: Vec<_> = udev
-        .device_list()
-        .map(|(dev, path)| (dev, path.to_path_buf()))
-        .collect();
-
-    let mut libinput = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
-    libinput
-        .udev_assign_seat(&seat_name)
-        .map_err(|()| io::Error::other(format!("failed assigning libinput seat '{seat_name}'")))?;
-    let input_backend = LibinputInputBackend::new(libinput.clone());
-
-    let socket = ListeningSocketSource::new_auto()?;
-    let socket_name = socket.socket_name().to_owned();
-    handle.insert_source(socket, |stream, _, state| state.clients.push(stream))?;
-
-    let display_fd = display.as_fd().try_clone_to_owned()?;
-    handle.insert_source(
-        Generic::new(display_fd, Interest::READ, PollMode::Level),
-        |_, _, state| {
-            state.wayland = true;
-            Ok(PostAction::Continue)
-        },
-    )?;
-
-    let mut ipc = ipc::Server::bind(&handle)?;
-    // Track hotplug even while paused. Discarding queued key events on VT
-    // handoff must not discard the corresponding device removal.
-    let mut applied_pointer = desktop.config.pointer;
-    handle.insert_source(input_backend, move |event, _, state| {
-        let devices = &mut state.devices;
-        match &event {
-            InputEvent::DeviceAdded { device } if !devices.contains(device) => {
-                let mut added = device.clone();
-                super::devices::configure(&mut added, state.desktop.config.pointer);
-                devices.push(added);
-                state.desktop.input_devices = super::devices::snapshot(devices);
-            }
-            InputEvent::DeviceRemoved { device } => {
-                devices.retain(|known| known != device);
-                state.desktop.input_devices = super::devices::snapshot(devices);
-            }
-            _ => {}
-        }
-        if !state.paused {
-            state.input_events.push(event);
-        }
-    })?;
+    let libinput = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
     handle.insert_source(session_notifier, |event, _, state| {
         state.session_events.push(event);
     })?;
@@ -1328,13 +1302,70 @@ pub(crate) fn run_with_readiness(
         ipc_events: ipc::Events::default(),
     };
 
+    // Seat activation can follow several event-loop wakeups during login.
+    // Register only the notifier and termination signals until devices may open.
     if !state.session.is_active() {
-        let _ = event_loop.dispatch(Some(Duration::from_millis(150)), &mut state);
-        for event in std::mem::take(&mut state.session_events) {
-            state.handle_session_event(event, &handle);
+        info!("waiting for libseat activation on {seat_name}");
+        let active = wait_for_initial_seat(&seat_name, Duration::from_secs(5), |remaining| {
+            event_loop.dispatch(Some(remaining), &mut state)?;
+            // No devices exist to pause or resume yet. The notifier records the
+            // final state even if enable and disable arrived in the same batch.
+            state.session_events.clear();
+            Ok((state.running, state.session.is_active()))
+        })?;
+        if !active {
+            return Ok(());
         }
     }
 
+    let udev = UdevBackend::new(&seat_name)?;
+    let initial_devices: Vec<_> = udev
+        .device_list()
+        .map(|(dev, path)| (dev, path.to_path_buf()))
+        .collect();
+
+    state
+        .libinput
+        .udev_assign_seat(&seat_name)
+        .map_err(|()| io::Error::other(format!("failed assigning libinput seat '{seat_name}'")))?;
+    let input_backend = LibinputInputBackend::new(state.libinput.clone());
+
+    let socket = ListeningSocketSource::new_auto()?;
+    let socket_name = socket.socket_name().to_owned();
+    handle.insert_source(socket, |stream, _, state| state.clients.push(stream))?;
+
+    let display_fd = display.as_fd().try_clone_to_owned()?;
+    handle.insert_source(
+        Generic::new(display_fd, Interest::READ, PollMode::Level),
+        |_, _, state| {
+            state.wayland = true;
+            Ok(PostAction::Continue)
+        },
+    )?;
+
+    let mut ipc = ipc::Server::bind(&handle)?;
+    // Track hotplug even while paused. Discarding queued key events on VT
+    // handoff must not discard the corresponding device removal.
+    let mut applied_pointer = state.desktop.config.pointer;
+    handle.insert_source(input_backend, move |event, _, state| {
+        let devices = &mut state.devices;
+        match &event {
+            InputEvent::DeviceAdded { device } if !devices.contains(device) => {
+                let mut added = device.clone();
+                super::devices::configure(&mut added, state.desktop.config.pointer);
+                devices.push(added);
+                state.desktop.input_devices = super::devices::snapshot(devices);
+            }
+            InputEvent::DeviceRemoved { device } => {
+                devices.retain(|known| known != device);
+                state.desktop.input_devices = super::devices::snapshot(devices);
+            }
+            _ => {}
+        }
+        if !state.paused {
+            state.input_events.push(event);
+        }
+    })?;
     let mut failures = Vec::new();
     for (device_id, path) in initial_devices {
         if let Err(err) = state.device_added(device_id, &path, &handle) {
@@ -1573,6 +1604,38 @@ mod tests {
             frame_retry_delay(Duration::ZERO, 0),
             Duration::from_millis(1)
         );
+    }
+
+    #[test]
+    fn seat_startup_ignores_unrelated_wakeups_and_honors_shutdown() {
+        let mut wakeups = 0;
+        assert!(
+            wait_for_initial_seat("seat0", Duration::from_secs(5), |remaining| {
+                assert!(remaining <= Duration::from_secs(5));
+                wakeups += 1;
+                Ok((true, wakeups == 3))
+            })
+            .unwrap()
+        );
+        assert_eq!(wakeups, 3);
+        assert!(
+            !wait_for_initial_seat("seat0", Duration::from_secs(5), |_| Ok((false, true))).unwrap()
+        );
+    }
+
+    #[test]
+    fn seat_timeout_and_dispatch_errors_prevent_device_open() {
+        let error = wait_for_initial_seat("seat1", Duration::ZERO, |_| unreachable!()).unwrap_err();
+        assert!(error.to_string().contains("seat1"));
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let error = wait_for_initial_seat("seat0", Duration::from_secs(5), |_| {
+            Err(io::Error::other("seat lost").into())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "seat lost");
     }
 
     #[test]

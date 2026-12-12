@@ -21,3 +21,21 @@ A second read-only search found the ChatGPT desktop catalog entry for “Rust Po
 - An early native probe at 99e6b84 reported libseat EPERM opening /dev/dri/card1 while the existing desktop was active. It stopped before scanout. This is historical evidence of denied device access, not a diagnosis of an independent greeter or spare-VT login. Record seat ownership and the first failing initialization stage on the next controlled run.
 - The previous session ended at 6f8e26c after the confinement, selection, output recovery, input and login work. It cited [CI run 48980895742](https://github.com/B-Shinchan/mangowm-rust/actions/runs/48980895742) and assigned independent detached verification to Antigravity. The subsequent host report covers that revision. Do not repeat its baseline as a new milestone.
 - The assignment prioritizes an installed native session and protects the working fallback. Production locking, portal capture, physical GPU recovery and shell login remained open. The newer nested pacing change still needs its own host evidence.
+
+## 12 December 2026 · Consolidation on main
+
+Merged 88bc723 and 48c61f8 as aff4d3c. Resolved 15 conflicts, retaining the native backend and bringing window rules, per-tag borders, keyboard layout cycling, input aliases, swipe and lid bindings, sloppy focus and shadow rendering into the shared implementation. Preserved duplicate local history with the local archive tag. Verified ancestry of all five secondary GitHub heads and deleted them with exact tip checks in 349e38d. Removed the temporary workflow in f0b1c0d. Both local repositories now track main only.
+
+The merged tree passed GitHub Rust CI. Locally, configuration checks passed for both examples, the isolated profile and the Niri-style profile. Both examples report 85 unapplied keys. Socket restrictions still affect four local tests per suite.
+
+## 12 December 2026 · Installation checks
+
+f0b1c0d protects the shared activation environment if the replacement desktop check fails during cleanup. The mock login test passed. Added an installed-package check and a Nix CI job. The workspace candidate uses the Git archive NAR hash and commit timestamp. Its second target uses extendModules to enable the Mango entry without changing the base. Cached NixOS module evaluation confirmed the expected session lists and Niri greeter. Full host builds remain blocked here by daemon access. No generation was activated.
+
+The workspace launcher now checks for an active text VT, resolves the host package directly, validates the profile and isolates HOME. Graphical and non-VT rejection checks passed. Physical DRM and input devices were unavailable.
+
+## 12 December 2026 · Native seat startup
+
+The previous startup assigned libinput before confirming seat activation and ignored the outcome of a single 150 ms dispatch. The native loop now waits up to five seconds for libseat before enumerating input and opening DRM devices. It propagates dispatch errors, honors termination and gives a separate timeout diagnostic. The deadline is an engineering choice awaiting real login measurements. This does not override permissions or establish the cause of the historical DRM denial.
+
+Delayed activation, interruption, timeout and error tests passed in both feature sets. Each restricted run passed 120 of 124 tests with the same four EPERM failures. Build, formatting, strict Clippy and login mocks passed. The candidate Home Manager extraConfig evaluated separately and passed the compositor config check. Test the pinned package from a spare VT before using the secondary greeter option.
