@@ -88,6 +88,7 @@ pub(crate) struct ClientWindow {
     pub(crate) floating: bool,
     pub(crate) scratchpad: Option<Scratchpad>,
     pub(crate) urgent: bool,
+    allow_csd: bool,
     activation_bypass: bool,
     float_geometry: Option<Rectangle<i32, Logical>>,
     tiled_geometry: Rectangle<i32, Logical>,
@@ -116,6 +117,7 @@ pub(crate) struct Desktop {
     pub(crate) _output_manager: OutputManagerState,
     _viewporter: ViewporterState,
     _relative_pointer: RelativePointerManagerState,
+    pub(crate) primary: smithay::wayland::selection::primary_selection::PrimarySelectionState,
     pub(crate) data_device: DataDeviceState,
     pub(crate) ext_data_control: ext_data_control::DataControlState,
     pub(crate) wlr_data_control: wlr_data_control::DataControlState,
@@ -174,6 +176,12 @@ impl Desktop {
         )?;
         seat.add_pointer();
 
+        let primary = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<
+            Self,
+        >(&display);
+        smithay::wayland::text_input::TextInputManagerState::new::<Self>(&display);
+        smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&display);
+        smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&display);
         let output_states = OutputRegistry::new(&config);
 
         Ok(Self {
@@ -200,14 +208,15 @@ impl Desktop {
             data_device: DataDeviceState::new::<Self>(&display),
             ext_data_control: ext_data_control::DataControlState::new::<Self, _>(
                 &display,
-                None,
+                Some(&primary),
                 crate::protocols::ClientState::can_manage_clipboard,
             ),
             wlr_data_control: wlr_data_control::DataControlState::new::<Self, _>(
                 &display,
-                None,
+                Some(&primary),
                 crate::protocols::ClientState::can_manage_clipboard,
             ),
+            primary,
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
             dmabuf_validator: None,
@@ -343,12 +352,40 @@ impl Desktop {
             floating: false,
             scratchpad: None,
             urgent: false,
+            allow_csd: false,
             activation_bypass: false,
             float_geometry: None,
             mapped: false,
             foreign_toplevel: None,
         });
         self.next_window_id += 1;
+    }
+
+    pub(crate) fn permits_csd(&self, surface: &WlSurface) -> bool {
+        let Some(entry) = self.windows.iter().find(|e| {
+            e.window
+                .toplevel()
+                .is_some_and(|t| t.wl_surface() == surface)
+        }) else {
+            return false;
+        };
+        if entry.mapped {
+            return entry.allow_csd;
+        }
+        let (app, title) = window_identifiers(&entry.window);
+        self.config
+            .window_rules
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, r)| {
+                if r.once && self.applied_once_window_rules.contains(&i) {
+                    return None;
+                }
+                r.allow_csd
+                    .filter(|_| r.matches(app.as_deref(), title.as_deref()))
+            })
+            .unwrap_or(false)
     }
 
     pub(crate) fn update_window(&mut self, root: &WlSurface, root_commit: bool, buffered: bool) {
@@ -400,7 +437,9 @@ impl Desktop {
                 .remove_client_layout_states(client_id, &self.config.layout);
             self.relayout();
         } else if !toplevel.is_initial_configure_sent() {
-            toplevel.send_configure();
+            let top = toplevel.clone();
+            self.update_decoration(&top);
+            top.send_configure();
         } else if !entry.mapped && buffered {
             let owner = if entry.presentation == Presentation::Fullscreen {
                 entry.output_name.clone()
@@ -436,6 +475,7 @@ impl Desktop {
         let mut rule_tags: Option<TagSet> = None;
         let mut open_silent = false;
         let mut tag_silent = false;
+        entry.allow_csd = false;
         entry.activation_bypass = false;
         for (idx, rule) in self.config.window_rules.iter().enumerate() {
             if rule.once && self.applied_once_window_rules.contains(&idx) {
@@ -455,6 +495,9 @@ impl Desktop {
             }
             if let Some(value) = rule.is_tag_silent {
                 tag_silent = value;
+            }
+            if let Some(value) = rule.allow_csd {
+                entry.allow_csd = value;
             }
             if let Some(value) = rule.activation_bypass {
                 entry.activation_bypass = value;

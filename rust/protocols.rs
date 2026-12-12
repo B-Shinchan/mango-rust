@@ -2,6 +2,7 @@ use std::os::unix::net::UnixStream;
 
 #[cfg(test)]
 mod clipboard_tests;
+mod surface_preferences;
 
 use smithay::{
     backend::{
@@ -257,6 +258,11 @@ impl SeatHandler for Desktop {
         let client = focused
             .and_then(KeyboardFocus::surface)
             .and_then(|surface| self.display.get_client(surface.id()).ok());
+        smithay::wayland::selection::primary_selection::set_primary_focus(
+            &self.display,
+            seat,
+            client.clone(),
+        );
         set_data_device_focus(&self.display, seat, client);
     }
 
@@ -325,3 +331,14 @@ delegate_data_control!(Desktop);
 delegate_output!(Desktop);
 delegate_viewporter!(Desktop);
 delegate_relative_pointer!(Desktop);
+
+impl smithay::wayland::selection::primary_selection::PrimarySelectionHandler for Desktop {
+    fn primary_selection_state(
+        &self,
+    ) -> &smithay::wayland::selection::primary_selection::PrimarySelectionState {
+        &self.primary
+    }
+}
+
+smithay::delegate_primary_selection!(Desktop);
+smithay::delegate_text_input_manager!(Desktop);

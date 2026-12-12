@@ -64,8 +64,11 @@ impl Panel {
     }
 
     fn update_output_membership(&self, enter: bool) {
-        self.surface.with_surfaces(|surface, _| {
+        self.surface.with_surfaces(|surface, states| {
             if enter {
+                smithay::wayland::fractional_scale::with_fractional_scale(states, |s| {
+                    s.set_preferred_scale(self.output.current_scale().fractional_scale())
+                });
                 self.output.enter(surface);
             } else {
                 self.output.leave(surface);

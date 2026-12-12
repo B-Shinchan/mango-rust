@@ -28,6 +28,7 @@ const CLIPBOARD_TEXT: &[u8] = b"Mango clipboard test";
 
 #[derive(Default)]
 struct ClipboardClient {
+    primary: Option<wlr_offer::ZwlrDataControlOfferV1>,
     selection: Option<wlr_offer::ZwlrDataControlOfferV1>,
 }
 
@@ -74,8 +75,10 @@ impl Dispatch<wlr_device::ZwlrDataControlDeviceV1, ()> for ClipboardClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wlr_device::Event::Selection { id } = event {
-            state.selection = id;
+        match event {
+            wlr_device::Event::Selection { id } => state.selection = id,
+            wlr_device::Event::PrimarySelection { id } => state.primary = id,
+            _ => {}
         }
     }
 
@@ -167,9 +170,24 @@ fn clipboard_managers_share_selection_on_permitted_connections() {
     capture.read_exact_at(&mut text, 0).unwrap();
     assert_eq!(text, CLIPBOARD_TEXT);
 
+    let primary = ext.create_data_source(&handle, ());
+    primary.offer("text/plain".into());
+    writer.set_primary_selection(Some(&primary));
+    queue.roundtrip(&mut client).unwrap();
+    let primary_offer = client.primary.clone().expect("primary selection offer");
+    let file = tempfile::tempfile().unwrap();
+    primary_offer.receive("text/plain".into(), file.as_fd());
+    queue.roundtrip(&mut client).unwrap();
+    file.read_exact_at(&mut text, 0).unwrap();
+    assert_eq!(text, CLIPBOARD_TEXT);
+
     writer.set_selection(None);
     queue.roundtrip(&mut client).unwrap();
     assert!(client.selection.is_none());
+    assert!(client.primary.is_some());
+    writer.set_primary_selection(None);
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.primary.is_none());
     stop.send(()).unwrap();
     server.join().unwrap();
 }

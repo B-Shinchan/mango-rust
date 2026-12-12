@@ -248,12 +248,6 @@ const UNSUPPORTED_WINDOW_RULE_FIELDS: &[(&str, &str, WindowRuleValueKind, &str)]
         DEFER_WIN_RULE_BEHAVIOR,
     ),
     (
-        "allow_csd",
-        "window_rule.allow_csd",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_BEHAVIOR,
-    ),
-    (
         "allow_shortcuts_inhibit",
         "window_rule.allow_shortcuts_inhibit",
         WindowRuleValueKind::BoolInt,
@@ -305,6 +299,7 @@ pub(crate) fn parse_window_rule_pairs(
     let mut is_floating: Option<bool> = None;
     let mut is_open_silent: Option<bool> = None;
     let mut is_tag_silent: Option<bool> = None;
+    let mut allow_csd = None;
     let mut activation_bypass: Option<bool> = None;
     let mut tags_mask: Option<u32> = None;
     let mut deferred_notes: Vec<DeferredNote> = Vec::new();
@@ -351,11 +346,13 @@ pub(crate) fn parse_window_rule_pairs(
                     has_error = true;
                 }
             },
-            "is_floating" | "is_open_silent" | "is_tag_silent" | "activation_bypass" => {
+            "is_floating" | "is_open_silent" | "is_tag_silent" | "allow_csd"
+            | "activation_bypass" => {
                 let (property, label) = match key {
                     "is_floating" => (&mut is_floating, "window_rule.is_floating"),
                     "is_open_silent" => (&mut is_open_silent, "window_rule.is_open_silent"),
                     "is_tag_silent" => (&mut is_tag_silent, "window_rule.is_tag_silent"),
+                    "allow_csd" => (&mut allow_csd, "window_rule.allow_csd"),
                     _ => (&mut activation_bypass, "window_rule.activation_bypass"),
                 };
                 if let Some(value) = parse_strict_bool(label, val, file, line, raw_line, errors) {
@@ -493,6 +490,7 @@ pub(crate) fn parse_window_rule_pairs(
                 is_floating,
                 is_open_silent,
                 is_tag_silent,
+                allow_csd,
                 activation_bypass,
                 tags_mask,
                 app_id_regex,
