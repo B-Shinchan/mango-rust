@@ -274,6 +274,19 @@ fn connector_is_disconnected(listed: bool, state: Option<connector::State>) -> b
     !listed || state == Some(connector::State::Disconnected)
 }
 
+fn startup_gpu_error(seat: &str, failures: &[String]) -> io::Error {
+    if failures.is_empty() {
+        return io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no DRM devices enumerated on {seat}"),
+        );
+    }
+    io::Error::other(format!(
+        "DRM initialization failed on {seat}: {}",
+        failures.join("; ")
+    ))
+}
+
 fn device_is_primary_kms(dev: u64) -> Result<DrmNode, Box<dyn Error>> {
     let node = DrmNode::from_dev_id(dev)?;
     if node.ty() != NodeType::Primary {
@@ -329,18 +342,25 @@ impl NativeState {
             })?;
         let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
 
-        let (drm, notifier) = DrmDevice::new(drm_fd.clone(), true)?;
-        let gbm = GbmDevice::new(drm_fd)?;
+        let (drm, notifier) = DrmDevice::new(drm_fd.clone(), true)
+            .map_err(|err| io::Error::other(format!("DRM/KMS device creation failed: {err}")))?;
+        let gbm = GbmDevice::new(drm_fd)
+            .map_err(|err| io::Error::other(format!("GBM device creation failed: {err}")))?;
         let render_node = resolve_render_node(node);
 
         self.gpu_manager
             .borrow_mut()
             .as_mut()
-            .add_node(render_node, gbm.clone())?;
+            .add_node(render_node, gbm.clone())
+            .map_err(|err| {
+                io::Error::other(format!("EGL/GBM renderer registration failed: {err}"))
+            })?;
 
         let formats = {
             let mut gpu = self.gpu_manager.borrow_mut();
-            let renderer = gpu.single_renderer(&render_node)?;
+            let renderer = gpu.single_renderer(&render_node).map_err(|err| {
+                io::Error::other(format!("EGL renderer initialization failed: {err}"))
+            })?;
             renderer.dmabuf_formats()
         };
 
@@ -1114,22 +1134,23 @@ pub(crate) fn run_with_readiness(
         }
     }
 
+    let mut failures = Vec::new();
     for (device_id, path) in initial_devices {
         if let Err(err) = state.device_added(device_id, &path, &handle) {
-            debug!("ignoring DRM device {}: {err}", path.display());
+            let failure = format!("{}: {err}", path.display());
+            warn!("DRM initialization on {failure}");
+            failures.push(failure);
         }
+    }
+    if state.backends.is_empty() {
+        return Err(startup_gpu_error(&seat_name, &failures).into());
+    }
+    if state.backends.values().all(|gpu| gpu.surfaces.is_empty()) {
+        warn!("DRM initialized on {seat_name} without a usable output; waiting for hotplug");
     }
     handle.insert_source(udev, |event, _, state| {
         state.udev_events.push(event);
     })?;
-
-    if state.backends.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no active DRM/KMS GPU devices could be initialized",
-        )
-        .into());
-    }
 
     let mut x11 = crate::x11::Runtime::start(&state.desktop, &handle);
     state.desktop.set_session_env(
@@ -1301,6 +1322,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_startup_reports_each_failed_stage_separately_from_empty_seat() {
+        assert_eq!(
+            startup_gpu_error("seat1", &[]).kind(),
+            io::ErrorKind::NotFound
+        );
+        let failures = [
+            "card0: libseat open denied".into(),
+            "card1: EGL renderer initialization failed".into(),
+        ];
+        let err = startup_gpu_error("seat0", &failures);
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        for detail in failures {
+            assert!(err.to_string().contains(&detail));
+        }
+    }
 
     fn crtc(raw: u32) -> crtc::Handle {
         crtc::Handle::from(std::num::NonZeroU32::new(raw).unwrap())
