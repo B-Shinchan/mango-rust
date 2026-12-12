@@ -68,10 +68,12 @@ mapfile -t events < "$sandbox/events"
 [[ ${events[2]} == "--user start mango-session.target" ]]
 [[ ${events[4]} == "--user stop mango-session.target" ]]
 [[ ${events[5]} == *"WAYLAND_DISPLAY= DISPLAY= MANGO_INSTANCE_SIGNATURE="* ]]
-export replacement=0
-: >"$sandbox/events"
-status=0
-"$sandbox/bin/mango-session" || status=$?
-[[ $status == 23 && $(wc -l <"$sandbox/events") == 4 ]]
-[[ $(tail -1 "$sandbox/events") == "--user is-active --quiet niri.service" ]]
+for replacement in 0 1; do
+    export replacement
+    : >"$sandbox/events"
+    status=0
+    "$sandbox/bin/mango-session" || status=$?
+    [[ $status == 23 && $(wc -l <"$sandbox/events") == 4 ]]
+    [[ $(tail -1 "$sandbox/events") == "--user is-active --quiet niri.service" ]]
+done
 echo 'Login wrapper isolation, activation order, failure status and cleanup passed'

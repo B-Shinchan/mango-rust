@@ -31,6 +31,12 @@ let
       # Do not stop units or clear sockets belonging to a replacement desktop.
       if ${systemctl} --user is-active --quiet niri.service; then
         return
+      else
+        status=$?
+        if [ "$status" -ne 3 ]; then
+          echo 'Cannot verify session ownership during cleanup' >&2
+          return
+        fi
       fi
       ${systemctl} --user stop mango-session.target || true
       ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd \

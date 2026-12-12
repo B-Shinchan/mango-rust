@@ -2,13 +2,15 @@ name: Rust compositor
 
 on:
   push:
-    branches: [main, 'antigravity/complete-c-parity']
+    branches: [main]
   pull_request:
-    branches: [main, 'antigravity/complete-c-parity']
+    branches: [main]
     paths:
       - 'Cargo.*'
       - 'rust/**'
       - 'assets/**'
+      - 'flake.*'
+      - 'nix/**'
       - '.github/workflows/rust.yml'
 
 permissions:
@@ -45,3 +47,19 @@ jobs:
       - name: Check formatting
         if: always()
         run: cargo +stable fmt --all -- --check
+
+  nix-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v30
+      - name: Build the package and validate the installed session
+        run: |
+          nix flake check --no-build --no-write-lock-file
+          nix build --no-link --no-write-lock-file .#hm-options-json .#nixos-options-json
+          package=$(nix build --no-link --no-write-lock-file --print-out-paths .#default)
+          bash rust/test-package.sh "$package"
+          bash rust/test-login-session.sh
