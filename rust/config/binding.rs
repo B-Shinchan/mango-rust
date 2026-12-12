@@ -757,3 +757,60 @@ impl AxisBinding {
             && (self.direction == "alldir" || self.direction == direction)
     }
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MouseAction {
+    Move,
+    Resize,
+    Dispatch(Box<DispatchAction>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MouseBinding {
+    mode: String,
+    mods: BindModifiers,
+    button: u32,
+    pub action: MouseAction,
+}
+
+impl MouseBinding {
+    pub fn parse(mode: &str, raw: &str) -> Result<Self, String> {
+        let mut fields = raw.splitn(4, ',').map(str::trim);
+        let mods = BindModifiers::parse(fields.next().unwrap_or_default())?;
+        let name = fields.next().unwrap_or_default().to_ascii_lowercase();
+        let button = match name.as_str() {
+            "btn_left" => 0x110,
+            "btn_right" => 0x111,
+            "btn_middle" => 0x112,
+            "btn_side" => 0x113,
+            "btn_extra" => 0x114,
+            "btn_forward" => 0x115,
+            "btn_back" => 0x116,
+            "btn_task" => 0x117,
+            _ => name
+                .strip_prefix("code:")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&code| code != u32::MAX)
+                .ok_or_else(|| format!("invalid mouse button '{name}'"))?,
+        };
+        let verb = fields.next().unwrap_or_default();
+        let args = fields.next();
+        let action = match (verb, args) {
+            ("moveresize", Some(arg)) if arg.eq_ignore_ascii_case("curmove") => MouseAction::Move,
+            ("moveresize", Some(arg)) if arg.eq_ignore_ascii_case("curresize") => {
+                MouseAction::Resize
+            }
+            _ => MouseAction::Dispatch(Box::new(DispatchAction::parse_bind_parts(verb, args)?)),
+        };
+        Ok(Self {
+            mode: mode.into(),
+            mods,
+            button,
+            action,
+        })
+    }
+
+    pub fn matches(&self, mode: &str, mods: BindModifiers, button: u32) -> bool {
+        self.button == button && self.mods == mods && (self.mode == "common" || self.mode == mode)
+    }
+}

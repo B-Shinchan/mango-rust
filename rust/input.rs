@@ -14,7 +14,7 @@ use smithay::{
 };
 
 use crate::{
-    config::binding::{BindModifiers, KeyBinding},
+    config::binding::{BindModifiers, KeyBinding, MouseAction},
     desktop::Desktop,
     dispatch::DispatchAction,
 };
@@ -389,11 +389,60 @@ impl Desktop {
         self.last_hold_keycode = None;
         self.release_pointer_constraint();
         self.finish_drag(None);
+        if !self.forwarded_buttons.is_empty() {
+            let pressed = std::mem::take(&mut self.forwarded_buttons);
+            if let Some(pointer) = self.seat.get_pointer() {
+                for button in pressed {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                            button,
+                            state: ButtonState::Released,
+                        },
+                    );
+                }
+                pointer.frame(self);
+            }
+        }
         if let Some(keyboard) = self.seat.get_keyboard() {
             for key in keyboard.pressed_keys() {
                 self.key(key, KeyState::Released, time);
             }
         }
+    }
+
+    fn pointer_modifiers(&self) -> BindModifiers {
+        self.seat
+            .get_keyboard()
+            .map(|k| BindModifiers::from_smithay(k.modifier_state()))
+            .unwrap_or_default()
+    }
+
+    fn dispatch_mouse_binding(&mut self, button: u32) -> bool {
+        if self.session_lock.active() {
+            return false;
+        }
+        let mods = self.pointer_modifiers();
+        let Some(binding) = self
+            .config
+            .mouse_bindings
+            .iter()
+            .find(|b| b.matches(&self.key_mode, mods, button))
+        else {
+            return false;
+        };
+        match &binding.action {
+            MouseAction::Move => self.start_bound_drag(button, false),
+            MouseAction::Resize => self.start_bound_drag(button, true),
+            MouseAction::Dispatch(action) => {
+                if let Err(err) = self.execute_dispatch((**action).clone(), None) {
+                    tracing::warn!("mousebind failed: {err}");
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn input<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -494,6 +543,22 @@ impl Desktop {
                             time,
                         },
                     );
+                    if self.dispatch_mouse_binding(event.button_code()) {
+                        self.refresh_pointer_focus(time);
+                        return;
+                    }
+                }
+                // Pair releases with presses actually delivered to Smithay, even
+                // across key mode changes, reloads and host focus transitions.
+                let button = event.button_code();
+                if event.state() == ButtonState::Pressed {
+                    if !self.forwarded_buttons.insert(button) {
+                        return;
+                    }
+                } else if !self.forwarded_buttons.remove(&button) {
+                    self.finish_drag(Some(button));
+                    self.refresh_pointer_focus(time);
+                    return;
                 }
                 pointer.button(
                     self,
@@ -517,11 +582,7 @@ impl Desktop {
                 };
                 let source = event.source();
                 let finger = source == AxisSource::Finger;
-                let mods = self
-                    .seat
-                    .get_keyboard()
-                    .map(|k| BindModifiers::from_smithay(k.modifier_state()))
-                    .unwrap_or_default();
+                let mods = self.pointer_modifiers();
                 let factor = f64::from(if finger {
                     self.config.pointer.finger_factor
                 } else {
@@ -578,6 +639,16 @@ impl Desktop {
                 if !forward {
                     return;
                 }
+                // Mapping, unmapping or changing tags through IPC can replace
+                // the surface under a stationary cursor between wheel ticks.
+                if !pointer.is_grabbed()
+                    && pointer.current_focus()
+                        != self
+                            .surface_under(pointer.current_location())
+                            .map(|(s, _)| s)
+                {
+                    self.refresh_pointer_focus(event.time_msec());
+                }
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
@@ -592,6 +663,27 @@ fn axis_due(last: &mut Option<(u32, bool)>, time: u32, positive: bool, timeout: 
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mouse_dispatch_respects_active_mode_and_resets_buttons_on_pause() {
+        use crate::config::binding::MouseBinding;
+        use smithay::reexports::wayland_server::Display;
+        let display = Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new(display.handle()).unwrap();
+        desktop.config.mouse_bindings = vec![
+            MouseBinding::parse("default", "none,btn_side,setkeymode,resize").unwrap(),
+            MouseBinding::parse("resize", "none,btn_extra,setkeymode,default").unwrap(),
+        ];
+        assert!(!desktop.dispatch_mouse_binding(0x114));
+        assert!(desktop.dispatch_mouse_binding(0x113));
+        assert_eq!(desktop.key_mode, "resize");
+        assert!(!desktop.dispatch_mouse_binding(0x113));
+        assert!(desktop.dispatch_mouse_binding(0x114));
+        assert_eq!(desktop.key_mode, "default");
+        desktop.forwarded_buttons.insert(0x110);
+        desktop.release_host_input(120);
+        assert!(desktop.forwarded_buttons.is_empty());
+    }
+
     #[test]
     fn wheel_timeout_tracks_suppressed_ticks_and_reversals() {
         let mut last = None;

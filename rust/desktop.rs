@@ -131,6 +131,7 @@ pub(crate) struct Desktop {
     pub(crate) popups: PopupManager,
     pub(crate) cursor_status: CursorImageStatus,
     pub(crate) pending_vt: Option<i32>,
+    pub(crate) forwarded_buttons: HashSet<u32>,
     pub(crate) shortcuts: HashSet<Keycode>,
     pub(crate) last_hold_keycode: Option<Keycode>,
     pub(crate) input_devices: Vec<serde_json::Value>,
@@ -245,6 +246,7 @@ impl Desktop {
             display,
             seat,
             seat_state,
+            forwarded_buttons: HashSet::new(),
             shortcuts: HashSet::new(),
             last_hold_keycode: None,
             input_devices: Vec::new(),
@@ -891,6 +893,44 @@ impl Desktop {
         }) else {
             return;
         };
+        self.begin_drag(index, start.button, start.location, operation);
+    }
+
+    pub(crate) fn start_bound_drag(&mut self, button: u32, resize: bool) {
+        let point = self.pointer_location();
+        let Some(PointerFocus::Window(window)) =
+            self.pointer_target(point).map(|target| target.focus)
+        else {
+            return;
+        };
+        let Some(index) = self
+            .windows
+            .iter()
+            .position(|e| e.window == window && e.mapped && e.presentation == Presentation::Tiled)
+        else {
+            return;
+        };
+        let operation = if resize {
+            DragOperation::Resize(crate::window_state::resize_corner(
+                self.windows[index].geometry,
+                point,
+            ))
+        } else {
+            DragOperation::Move
+        };
+        self.begin_drag(index, button, point, operation);
+    }
+
+    fn begin_drag(
+        &mut self,
+        index: usize,
+        button: u32,
+        point: Point<f64, Logical>,
+        operation: DragOperation,
+    ) {
+        if self.drag.is_some() || self.session_lock.active() {
+            return;
+        }
         if !self.windows[index].floating && !self.make_floating(index, false) {
             return;
         }
@@ -900,12 +940,14 @@ impl Desktop {
         };
         self.drag = Some(WindowDrag {
             id: entry.id,
-            button: start.button,
+            button,
             operation,
-            pointer: start.location,
+            pointer: point,
             geometry,
         });
-        if matches!(operation, DragOperation::Resize(_)) {
+        if matches!(operation, DragOperation::Resize(_))
+            && let Some(surface) = entry.window.toplevel()
+        {
             surface.with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Resizing));
         }
         let window = entry.window.clone();
@@ -917,10 +959,8 @@ impl Desktop {
         let Some(drag) = self.drag else {
             return;
         };
-        if let Some(entry) = self.windows.iter_mut().find(|entry| entry.id == drag.id)
-            && let Some(surface) = entry.window.toplevel()
-        {
-            entry.float_geometry = Some(drag.at(point, surface));
+        if let Some(entry) = self.windows.iter_mut().find(|entry| entry.id == drag.id) {
+            entry.float_geometry = Some(drag.at(point, entry.window.toplevel()));
             self.relayout();
         }
     }

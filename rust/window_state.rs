@@ -172,11 +172,26 @@ pub(crate) struct WindowDrag {
     pub(crate) geometry: Rectangle<i32, Logical>,
 }
 
+pub(crate) fn resize_corner(
+    geometry: Rectangle<i32, Logical>,
+    pointer: Point<f64, Logical>,
+) -> ResizeEdge {
+    let local = pointer - geometry.loc.to_f64();
+    match (
+        local.x < f64::from(geometry.size.w) / 2.,
+        local.y < f64::from(geometry.size.h) / 2.,
+    ) {
+        (true, true) => ResizeEdge::TopLeft,
+        (false, true) => ResizeEdge::TopRight,
+        (true, false) => ResizeEdge::BottomLeft,
+        (false, false) => ResizeEdge::BottomRight,
+    }
+}
 impl WindowDrag {
     pub(crate) fn at(
         self,
         point: Point<f64, Logical>,
-        surface: &ToplevelSurface,
+        surface: Option<&ToplevelSurface>,
     ) -> Rectangle<i32, Logical> {
         let delta = (point - self.pointer).to_i32_round();
         let mut geometry = self.geometry;
@@ -215,7 +230,10 @@ impl WindowDrag {
         } else {
             geometry.size.h
         };
-        let size = requested_size(surface, (width, height).into());
+        let size = surface.map_or_else(
+            || (width.max(1), height.max(1)).into(),
+            |surface| requested_size(surface, (width, height).into()),
+        );
         if left {
             geometry.loc.x = geometry
                 .loc
@@ -230,5 +248,39 @@ impl WindowDrag {
         }
         geometry.size = size;
         geometry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mouse_resize_anchors_opposite_edges_on_offset_output() {
+        let geometry = Rectangle::new((-200, 40).into(), (100, 80).into());
+        for (position, edge, loc, size) in [
+            ((-199., 41.), ResizeEdge::TopLeft, (-190, 50), (90, 70)),
+            ((-101., 41.), ResizeEdge::TopRight, (-200, 50), (110, 70)),
+            ((-199., 119.), ResizeEdge::BottomLeft, (-190, 40), (90, 90)),
+            (
+                (-101., 119.),
+                ResizeEdge::BottomRight,
+                (-200, 40),
+                (110, 90),
+            ),
+        ] {
+            let pointer = position.into();
+            assert_eq!(resize_corner(geometry, pointer), edge);
+            let drag = WindowDrag {
+                id: 1,
+                button: 0x111,
+                operation: DragOperation::Resize(edge),
+                pointer,
+                geometry,
+            };
+            assert_eq!(
+                drag.at(pointer + Point::from((10., 10.)), None),
+                Rectangle::new(loc.into(), size.into())
+            );
+        }
     }
 }

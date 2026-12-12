@@ -146,6 +146,7 @@ pub(crate) fn load_config(
         layout: state.layout,
         keyboard: state.keyboard,
         pointer: state.pointer,
+        mouse_bindings: state.mouse_bindings,
         axis_bindings: state.axis_bindings,
         key_bindings: state.key_bindings,
         env: state.env,
@@ -168,6 +169,7 @@ struct LoadState {
     keyboard: KeyboardConfig,
     pub(crate) pointer: crate::config::pointer::PointerConfig,
     key_mode: String,
+    mouse_bindings: Vec<super::binding::MouseBinding>,
     axis_bindings: Vec<super::binding::AxisBinding>,
     key_bindings: Vec<KeyBinding>,
     env: Vec<(String, String)>,
@@ -189,6 +191,7 @@ impl Default for LoadState {
             keyboard: KeyboardConfig::default(),
             pointer: crate::config::pointer::PointerConfig::default(),
             key_mode: "default".to_owned(),
+            mouse_bindings: Vec::new(),
             axis_bindings: Vec::new(),
             key_bindings: Vec::new(),
             env: Vec::new(),
@@ -204,6 +207,34 @@ impl Default for LoadState {
 }
 
 impl LoadState {
+    fn add_mouse_binding(
+        &mut self,
+        binding: Result<super::binding::MouseBinding, String>,
+        file: &Path,
+        line: usize,
+        raw: &str,
+    ) {
+        match binding {
+            Ok(binding) => {
+                if let super::binding::MouseAction::Dispatch(action) = &binding.action
+                    && let Some(name) = action.unimplemented_name()
+                {
+                    self.record_unapplied(
+                        format!("mousebind:{name}"),
+                        file,
+                        line,
+                        "mouse action is pending",
+                    );
+                }
+                self.mouse_bindings.push(binding);
+            }
+            Err(msg) => {
+                self.errors
+                    .record_error(Some(&file.display().to_string()), line, Some(raw), msg)
+            }
+        }
+    }
+
     fn push_env(&mut self, key: String, value: String) {
         if let Some(existing) = self.env.iter_mut().find(|(k, _)| k == &key) {
             existing.1 = value;
@@ -541,6 +572,13 @@ impl LoadState {
                         }
                         self.key_bindings.push(binding);
                     }
+                } else if bind_key.starts_with("mousebind") {
+                    self.add_mouse_binding(
+                        super::binding::MouseBinding::parse(&self.key_mode, value),
+                        file,
+                        line,
+                        raw_line,
+                    );
                 } else if bind_key.starts_with("axisbind") {
                     match super::binding::AxisBinding::parse(&self.key_mode, value) {
                         Ok(binding) => {
@@ -575,7 +613,7 @@ impl LoadState {
                         bind_key,
                         file,
                         line,
-                        "mouse, axis, switch, and gesture bindings are pending",
+                        "switch and gesture bindings are pending",
                     );
                 }
             }
@@ -1316,7 +1354,14 @@ impl LoadState {
                         } else if let Some(formatted) =
                             format_toml_non_key_binding(bindtype, &expanded_combo, &expanded_action)
                         {
-                            if bindtype == "axisbind" {
+                            if bindtype == "mousebind" {
+                                self.add_mouse_binding(
+                                    super::binding::MouseBinding::parse(&mode, &formatted),
+                                    file,
+                                    kline,
+                                    kraw,
+                                );
+                            } else if bindtype == "axisbind" {
                                 match super::binding::AxisBinding::parse(&mode, &formatted) {
                                     Ok(binding) => {
                                         if let Some(name) = binding.action.unimplemented_name() {
@@ -1348,7 +1393,7 @@ impl LoadState {
                                     bindtype,
                                     file,
                                     kline,
-                                    "mouse, axis, switch, and gesture bindings are pending",
+                                    "switch and gesture bindings are pending",
                                 );
                             }
                         } else {

@@ -1034,3 +1034,32 @@ fn wheel_bindings_match_shipped_modes_modifiers_and_actions() {
     );
     assert!(AxisBinding::parse("default", "SUPER,diagonal,quit").is_err());
 }
+
+#[test]
+fn mouse_bindings_match_in_both_formats_and_reject_invalid_codes() {
+    use crate::config::binding::{BindModifiers, MouseAction, MouseBinding};
+    let conf = MangoConfig::load(Some(&shipped_asset("config.conf"))).unwrap();
+    let toml = MangoConfig::load(Some(&shipped_asset("config.toml"))).unwrap();
+    assert_eq!(conf.mouse_bindings, toml.mouse_bindings);
+    let mods = BindModifiers::parse("super").unwrap();
+    for (button, action) in [(0x110, MouseAction::Move), (0x111, MouseAction::Resize)] {
+        let b = conf
+            .mouse_bindings
+            .iter()
+            .find(|b| b.matches("default", mods, button))
+            .unwrap();
+        assert_eq!(b.action, action);
+        assert!(!b.matches("other", mods, button));
+        assert!(!b.matches("default", BindModifiers::default(), button));
+    }
+    let b = MouseBinding::parse("common", "SUPER,code:275,quit").unwrap();
+    assert!(b.matches("other", mods, 0x113));
+    for key in [
+        "code:-1",
+        "code:4294967295",
+        "code:275oops",
+        "button_unknown",
+    ] {
+        assert!(MouseBinding::parse("common", &format!("SUPER,{key},quit")).is_err());
+    }
+}
