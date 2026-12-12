@@ -1,5 +1,6 @@
 //! Display backend selection and native DRM/KMS/libinput session runner.
 
+mod devices;
 mod edid;
 pub mod native;
 

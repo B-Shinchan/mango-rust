@@ -1091,7 +1091,21 @@ pub(crate) fn run_with_readiness(
     )?;
 
     let mut ipc = ipc::Server::bind(&handle)?;
-    handle.insert_source(input_backend, |event, _, state| {
+    // Track hotplug even while paused. Discarding queued key events on VT
+    // handoff must not discard the corresponding device removal.
+    let mut devices = Vec::new();
+    handle.insert_source(input_backend, move |event, _, state| {
+        match &event {
+            InputEvent::DeviceAdded { device } if !devices.contains(device) => {
+                devices.push(device.clone());
+                state.desktop.input_devices = super::devices::snapshot(&devices);
+            }
+            InputEvent::DeviceRemoved { device } => {
+                devices.retain(|known| known != device);
+                state.desktop.input_devices = super::devices::snapshot(&devices);
+            }
+            _ => {}
+        }
         if !state.paused {
             state.input_events.push(event);
         }
@@ -1215,6 +1229,15 @@ pub(crate) fn run_with_readiness(
             redraw_all = true;
         }
 
+        if !state.paused && !state.input_events.is_empty() {
+            ipc.publish_device_events(
+                state
+                    .input_events
+                    .iter()
+                    .filter_map(super::devices::event_info),
+                &handle,
+            );
+        }
         let (input_redraw, pending_vts) = process_native_input_and_repeats(
             &mut state.desktop,
             state.paused,

@@ -209,6 +209,36 @@ impl Server {
         changed
     }
 
+    // Device watches are event streams. Repeated input from one device
+    // must survive the normal snapshot deduplication in publish().
+    pub(crate) fn publish_device_events<S: HasIpcEvents + 'static>(
+        &mut self,
+        events: impl Iterator<Item = Value>,
+        handle: &LoopHandle<'_, S>,
+    ) {
+        let watchers: Vec<_> = self
+            .connections
+            .iter()
+            .filter_map(|(&id, conn)| {
+                matches!(conn.phase, Phase::Watch(Query::Devices, _)).then_some(id)
+            })
+            .collect();
+        if watchers.is_empty() {
+            return;
+        }
+        for event in events {
+            for &id in &watchers {
+                if let Some(conn) = self.connections.get_mut(&id) {
+                    if conn.queue(&event).is_err() {
+                        self.disconnect(id, handle);
+                    } else {
+                        self.flush(id, handle);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn publish<S: HasIpcEvents + 'static>(
         &mut self,
         desktop: &Desktop,
@@ -220,6 +250,9 @@ impl Server {
             let Phase::Watch(query, last) = &mut conn.phase else {
                 continue;
             };
+            if matches!(query, Query::Devices) {
+                continue;
+            }
             let value = query.watch(desktop);
             if value == *last {
                 continue;

@@ -153,7 +153,7 @@ impl Query {
                     .collect();
                 json!({ "layers": layers })
             }
-            Self::Devices => json!({ "devices": [] }),
+            Self::Devices => json!({ "devices": desktop.input_devices }),
             Self::Monitor(name) => named_output(desktop, name).map_or_else(
                 || error("monitor not found"),
                 |output| monitor(desktop, output),
@@ -219,6 +219,9 @@ impl Query {
     }
 
     pub(super) fn watch(&self, desktop: &Desktop) -> Option<Value> {
+        if matches!(self, Self::Devices) {
+            return Some(json!({"name": null, "type": null}));
+        }
         if matches!(self, Self::Focused) && desktop.focused().is_none() {
             return Some(json!({ "id": null, "title": null, "appid": null }));
         }
@@ -458,6 +461,21 @@ mod tests {
             Request::parse("get all-devices"),
             Ok(Request::Get(Query::Devices))
         ));
+    }
+
+    #[test]
+    fn device_watch_starts_without_a_triggering_device() {
+        let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new(display.handle()).unwrap();
+        desktop.input_devices.push(json!({"name":"USB"}));
+        assert_eq!(
+            Query::Devices.read(&desktop),
+            json!({"devices":[{"name":"USB"}]})
+        );
+        assert_eq!(
+            Query::Devices.watch(&desktop),
+            Some(json!({"name":null,"type":null}))
+        );
     }
 
     #[test]

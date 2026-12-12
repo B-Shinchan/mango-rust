@@ -1,0 +1,131 @@
+//! Build IPC snapshots only when libinput's device set changes.
+use serde_json::{Value, json};
+use smithay::reexports::input::{Device, DeviceCapability};
+
+struct Interface<'a, G> {
+    group: G,
+    name: &'a str,
+    vendor: u32,
+    product: u32,
+    types: Vec<&'static str>,
+}
+
+fn pointer_type(dev: &Device) -> &'static str {
+    if dev.config_tap_finger_count() > 0 {
+        "trackpad"
+    } else {
+        "pointer"
+    }
+}
+
+pub(super) fn event_info(
+    input: &smithay::backend::input::InputEvent<smithay::backend::libinput::LibinputInputBackend>,
+) -> Option<Value> {
+    use smithay::backend::input::{Event, InputEvent::*};
+    let (device, kind) = match input {
+        Keyboard { event } => (event.device(), "keyboard"),
+        PointerMotion { event } => (event.device(), "pointer"),
+        PointerMotionAbsolute { event } => (event.device(), "pointer"),
+        PointerAxis { event } => (event.device(), "pointer"),
+        PointerButton { event } => (event.device(), "pointer"),
+        TouchDown { event } => (event.device(), "touch"),
+        TouchMotion { event } => (event.device(), "touch"),
+        TouchUp { event } => (event.device(), "touch"),
+        TouchCancel { event } => (event.device(), "touch"),
+        SwitchToggle { event } => (event.device(), "switch"),
+        _ => return None,
+    };
+    let kind = if kind == "pointer" {
+        pointer_type(&device)
+    } else {
+        kind
+    };
+    Some(json!({"name":device.name(), "type":kind}))
+}
+
+pub(super) fn snapshot(devices: &[Device]) -> Vec<Value> {
+    use DeviceCapability::*;
+    grouped(devices.iter().map(|dev| {
+        let types = [
+            (Keyboard, "keyboard"),
+            (Pointer, pointer_type(dev)),
+            (Touch, "touch"),
+            (Switch, "switch"),
+            (TabletTool, "tablet"),
+            (TabletPad, "pad"),
+        ]
+        .into_iter()
+        .filter_map(|(cap, name)| dev.has_capability(cap).then_some(name))
+        .collect();
+        Interface {
+            group: dev.device_group(),
+            name: dev.name(),
+            vendor: dev.id_vendor(),
+            product: dev.id_product(),
+            types,
+        }
+    }))
+}
+
+fn grouped<'a, G: PartialEq + 'a>(
+    interfaces: impl Iterator<Item = Interface<'a, G>>,
+) -> Vec<Value> {
+    let mut groups: Vec<(Interface<'a, G>, usize)> = Vec::new();
+    for interface in interfaces {
+        let count = interface.types.len();
+        if count == 0 {
+            continue;
+        }
+        if let Some((existing, total)) = groups.iter_mut().find(|(g, _)| g.group == interface.group)
+        {
+            *total += count;
+            for kind in interface.types {
+                if !existing.types.contains(&kind) {
+                    existing.types.push(kind);
+                }
+            }
+        } else {
+            groups.push((interface, count));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(dev, count)| {
+            json!({
+                "name": dev.name, "types": dev.types, "vendor": dev.vendor, "product": dev.product,
+                "identifier": format!("{}:{}:{}",dev.vendor,dev.product,dev.name),
+                "interfaces": count, "matched": false
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn group_identity_is_distinct_from_model_and_types_are_unique() {
+        let device = |group, types| Interface {
+            group,
+            types,
+            name: "USB",
+            vendor: 10,
+            product: 20,
+        };
+        let rows = grouped(
+            [
+                device(1, vec!["keyboard", "pointer"]),
+                device(1, vec!["keyboard"]),
+                device(2, vec!["keyboard"]),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            json!({"name":"USB","types":["keyboard","pointer"],"vendor":10,
+            "product":20,"identifier":"10:20:USB","interfaces":3,"matched":false})
+        );
+        assert_eq!(rows[1]["interfaces"], 1);
+    }
+}
