@@ -178,6 +178,18 @@ impl Desktop {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        if self.session_lock.active() {
+            self.focus_locker();
+            keyboard.input(
+                self,
+                code,
+                state,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |_, _, _| FilterResult::<()>::Forward,
+            );
+            return;
+        }
         // Sample pre-key modifiers and repeat state before Smithay updates internal XKB state,
         // matching wlroots `handle_keyboard_key` ordering (`src/input/keyboard.c:728`).
         let prev_mods = BindModifiers::from_smithay(keyboard.modifier_state());

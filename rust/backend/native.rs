@@ -81,11 +81,15 @@ type NativeRenderer<'a> = MultiRenderer<'a, 'a, BackendApi, BackendApi>;
 type NativeOutputManager = DrmOutputManager<
     GbmAllocator<DrmDeviceFd>,
     GbmFramebufferExporter<DrmDeviceFd>,
-    (),
+    Option<u64>,
     DrmDeviceFd,
 >;
-type NativeDrmOutput =
-    DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+type NativeDrmOutput = DrmOutput<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    Option<u64>,
+    DrmDeviceFd,
+>;
 
 render_elements! {
     pub NativeRenderElements<='a, NativeRenderer<'a>>;
@@ -99,6 +103,7 @@ struct OutputSurface {
     global_id: GlobalId,
     drm_output: NativeDrmOutput,
     connector: connector::Handle,
+    last_lock_frame: Option<u64>,
     pending_frame: bool,
     needs_redraw: bool,
     frame_duration: Duration,
@@ -648,6 +653,7 @@ impl NativeState {
                                 global_id,
                                 drm_output,
                                 connector: conn_handle,
+                                last_lock_frame: None,
                                 pending_frame: false,
                                 needs_redraw: true,
                                 frame_duration: mode_frame_duration(wl_mode),
@@ -671,6 +677,18 @@ impl NativeState {
 
     fn send_frame_callbacks(&self, output: &Output) {
         let elapsed = self.clock.elapsed();
+        if self.desktop.session_lock.active() {
+            if let Some(surface) = self.desktop.session_lock.surface(output) {
+                smithay::desktop::utils::send_frames_surface_tree(
+                    surface,
+                    output,
+                    elapsed,
+                    Some(Duration::ZERO),
+                    |_, _| Some(output.clone()),
+                );
+            }
+            return;
+        }
         for window in self.desktop.space.elements() {
             window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
                 Some(output.clone())
@@ -695,8 +713,15 @@ impl NativeState {
                         return;
                     };
                     surface.pending_frame = false;
-                    if let Err(err) = surface.drm_output.frame_submitted() {
-                        warn!("frame_submitted failed on {:?}: {err}", surface.connector);
+                    match surface.drm_output.frame_submitted() {
+                        Ok(Some(generation)) if !self.paused => self
+                            .desktop
+                            .session_lock
+                            .presented(&surface.output, generation),
+                        Err(err) => {
+                            warn!("frame_submitted failed on {:?}: {err}", surface.connector)
+                        }
+                        _ => {}
                     }
                     (surface.output.clone(), surface.needs_redraw)
                 };
@@ -885,6 +910,21 @@ impl NativeState {
             let origin = bounds.loc;
             let wrap_layer =
                 |element| NativeRenderElements::Space(SpaceRenderElements::Surface(element));
+            if desktop.session_lock.active() {
+                if let Some(surface) = desktop.session_lock.surface(output) {
+                    let tree: Vec<WaylandSurfaceRenderElement<NativeRenderer<'a>>> =
+                        render_elements_from_surface_tree(
+                            renderer,
+                            surface,
+                            (0, 0),
+                            output_scale,
+                            1.0,
+                            Kind::Unspecified,
+                        );
+                    elements.extend(tree.into_iter().map(wrap_layer));
+                }
+                return elements;
+            }
             let fullscreen = desktop.fullscreen_window(output);
             let front = if fullscreen.is_some() {
                 LayerPass::Overlay
@@ -971,11 +1011,17 @@ impl NativeState {
             .get_mut(&crtc_handle)
             .expect("surface exists");
 
-        let clear_color = if self.desktop.fullscreen_window(&output).is_some() {
+        let clear_color = if self.desktop.session_lock.active()
+            || self.desktop.fullscreen_window(&output).is_some()
+        {
             [0.0, 0.0, 0.0, 1.0]
         } else {
             CLEAR_COLOR
         };
+        if surface.last_lock_frame != self.desktop.session_lock.frame() {
+            surface.drm_output.reset_buffers();
+            surface.last_lock_frame = self.desktop.session_lock.frame();
+        }
         let frame_res = surface.drm_output.render_frame(
             &mut renderer,
             &elements,
@@ -991,7 +1037,10 @@ impl NativeState {
                     {
                         let _ = elem.sync.wait();
                     }
-                    match surface.drm_output.queue_frame(()) {
+                    match surface
+                        .drm_output
+                        .queue_frame(self.desktop.session_lock.frame())
+                    {
                         Ok(()) => {
                             surface.pending_frame = true;
                             surface.needs_redraw = false;
@@ -1238,7 +1287,7 @@ pub(crate) fn run_with_readiness(
             redraw_all = true;
         }
 
-        if !state.paused && !state.input_events.is_empty() {
+        if !state.paused && !state.desktop.session_lock.active() && !state.input_events.is_empty() {
             ipc.publish_device_events(
                 state
                     .input_events

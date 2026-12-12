@@ -117,6 +117,7 @@ pub(crate) struct Desktop {
     pub(crate) _output_manager: OutputManagerState,
     _viewporter: ViewporterState,
     _relative_pointer: RelativePointerManagerState,
+    pub(crate) session_lock: crate::protocols::lock::Session,
     pub(crate) idle: crate::protocols::idle::Idle,
     pub(crate) primary: smithay::wayland::selection::primary_selection::PrimarySelectionState,
     pub(crate) data_device: DataDeviceState,
@@ -218,6 +219,7 @@ impl Desktop {
                 Some(&primary),
                 crate::protocols::ClientState::can_manage_clipboard,
             ),
+            session_lock: crate::protocols::lock::Session::new(&display),
             idle: crate::protocols::idle::Idle::new(&display),
             primary,
             dmabuf_state: DmabufState::new(),
@@ -294,12 +296,14 @@ impl Desktop {
 
     /// Registers a newly mapped output with isolated per-output tag/layout/master state.
     pub(crate) fn apply_tag_rules_for_output(&mut self, output: &Output) {
+        self.session_lock.add_output(output);
         self.output_states.register_output(&self.config, output);
         self.relayout();
     }
 
     /// Removes per-output state cleanly when an output disconnects and migrates orphaned clients.
     pub(crate) fn remove_output(&mut self, output: &Output) {
+        self.session_lock.remove_output(output);
         self.layers.remove_output(output);
         let removed_name = output.name();
         let space_fallback = self
@@ -1069,6 +1073,11 @@ impl Desktop {
     }
 
     pub(crate) fn relayout(&mut self) {
+        for output in self.space.outputs() {
+            if let Some(bounds) = self.space.output_geometry(output) {
+                self.session_lock.resize(output, bounds.size);
+            }
+        }
         self.arrange_windows(true);
     }
 
@@ -1101,6 +1110,10 @@ impl Desktop {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        if self.session_lock.active() {
+            self.focus_locker();
+            return;
+        }
         let panel_focus = self.exclusive_panel_focus().or(panel_focus);
         if let Some(window) = focus.as_ref().filter(|_| panel_focus.is_none()) {
             if let Some(entry) = self
@@ -1742,10 +1755,22 @@ impl Desktop {
         &self,
         point: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.session_lock.active() {
+            return self.space.output_under(point).find_map(|o| {
+                Some((
+                    self.session_lock.surface(o)?.clone(),
+                    self.space.output_geometry(o)?.loc.to_f64(),
+                ))
+            });
+        }
         self.pointer_target(point).map(|target| target.surface)
     }
 
     pub(crate) fn focus_under_pointer(&mut self, point: Point<f64, Logical>) {
+        if self.session_lock.active() {
+            self.focus_locker();
+            return;
+        }
         match self.pointer_target(point).map(|target| target.focus) {
             Some(PointerFocus::Window(window)) => self.focus(Some(window)),
             Some(PointerFocus::Panel(surface, output)) => {

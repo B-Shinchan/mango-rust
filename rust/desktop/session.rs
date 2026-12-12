@@ -77,6 +77,9 @@ impl Desktop {
         action: DispatchAction,
         target_client: Option<u64>,
     ) -> Result<(), String> {
+        if self.session_lock.active() {
+            return Err("session locked".into());
+        }
         if let Some(id) = target_client
             && !self.mapped_windows().any(|entry| entry.id == id)
         {

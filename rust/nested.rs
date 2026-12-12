@@ -82,6 +82,7 @@ pub(crate) fn run_with_readiness(
     output.set_preferred(mode);
     desktop.space.map_output(&output, (0, 0));
     desktop.apply_tag_rules_for_output(&output);
+    let mut last_lock_frame = None;
     let mut damage = OutputDamageTracker::from_output(&output);
 
     let socket = ListeningSocketSource::new_auto()?;
@@ -179,6 +180,10 @@ pub(crate) fn run_with_readiness(
         }
         let now = Instant::now();
         if redraw_pending && now >= next_frame {
+            if last_lock_frame != desktop.session_lock.frame() {
+                damage = OutputDamageTracker::from_output(&output);
+                last_lock_frame = desktop.session_lock.frame();
+            }
             draw(
                 &mut backend,
                 &mut desktop,
@@ -223,13 +228,35 @@ fn draw(
         } else {
             LayerPass::Above
         };
-        let mut elements: Vec<_> = desktop
-            .layers
-            .render_elements(renderer, output, origin, front)
-            .into_iter()
-            .map(SpaceRenderElements::Surface)
-            .collect();
-        let clear_color = if let Some(window) = fullscreen {
+        let mut elements: Vec<_> = if desktop.session_lock.active() {
+            Vec::new()
+        } else {
+            desktop
+                .layers
+                .render_elements(renderer, output, origin, front)
+                .into_iter()
+                .map(SpaceRenderElements::Surface)
+                .collect()
+        };
+        let clear_color = if desktop.session_lock.active() {
+            if let Some(surface) = desktop.session_lock.surface(output) {
+                use smithay::backend::renderer::element::{
+                    Kind,
+                    surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+                };
+                let tree: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    render_elements_from_surface_tree(
+                        renderer,
+                        surface,
+                        (0, 0),
+                        output.current_scale().fractional_scale(),
+                        1.0,
+                        Kind::Unspecified,
+                    );
+                elements.extend(tree.into_iter().map(SpaceRenderElements::Surface));
+            }
+            [0., 0., 0., 1.]
+        } else if let Some(window) = fullscreen {
             elements.extend(
                 desktop
                     .fullscreen_elements(renderer, output, window, origin)
@@ -270,6 +297,23 @@ fn draw(
             .map_err(|error| io::Error::other(format!("presenting nested frame: {error}")))?;
     }
 
+    if desktop.session_lock.active() {
+        if damaged {
+            desktop
+                .session_lock
+                .presented(output, desktop.session_lock.frame());
+        }
+        if let Some(surface) = desktop.session_lock.surface(output) {
+            smithay::desktop::utils::send_frames_surface_tree(
+                surface,
+                output,
+                elapsed,
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
+        return Ok(());
+    }
     for window in desktop.space.elements() {
         window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
             Some(output.clone())

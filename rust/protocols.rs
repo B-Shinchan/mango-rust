@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream;
 mod clipboard_tests;
 mod constraints;
 pub(crate) mod idle;
+pub(crate) mod lock;
 mod surface_preferences;
 
 use smithay::{
@@ -96,6 +97,9 @@ impl CompositorHandler for Desktop {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        if self.session_lock.active() {
+            self.focus_locker();
+        }
         self.popups.commit(surface);
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
@@ -258,6 +262,7 @@ impl SeatHandler for Desktop {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocus>) {
         let client = focused
+            .filter(|_| !self.session_lock.active())
             .and_then(KeyboardFocus::surface)
             .and_then(|surface| self.display.get_client(surface.id()).ok());
         smithay::wayland::selection::primary_selection::set_primary_focus(
