@@ -3,6 +3,7 @@
 pub mod binding;
 pub mod error_store;
 pub mod load;
+pub(crate) mod pointer;
 pub mod preset;
 pub mod schema;
 pub mod variable_expand;
@@ -232,6 +233,7 @@ pub struct MangoConfig {
     pub loaded_files: Vec<PathBuf>,
     pub layout: LayoutConfig,
     pub keyboard: KeyboardConfig,
+    pub(crate) pointer: crate::config::pointer::PointerConfig,
     pub(crate) key_bindings: Vec<KeyBinding>,
     pub env: Vec<(String, String)>,
     pub exec: Vec<String>,
@@ -250,6 +252,7 @@ impl Default for MangoConfig {
             loaded_files: Vec::new(),
             layout: LayoutConfig::default(),
             keyboard: KeyboardConfig::default(),
+            pointer: crate::config::pointer::PointerConfig::default(),
             key_bindings: default_vt_bindings(),
             env: Vec::new(),
             exec: Vec::new(),
@@ -296,6 +299,7 @@ impl MangoConfig {
             schema::AppliedTargets {
                 layout: &mut self.layout,
                 keyboard: &mut self.keyboard,
+                pointer: &mut self.pointer,
             },
             spec,
             value,
