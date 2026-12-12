@@ -55,10 +55,7 @@ package
 
 
 *Default:*
-
-```nix
-<derivation mango-0.1.0-alpha.1>
-```
+Mango Rust built with the host package set
 
 *Declared by:*
  - [\<mango/nix/nixos-modules\.nix>](https://github.com/mangowm/mango/blob/main/nix/nixos-modules.nix)
@@ -129,10 +126,7 @@ package
 
 
 *Default:*
-
-```nix
-<derivation mango-0.1.0-alpha.1>
-```
+Mango Rust built with the host package set
 
 *Declared by:*
  - [\<mango/nix/hm-modules\.nix>](https://github.com/mangowm/mango/blob/main/nix/hm-modules.nix)
