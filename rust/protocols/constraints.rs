@@ -62,34 +62,42 @@ impl Desktop {
             .surface_under(from)
             .filter(|(s, _)| s == &surface)
             .map(|(_, p)| p);
-        with_pointer_constraint(&surface, pointer, |constraint| {
+        // Smithay holds the surface state and constraint mutex here. Hit testing
+        // visits the same surface tree, so do it only after the callback returns.
+        let mut region = None;
+        let constrained = with_pointer_constraint(&surface, pointer, |constraint| {
             let Some(c) = constraint else {
-                return Some(to);
+                return false;
             };
-            let eligible = origin.is_some_and(|p| {
+            if !origin.is_some_and(|p| {
                 c.region()
                     .is_none_or(|r| r.contains((from - p).to_i32_floor()))
-            });
-            if !eligible {
+            }) {
                 if c.is_active() {
                     c.deactivate();
                 }
-                return Some(to);
+                return false;
             }
             if !c.is_active() {
                 c.activate();
             }
-            match &*c {
-                PointerConstraint::Locked(_) => None,
-                PointerConstraint::Confined(_) => Some(clip_motion(from, to, |point| {
-                    self.surface_under(point).is_some_and(|(s, p)| {
-                        s == surface
-                            && c.region()
-                                .is_none_or(|r| r.contains((point - p).to_i32_floor()))
-                    })
-                })),
+            if let PointerConstraint::Confined(confined) = &*c {
+                region = Some(confined.region().cloned());
             }
-        })
+            true
+        });
+        if !constrained {
+            return Some(to);
+        }
+        let region = region?;
+        Some(clip_motion(from, to, |point| {
+            self.surface_under(point).is_some_and(|(s, p)| {
+                s == surface
+                    && region
+                        .as_ref()
+                        .is_none_or(|r| r.contains((point - p).to_i32_floor()))
+            })
+        }))
     }
 }
 impl PointerConstraintsHandler for Desktop {

@@ -425,7 +425,7 @@ verify_configured_geometry() {
     local cfg_file="$cfg_dir/custom.conf"
     local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
     if [ -n "$host_wayland_display" ]; then
-        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+        host_env=(-u MANGO_INSTANCE_SIGNATURE WAYLAND_DISPLAY="$host_wayland_display")
     fi
 
     if [ "$mode" = "conf" ]; then
@@ -596,7 +596,7 @@ EOF
     "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
     local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
     if [ -n "$host_wayland_display" ]; then
-        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+        host_env=(-u MANGO_INSTANCE_SIGNATURE WAYLAND_DISPLAY="$host_wayland_display")
     fi
     env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
     local sub_pid=$!
@@ -771,7 +771,7 @@ EOF
     "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
     local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
     if [ -n "$host_wayland_display" ]; then
-        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+        host_env=(-u MANGO_INSTANCE_SIGNATURE WAYLAND_DISPLAY="$host_wayland_display")
     fi
     env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
     local sub_pid=$!

@@ -347,5 +347,5 @@ impl smithay::wayland::selection::primary_selection::PrimarySelectionHandler for
     }
 }
 
-smithay::delegate_primary_selection!(Desktop);
+mod primary;
 smithay::delegate_text_input_manager!(Desktop);
