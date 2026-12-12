@@ -7,6 +7,7 @@ Branch: `antigravity/complete-c-parity` (atop `work/integrated-native-rust` `217
 
 | C behavior or integration requirement | Rust entry point | Passing check | Still open |
 |---|---|---|---|
+| Libinput in `src/input/pointer.c` | `rust/backend/devices.rs` and `rust/config/pointer.rs` | Both config formats, invalid setoption preservation, tap mapping, event-mode and scroll constants | Hardware, device-specific rules and click method 0 (unavailable in the safe input binding) |
 | Mouse buttons in `src/config/binding_parse.c` and `src/input/pointer.c` | `mousebind`, `Desktop::dispatch_mouse_binding` and `WindowDrag` | Both shipped formats, mode-specific dispatch, resize anchors on negative coordinates and pause state | Physical buttons, X11 drag and cross-output drag |
 | Output loss and recovery | `ConnectorRetry`, `reconcile_output_pointer` | Bounded retry deadlines and synthetic last-output unplug and reconnect | Live HDMI, DRM page flips and VT recovery |
 | NixOS display manager | `programs.mango.manageSession` | Generated scripts with mock bus and service manager in `rust/test-login-session.sh` | Greeter login, shell startup and logout |

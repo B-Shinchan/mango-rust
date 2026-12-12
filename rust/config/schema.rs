@@ -707,7 +707,11 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     ),
     opt!("repeat_rate", OptionHandling::Applied),
     opt!("repeat_delay", OptionHandling::Applied),
-    opt!("disable_trackpad", DEFER_INPUT, GlobalValueKind::BoolInt),
+    opt!(
+        "disable_trackpad",
+        OptionHandling::Applied,
+        GlobalValueKind::BoolInt
+    ),
     opt!("touch_enable", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!(
         "touch_enable_mouse_emulation",
@@ -755,10 +759,10 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
-    opt!("mouse_scroll_method", DEFER_INPUT),
-    opt!("mouse_scroll_button", DEFER_INPUT),
-    opt!("mouse_click_method", DEFER_INPUT),
-    opt!("mouse_send_events_mode", DEFER_INPUT),
+    opt!("mouse_scroll_method", OptionHandling::Applied),
+    opt!("mouse_scroll_button", OptionHandling::Applied),
+    opt!("mouse_click_method", OptionHandling::Applied),
+    opt!("mouse_send_events_mode", OptionHandling::Applied),
     opt!(
         "trackpad_left_handed",
         OptionHandling::Applied,
@@ -774,12 +778,12 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
-    opt!("trackpad_scroll_method", DEFER_INPUT),
-    opt!("trackpad_scroll_button", DEFER_INPUT),
-    opt!("trackpad_click_method", DEFER_INPUT),
-    opt!("trackpad_send_events_mode", DEFER_INPUT),
-    opt!("send_events_mode", DEFER_INPUT),
-    opt!("button_map", DEFER_INPUT),
+    opt!("trackpad_scroll_method", OptionHandling::Applied),
+    opt!("trackpad_scroll_button", OptionHandling::Applied),
+    opt!("trackpad_click_method", OptionHandling::Applied),
+    opt!("trackpad_send_events_mode", OptionHandling::Applied),
+    opt!("send_events_mode", OptionHandling::Applied),
+    opt!("button_map", OptionHandling::Applied),
     opt!("axis_scroll_factor", OptionHandling::Applied),
     opt!("trackpad_scroll_factor", OptionHandling::Applied),
     // Conf directive / environment / exec keys
@@ -839,6 +843,65 @@ pub(crate) fn parse_and_apply_global(
             let key = spec.name;
             let raw = value.trim();
             match key {
+                "disable_trackpad" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.disable_trackpad = v;
+                    }
+                }
+                "send_events_mode" | "button_map" => {
+                    let max = if key == "button_map" { 1 } else { 2 };
+                    if let Some(v) =
+                        parse_ranged_i32(key, raw, 0, max, file, line, raw_line, errors)
+                    {
+                        if key == "button_map" {
+                            targets.pointer.button_map = v;
+                        } else {
+                            targets.pointer.send_events = v;
+                        }
+                    }
+                }
+                "mouse_scroll_method"
+                | "trackpad_scroll_method"
+                | "mouse_scroll_button"
+                | "trackpad_scroll_button"
+                | "mouse_click_method"
+                | "trackpad_click_method"
+                | "mouse_send_events_mode"
+                | "trackpad_send_events_mode" => {
+                    let (device, field) = key.split_once('_').expect("device option");
+                    let settings = if device == "mouse" {
+                        &mut targets.pointer.mouse
+                    } else {
+                        &mut targets.pointer.trackpad
+                    };
+                    let (min, max) = match field {
+                        "scroll_button" => (272, 279),
+                        "scroll_method" => (0, 4),
+                        _ => (0, 2),
+                    };
+                    if let Some(v) =
+                        parse_ranged_i32(key, raw, min, max, file, line, raw_line, errors)
+                    {
+                        match field {
+                            "scroll_button" => settings.scroll_button = v as u32,
+                            "scroll_method" if v == 3 => errors.record_error(
+                                Some(file),
+                                line,
+                                Some(raw_line),
+                                format!("{key} requires one scroll method (0, 1, 2 or 4)"),
+                            ),
+                            "scroll_method" => settings.scroll_method = v,
+                            // The safe input 0.9 API only exposes ButtonAreas and Clickfinger.
+                            "click_method" if v == 0 => {
+                                return Some(
+                                    "disabling physical click methods is unsupported by the libinput binding",
+                                );
+                            }
+                            "click_method" => settings.click_method = v,
+                            _ => settings.send_events = v,
+                        }
+                    }
+                }
                 "tap_to_click" => {
                     if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
                         targets.pointer.tap = v;

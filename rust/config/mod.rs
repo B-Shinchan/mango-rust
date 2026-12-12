@@ -331,7 +331,7 @@ impl MangoConfig {
             return Err(format!("option '{key}' cannot be applied at runtime"));
         }
         let mut errors = ConfigErrorStore::new();
-        let _ = schema::parse_and_apply_global(
+        let deferred = schema::parse_and_apply_global(
             schema::AppliedTargets {
                 layout: &mut self.layout,
                 keyboard: &mut self.keyboard,
@@ -346,6 +346,9 @@ impl MangoConfig {
         );
         if errors.has_errors() {
             return Err(errors.format_detailed_report());
+        }
+        if let Some(reason) = deferred {
+            return Err(format!("{key}: {reason}"));
         }
         Ok(())
     }

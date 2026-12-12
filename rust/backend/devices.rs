@@ -1,6 +1,8 @@
 //! Build IPC snapshots only when libinput's device set changes.
 use serde_json::{Value, json};
-use smithay::reexports::input::{Device, DeviceCapability};
+use smithay::reexports::input::{
+    ClickMethod, Device, DeviceCapability, ScrollMethod, SendEventsMode, TapButtonMap,
+};
 
 struct Interface<'a, G> {
     group: G,
@@ -100,9 +102,51 @@ fn grouped<'a, G: PartialEq + 'a>(
         .collect()
 }
 
+fn event_mode(mode: i32, disabled: bool) -> SendEventsMode {
+    match (disabled, mode) {
+        (true, _) | (_, 1) => SendEventsMode::DISABLED,
+        (_, 2) => SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE,
+        _ => SendEventsMode::ENABLED,
+    }
+}
+
+fn set_events(dev: &Device, mode: SendEventsMode) {
+    let supported = dev.config_send_events_modes();
+    if !supported.contains(mode) {
+        tracing::warn!(
+            device = dev.name(),
+            ?mode,
+            "unsupported libinput send-events mode"
+        );
+    } else if dev.config_send_events_mode() != mode
+        && let Err(error) = dev.config_send_events_set_mode(mode)
+    {
+        tracing::warn!(
+            device = dev.name(),
+            ?mode,
+            ?error,
+            "libinput rejected send-events mode"
+        );
+    }
+}
+
+fn scroll_method(value: i32) -> ScrollMethod {
+    match value {
+        1 => ScrollMethod::TwoFinger,
+        2 => ScrollMethod::Edge,
+        4 => ScrollMethod::OnButtonDown,
+        _ => ScrollMethod::NoScroll,
+    }
+}
+
 pub(super) fn configure(dev: &mut Device, cfg: crate::config::pointer::PointerConfig) {
     use smithay::reexports::input::AccelProfile;
     if !dev.has_capability(DeviceCapability::Pointer) {
+        if dev.has_capability(DeviceCapability::Touch)
+            || dev.has_capability(DeviceCapability::TabletTool)
+        {
+            set_events(dev, event_mode(cfg.send_events, false));
+        }
         return;
     }
     macro_rules! apply {
@@ -117,7 +161,16 @@ pub(super) fn configure(dev: &mut Device, cfg: crate::config::pointer::PointerCo
             }
         };
     }
-    let settings = if dev.config_tap_finger_count() > 0 {
+    let trackpad = dev.config_tap_finger_count() > 0;
+    let settings = if trackpad {
+        apply!(
+            config_tap_set_button_map,
+            if cfg.button_map == 1 {
+                TapButtonMap::LeftMiddleRight
+            } else {
+                TapButtonMap::LeftRightMiddle
+            }
+        );
         apply!(config_tap_set_enabled, cfg.tap);
         apply!(config_tap_set_drag_enabled, cfg.drag);
         apply!(config_tap_set_drag_lock_enabled, cfg.lock);
@@ -128,6 +181,26 @@ pub(super) fn configure(dev: &mut Device, cfg: crate::config::pointer::PointerCo
     } else {
         cfg.mouse
     };
+    let methods = dev.config_scroll_methods();
+    let method = scroll_method(settings.scroll_method);
+    if methods.contains(&method) || (method == ScrollMethod::NoScroll && !methods.is_empty()) {
+        apply!(config_scroll_set_method, method);
+    }
+    if methods.contains(&ScrollMethod::OnButtonDown) {
+        apply!(config_scroll_set_button, settings.scroll_button);
+    }
+    let click = if settings.click_method == 2 {
+        ClickMethod::Clickfinger
+    } else {
+        ClickMethod::ButtonAreas
+    };
+    if dev.config_click_methods().contains(&click) {
+        apply!(config_click_set_method, click);
+    }
+    set_events(
+        dev,
+        event_mode(settings.send_events, trackpad && cfg.disable_trackpad),
+    );
     if dev.config_scroll_has_natural_scroll() {
         apply!(config_scroll_set_natural_scroll_enabled, settings.natural);
     }
@@ -154,6 +227,19 @@ pub(super) fn configure(dev: &mut Device, cfg: crate::config::pointer::PointerCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn libinput_modes_preserve_disable_override_and_scroll_bit_values() {
+        assert_eq!(event_mode(2, true), SendEventsMode::DISABLED);
+        assert_eq!(
+            event_mode(2, false),
+            SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE
+        );
+        assert_eq!(event_mode(0, false), SendEventsMode::ENABLED);
+        assert_eq!(scroll_method(0), ScrollMethod::NoScroll);
+        assert_eq!(scroll_method(1), ScrollMethod::TwoFinger);
+        assert_eq!(scroll_method(2), ScrollMethod::Edge);
+        assert_eq!(scroll_method(4), ScrollMethod::OnButtonDown);
+    }
     #[test]
     fn group_identity_is_distinct_from_model_and_types_are_unique() {
         let device = |group, types| Interface {
