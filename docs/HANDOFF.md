@@ -2,6 +2,8 @@
 
 Read AGENTS.md and PROJECT-STATE.md. Compare local HEAD and GitHub branch trees before integrating. The two histories have different commit IDs. Use a clean detached checkout of the current remote for independent testing. Preserve the existing reference, candidate and previous logs.
 
+The previous desktop conversation ended at 6f8e26c. Its Antigravity report has already been reconciled in PROJECT-STATE.md. See the desktop recovery entry in ENGINEERING-LOG.md for the historical DRM failure. Use these records first, since desktop cache entries can expire.
+
 ## Next Antigravity assignment · ready for delivery
 
 1. Record SHA and tree, then follow host-verification.md. Run locked tests with and without default features (117 expected each), strict Clippy, login helper and flake checks. Build the package and both options outputs. Save logs outside Git under logs/verify-<sha>.
