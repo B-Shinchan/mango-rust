@@ -25,7 +25,7 @@ use smithay::{
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
         },
-        input::InputEvent,
+        input::{InputBackend, InputEvent},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             Color32F, ImportDma,
@@ -40,6 +40,7 @@ use smithay::{
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
+    desktop::space::SpaceRenderElements,
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -50,7 +51,7 @@ use smithay::{
             timer::{TimeoutAction, Timer},
         },
         drm::control::{Device as ControlDevice, Mode as DrmMode, ModeTypeFlags, connector, crtc},
-        input::{AccelProfile, Device as LibinputDevice, Libinput, SendEventsMode, TapButtonMap},
+        input::Libinput,
         rustix::fs::OFlags,
         wayland_server::{Display, backend::GlobalId},
     },
@@ -64,62 +65,102 @@ use tracing::{debug, error, info, warn};
 
 use super::{OutputSerial, edid::Identity};
 use crate::{
-    backend,
-    config::{AccelProfileConfig, InputConfig, MangoConfig, TapButtonMapConfig},
-    desktop::Desktop,
-    ipc,
+    backend, config::MangoConfig, desktop::Desktop, ipc, layer_shell::LayerPass,
     protocols::ClientState,
-    render::{self, CompositorRenderElement},
 };
 
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
 const CURSOR_SIZE: i32 = 64;
 const CURSOR_ARROW_HEIGHT: i32 = 16;
+const DRM_RESUME_RETRY_DELAY: Duration = Duration::from_millis(100);
+const DRM_RESUME_RETRIES: u8 = 10;
 
 type BackendApi = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
 type NativeRenderer<'a> = MultiRenderer<'a, 'a, BackendApi, BackendApi>;
 type NativeOutputManager = DrmOutputManager<
     GbmAllocator<DrmDeviceFd>,
     GbmFramebufferExporter<DrmDeviceFd>,
-    (),
+    Option<u64>,
     DrmDeviceFd,
 >;
-type NativeDrmOutput =
-    DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+type NativeDrmOutput = DrmOutput<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    Option<u64>,
+    DrmDeviceFd,
+>;
 
 render_elements! {
     pub NativeRenderElements<='a, NativeRenderer<'a>>;
-    Compositor = CompositorRenderElement<NativeRenderer<'a>>,
+    Space = crate::desktop::scene::SceneElement<NativeRenderer<'a>>,
     CursorSurface = WaylandSurfaceRenderElement<NativeRenderer<'a>>,
     CursorMemory = MemoryRenderBufferRenderElement<NativeRenderer<'a>>,
 }
 
+// Keep retrying a failed commit even if no new client or input event arrives.
+// A persistent failure must not spin the event loop at the display refresh rate.
+fn frame_retry_delay(period: Duration, failures: u8) -> Duration {
+    period
+        .max(Duration::from_millis(1))
+        .saturating_mul(1 << failures.min(10))
+        .min(Duration::from_secs(1))
+}
+
 struct OutputSurface {
+    frame_failures: u8,
     output: Output,
     global_id: GlobalId,
     drm_output: NativeDrmOutput,
     connector: connector::Handle,
+    last_lock_frame: Option<u64>,
     pending_frame: bool,
     needs_redraw: bool,
     frame_duration: Duration,
     retry_token: Option<RegistrationToken>,
 }
 
+// A hotplug event can precede usable EDID or seat access. Retry failed
+// connector scans and libinput resume independently. A new event starts a fresh, bounded retry sequence.
+#[derive(Default)]
+struct DeviceRetry {
+    due: Option<Instant>,
+    attempts: u8,
+}
+impl DeviceRetry {
+    fn incomplete(&mut self, now: Instant) {
+        if self.attempts < 5 {
+            self.due = Some(now + Duration::from_millis(100 << self.attempts));
+            self.attempts += 1;
+        } else {
+            self.due = None;
+        }
+    }
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|deadline| now >= deadline) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+}
+
 struct GpuBackend {
+    connector_retry: DeviceRetry,
     drm_output_manager: NativeOutputManager,
     drm_token: RegistrationToken,
     render_node: DrmNode,
     surfaces: HashMap<crtc::Handle, OutputSurface>,
     connectors: HashMap<connector::Handle, crtc::Handle>,
+    resume_retry: Option<(Instant, u8)>,
 }
 
 struct NativeState {
     desktop: Desktop,
     backends: HashMap<DrmNode, GpuBackend>,
     gpu_manager: Rc<RefCell<GpuManager<BackendApi>>>,
+    devices: Vec<smithay::reexports::input::Device>,
     libinput: Libinput,
-    libinput_devices: Vec<LibinputDevice>,
-    applied_input_config: InputConfig,
+    input_retry: DeviceRetry,
     session: LibSeatSession,
     primary_node: DrmNode,
     dmabuf_initialized: bool,
@@ -271,6 +312,23 @@ fn mode_frame_duration(mode: Mode) -> Duration {
     Duration::from_nanos(1_000_000_000_000 / refresh_mhz)
 }
 
+fn connector_is_disconnected(listed: bool, state: Option<connector::State>) -> bool {
+    !listed || state == Some(connector::State::Disconnected)
+}
+
+fn startup_gpu_error(seat: &str, failures: &[String]) -> io::Error {
+    if failures.is_empty() {
+        return io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no DRM devices enumerated on {seat}"),
+        );
+    }
+    io::Error::other(format!(
+        "DRM initialization failed on {seat}: {}",
+        failures.join("; ")
+    ))
+}
+
 fn device_is_primary_kms(dev: u64) -> Result<DrmNode, Box<dyn Error>> {
     let node = DrmNode::from_dev_id(dev)?;
     if node.ty() != NodeType::Primary {
@@ -281,68 +339,6 @@ fn device_is_primary_kms(dev: u64) -> Result<DrmNode, Box<dyn Error>> {
         .into());
     }
     Ok(node)
-}
-
-fn configure_libinput_device(device: &mut LibinputDevice, cfg: &InputConfig) {
-    let is_touchpad = device.config_tap_finger_count() > 0;
-    if is_touchpad {
-        if cfg.disable_trackpad {
-            let _ = device.config_send_events_set_mode(SendEventsMode::DISABLED);
-        } else {
-            let _ = device.config_send_events_set_mode(SendEventsMode::ENABLED);
-        }
-        let _ = device.config_tap_set_enabled(cfg.tap_to_click);
-        let _ = device.config_tap_set_drag_enabled(cfg.tap_and_drag);
-        let _ = device.config_tap_set_drag_lock_enabled(cfg.drag_lock);
-        let map = match cfg.button_map {
-            TapButtonMapConfig::LeftRightMiddle => TapButtonMap::LeftRightMiddle,
-            TapButtonMapConfig::LeftMiddleRight => TapButtonMap::LeftMiddleRight,
-        };
-        let _ = device.config_tap_set_button_map(map);
-        if device.config_scroll_has_natural_scroll() {
-            let _ = device.config_scroll_set_natural_scroll_enabled(cfg.trackpad_natural_scrolling);
-        }
-        if device.config_dwt_is_available() {
-            let _ = device.config_dwt_set_enabled(cfg.trackpad_disable_while_typing);
-        }
-        if device.config_left_handed_is_available() {
-            let _ = device.config_left_handed_set(cfg.trackpad_left_handed);
-        }
-        if device.config_middle_emulation_is_available() {
-            let _ =
-                device.config_middle_emulation_set_enabled(cfg.trackpad_middle_button_emulation);
-        }
-        if device.config_accel_is_available() {
-            if let Some(profile) = cfg.trackpad_accel_profile {
-                let target = match profile {
-                    AccelProfileConfig::Flat => AccelProfile::Flat,
-                    AccelProfileConfig::Adaptive => AccelProfile::Adaptive,
-                };
-                let _ = device.config_accel_set_profile(target);
-            }
-            let _ = device.config_accel_set_speed(cfg.trackpad_accel_speed.clamp(-1.0, 1.0));
-        }
-    } else {
-        if device.config_scroll_has_natural_scroll() {
-            let _ = device.config_scroll_set_natural_scroll_enabled(cfg.mouse_natural_scrolling);
-        }
-        if device.config_left_handed_is_available() {
-            let _ = device.config_left_handed_set(cfg.mouse_left_handed);
-        }
-        if device.config_middle_emulation_is_available() {
-            let _ = device.config_middle_emulation_set_enabled(cfg.mouse_middle_button_emulation);
-        }
-        if device.config_accel_is_available() {
-            if let Some(profile) = cfg.mouse_accel_profile {
-                let target = match profile {
-                    AccelProfileConfig::Flat => AccelProfile::Flat,
-                    AccelProfileConfig::Adaptive => AccelProfile::Adaptive,
-                };
-                let _ = device.config_accel_set_profile(target);
-            }
-            let _ = device.config_accel_set_speed(cfg.mouse_accel_speed.clamp(-1.0, 1.0));
-        }
-    }
 }
 
 impl NativeState {
@@ -388,18 +384,25 @@ impl NativeState {
             })?;
         let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
 
-        let (drm, notifier) = DrmDevice::new(drm_fd.clone(), true)?;
-        let gbm = GbmDevice::new(drm_fd)?;
+        let (drm, notifier) = DrmDevice::new(drm_fd.clone(), true)
+            .map_err(|err| io::Error::other(format!("DRM/KMS device creation failed: {err}")))?;
+        let gbm = GbmDevice::new(drm_fd)
+            .map_err(|err| io::Error::other(format!("GBM device creation failed: {err}")))?;
         let render_node = resolve_render_node(node);
 
         self.gpu_manager
             .borrow_mut()
             .as_mut()
-            .add_node(render_node, gbm.clone())?;
+            .add_node(render_node, gbm.clone())
+            .map_err(|err| {
+                io::Error::other(format!("EGL/GBM renderer registration failed: {err}"))
+            })?;
 
         let formats = {
             let mut gpu = self.gpu_manager.borrow_mut();
-            let renderer = gpu.single_renderer(&render_node)?;
+            let renderer = gpu.single_renderer(&render_node).map_err(|err| {
+                io::Error::other(format!("EGL renderer initialization failed: {err}"))
+            })?;
             renderer.dmabuf_formats()
         };
 
@@ -451,6 +454,8 @@ impl NativeState {
                 render_node,
                 surfaces: HashMap::new(),
                 connectors: HashMap::new(),
+                resume_retry: None,
+                connector_retry: DeviceRetry::default(),
             },
         );
 
@@ -488,6 +493,38 @@ impl NativeState {
         node: DrmNode,
         handle: &LoopHandle<'_, NativeState>,
     ) -> Result<(), Box<dyn Error>> {
+        if let Some(backend) = self.backends.get_mut(&node) {
+            backend.connector_retry = DeviceRetry::default();
+        }
+        self.probe_connectors(node, handle)
+    }
+
+    fn probe_connectors(
+        &mut self,
+        node: DrmNode,
+        handle: &LoopHandle<'_, NativeState>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut incomplete = false;
+        let result = self.probe_outputs(node, handle, &mut incomplete);
+        if (result.is_err() || incomplete)
+            && let Some(backend) = self.backends.get_mut(&node)
+        {
+            backend.connector_retry.incomplete(Instant::now());
+            if backend.connector_retry.due.is_none() {
+                warn!(
+                    "DRM connector retries exhausted for {node}; waiting for hotplug or session activation"
+                );
+            }
+        }
+        result
+    }
+
+    fn probe_outputs(
+        &mut self,
+        node: DrmNode,
+        handle: &LoopHandle<'_, NativeState>,
+        incomplete: &mut bool,
+    ) -> Result<(), Box<dyn Error>> {
         if self.paused {
             return Ok(());
         }
@@ -504,19 +541,23 @@ impl NativeState {
             let mut infos = Vec::with_capacity(res_handles.connectors().len());
             for &conn_handle in res_handles.connectors() {
                 match device.get_connector(conn_handle, true) {
-                    Ok(info) => infos.push((conn_handle, info)),
-                    Err(err) => warn!("failed probing DRM connector {conn_handle:?}: {err}"),
+                    Ok(info) => {
+                        *incomplete |= info.state() == connector::State::Unknown;
+                        infos.push((conn_handle, info));
+                    }
+                    Err(err) => {
+                        *incomplete = true;
+                        warn!("failed probing DRM connector {conn_handle:?}: {err}");
+                    }
                 }
             }
             (res_handles, infos, backend.render_node)
         };
 
-        let mut connected_set = HashSet::new();
-        for (conn_handle, info) in &connector_infos {
-            if info.state() == connector::State::Connected {
-                connected_set.insert(*conn_handle);
-            }
-        }
+        let connector_states: HashMap<_, _> = connector_infos
+            .iter()
+            .map(|(connector, info)| (*connector, info.state()))
+            .collect();
 
         let mut layout_changed = false;
         let disconnected: Vec<(connector::Handle, crtc::Handle)> = self
@@ -526,7 +567,13 @@ impl NativeState {
                 backend
                     .connectors
                     .iter()
-                    .filter(|(conn, _)| !connected_set.contains(conn))
+                    .filter(|(connector, _)| {
+                        // A failed probe or unknown state can be temporary during resume.
+                        connector_is_disconnected(
+                            res_handles.connectors().contains(connector),
+                            connector_states.get(connector).copied(),
+                        )
+                    })
                     .map(|(&conn, &crtc)| (conn, crtc))
                     .collect()
             })
@@ -563,6 +610,7 @@ impl NativeState {
             }
 
             let Some(drm_mode) = select_preferred_drm_mode(info.modes()) else {
+                *incomplete = true;
                 warn!("connector {:?} has no usable display modes", conn_handle);
                 continue;
             };
@@ -637,12 +685,10 @@ impl NativeState {
                     .filter_map(|existing| self.desktop.space.output_geometry(existing))
                     .collect::<Vec<_>>(),
             );
-            let global_id = output.create_global::<Desktop>(&self.desktop.display);
             output.change_current_state(Some(wl_mode), Some(Transform::Normal), None, Some(origin));
             output.set_preferred(wl_mode);
-            self.desktop.space.map_output(&output, origin);
 
-            let init_result = {
+            let init_result = (|| -> Result<_, Box<dyn Error>> {
                 let mut gpu = self.gpu_manager.borrow_mut();
                 let mut renderer = if self.primary_node == render_node {
                     gpu.single_renderer(&render_node)?
@@ -654,7 +700,7 @@ impl NativeState {
                     NativeRenderElements<'_>,
                 > = DrmOutputRenderElements::new();
                 let backend = self.backends.get_mut(&node).expect("backend exists");
-                backend.drm_output_manager.initialize_output(
+                Ok(backend.drm_output_manager.initialize_output(
                     crtc_handle,
                     drm_mode,
                     &[conn_handle],
@@ -662,11 +708,13 @@ impl NativeState {
                     None,
                     &mut renderer,
                     &empty_elements,
-                )
-            };
+                )?)
+            })();
 
             match init_result {
                 Ok(drm_output) => {
+                    let global_id = output.create_global::<Desktop>(&self.desktop.display);
+                    self.desktop.space.map_output(&output, origin);
                     info!(
                         "initialized DRM output {} ({}x{}@{}mHz at {},{})",
                         name, wl_mode.size.w, wl_mode.size.h, wl_mode.refresh, origin.x, origin.y
@@ -681,9 +729,11 @@ impl NativeState {
                                 global_id,
                                 drm_output,
                                 connector: conn_handle,
+                                last_lock_frame: None,
                                 pending_frame: false,
                                 needs_redraw: true,
                                 frame_duration: mode_frame_duration(wl_mode),
+                                frame_failures: 0,
                                 retry_token: None,
                             },
                         );
@@ -691,8 +741,7 @@ impl NativeState {
                     layout_changed = true;
                 }
                 Err(err) => {
-                    self.desktop.space.unmap_output(&output);
-                    self.desktop.display.remove_global::<Desktop>(global_id);
+                    *incomplete = true;
                     warn!("failed initializing DRM output {name}: {err}");
                 }
             }
@@ -706,6 +755,18 @@ impl NativeState {
 
     fn send_frame_callbacks(&self, output: &Output) {
         let elapsed = self.clock.elapsed();
+        if self.desktop.session_lock.active() {
+            if let Some(surface) = self.desktop.session_lock.surface(output) {
+                smithay::desktop::utils::send_frames_surface_tree(
+                    surface,
+                    output,
+                    elapsed,
+                    Some(Duration::ZERO),
+                    |_, _| Some(output.clone()),
+                );
+            }
+            return;
+        }
         for window in self.desktop.space.elements() {
             window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
                 Some(output.clone())
@@ -722,6 +783,9 @@ impl NativeState {
     ) {
         match event {
             DrmEvent::VBlank(crtc_handle) => {
+                if self.paused {
+                    return;
+                }
                 let (output, needs_redraw) = {
                     let Some(backend) = self.backends.get_mut(&node) else {
                         return;
@@ -729,9 +793,21 @@ impl NativeState {
                     let Some(surface) = backend.surfaces.get_mut(&crtc_handle) else {
                         return;
                     };
+                    if !surface.pending_frame {
+                        return;
+                    }
                     surface.pending_frame = false;
-                    if let Err(err) = surface.drm_output.frame_submitted() {
-                        warn!("frame_submitted failed on {:?}: {err}", surface.connector);
+                    match surface.drm_output.frame_submitted() {
+                        Ok(Some(generation)) if !self.paused => self
+                            .desktop
+                            .session_lock
+                            .presented(&surface.output, generation),
+                        Err(err) => {
+                            warn!("frame_submitted failed on {:?}: {err}", surface.connector);
+                            Self::schedule_retry(surface, node, crtc_handle, handle);
+                            return;
+                        }
+                        _ => {}
                     }
                     (surface.output.clone(), surface.needs_redraw)
                 };
@@ -753,13 +829,27 @@ impl NativeState {
         match event {
             SessionEvent::PauseSession => {
                 info!("pausing DRM/libinput session");
-                self.paused = true;
+                // Discard events collected under the previous DRM master.
+                self.drm_events.clear();
+                self.scheduled_redraws.clear();
+                self.input_retry = DeviceRetry::default();
                 self.libinput.suspend();
                 let time = self.clock.elapsed().as_millis() as u32;
-                self.desktop.release_host_input(time);
+                pause_native_session(
+                    &mut self.desktop,
+                    &mut self.paused,
+                    &mut self.input_events,
+                    time,
+                );
                 for backend in self.backends.values_mut() {
+                    backend.resume_retry = None;
+                    backend.connector_retry = DeviceRetry::default();
                     backend.drm_output_manager.pause();
                     for surface in backend.surfaces.values_mut() {
+                        if let Some(token) = surface.retry_token.take() {
+                            handle.remove(token);
+                        }
+                        surface.frame_failures = 0;
                         surface.pending_frame = false;
                     }
                 }
@@ -767,27 +857,96 @@ impl NativeState {
             SessionEvent::ActivateSession => {
                 info!("activating DRM/libinput session");
                 self.paused = false;
+                self.input_events.clear();
                 let nodes: Vec<_> = self.backends.keys().copied().collect();
-                for backend in self.backends.values_mut() {
-                    if let Err(err) = backend.drm_output_manager.activate(true) {
-                        error!("failed activating DRM output manager: {err}");
-                    }
-                    for surface in backend.surfaces.values_mut() {
-                        surface.drm_output.reset_buffers();
-                        surface.pending_frame = false;
-                        surface.needs_redraw = true;
-                    }
-                }
                 for node in nodes {
-                    if let Err(err) = self.scan_connectors(node, handle) {
-                        warn!("failed rescanning connectors on {node} after resume: {err}");
-                    }
+                    self.resume_drm_device(node, DRM_RESUME_RETRIES, handle);
                 }
-                if self.libinput.resume().is_err() {
-                    warn!("libinput.resume() failed after session activation");
-                }
+                self.input_retry = DeviceRetry::default();
+                self.resume_input();
             }
         }
+    }
+
+    fn resume_input(&mut self) {
+        if self.libinput.resume().is_ok() {
+            self.input_retry = DeviceRetry::default();
+            return;
+        }
+        self.input_retry.incomplete(Instant::now());
+        if self.input_retry.due.is_some() {
+            warn!("libinput resume failed after VT activation, retrying");
+        } else {
+            error!("libinput still unavailable after five retries on the active VT");
+        }
+    }
+
+    fn resume_drm_device(
+        &mut self,
+        node: DrmNode,
+        retries: u8,
+        handle: &LoopHandle<'_, NativeState>,
+    ) -> bool {
+        let Some(backend) = self.backends.get_mut(&node) else {
+            return false;
+        };
+        backend.resume_retry = None;
+        if let Err(err) = backend.drm_output_manager.activate(true) {
+            // Smithay marks the device active before resetting its connectors.
+            backend.drm_output_manager.pause();
+            if retries > 0
+                && matches!(&err, DrmError::Access(access) if access.source.kind() == io::ErrorKind::PermissionDenied)
+            {
+                debug!("DRM access on {node} is not ready after session activation: {err}");
+                backend.resume_retry = Some((Instant::now() + DRM_RESUME_RETRY_DELAY, retries - 1));
+            } else {
+                error!("failed activating DRM output manager on {node}: {err}");
+            }
+            return false;
+        }
+        for surface in backend.surfaces.values_mut() {
+            surface.drm_output.reset_buffers();
+            surface.pending_frame = false;
+            surface.needs_redraw = true;
+        }
+        if let Err(err) = self.scan_connectors(node, handle) {
+            warn!("failed rescanning connectors on {node} after resume: {err}");
+        }
+        debug!("resumed DRM device {node}");
+        true
+    }
+
+    fn retry_drm_devices(&mut self, now: Instant, handle: &LoopHandle<'_, NativeState>) -> bool {
+        if self.paused {
+            return false;
+        }
+        let ready: Vec<_> = self
+            .backends
+            .iter()
+            .filter_map(|(&node, backend)| {
+                let (deadline, retries) = backend.resume_retry?;
+                (now >= deadline).then_some((node, retries))
+            })
+            .collect();
+        let probes: Vec<_> = self
+            .backends
+            .iter_mut()
+            .filter_map(|(&node, backend)| {
+                (backend.resume_retry.is_none() && backend.connector_retry.take_due(now))
+                    .then_some(node)
+            })
+            .collect();
+        let mut redraw = false;
+        for node in probes {
+            if let Err(err) = self.probe_connectors(node, handle) {
+                warn!("DRM connector rescan on {node} failed: {err}");
+            }
+            redraw = true;
+        }
+        for (node, retries) in ready {
+            redraw |= self.resume_drm_device(node, retries, handle);
+        }
+        redraw
     }
 
     fn schedule_retry(
@@ -799,7 +958,11 @@ impl NativeState {
         if surface.retry_token.is_some() {
             return;
         }
-        let timer = Timer::from_duration(surface.frame_duration);
+        let delay = frame_retry_delay(surface.frame_duration, surface.frame_failures);
+        surface.frame_failures = surface.frame_failures.saturating_add(1);
+        surface.needs_redraw = true;
+        surface.drm_output.reset_buffers();
+        let timer = Timer::from_duration(delay);
         match handle.insert_source(timer, move |_, _, state| {
             state.scheduled_redraws.push((node, crtc_handle));
             TimeoutAction::Drop
@@ -868,11 +1031,61 @@ impl NativeState {
             }
         }
 
-        elements.extend(
-            render::collect_output_render_elements(renderer, desktop, output)
-                .into_iter()
-                .map(NativeRenderElements::Compositor),
-        );
+        if let Some(bounds) = desktop.space.output_geometry(output) {
+            let origin = bounds.loc;
+            let wrap_layer =
+                |element| NativeRenderElements::Space(SpaceRenderElements::Surface(element));
+            if desktop.session_lock.active() {
+                if let Some(surface) = desktop.session_lock.surface(output) {
+                    let tree: Vec<WaylandSurfaceRenderElement<NativeRenderer<'a>>> =
+                        render_elements_from_surface_tree(
+                            renderer,
+                            surface,
+                            (0, 0),
+                            output_scale,
+                            1.0,
+                            Kind::Unspecified,
+                        );
+                    elements.extend(tree.into_iter().map(wrap_layer));
+                }
+                return elements;
+            }
+            let fullscreen = desktop.fullscreen_window(output);
+            let front = if fullscreen.is_some() {
+                LayerPass::Overlay
+            } else {
+                LayerPass::Above
+            };
+            elements.extend(
+                desktop
+                    .layers
+                    .render_elements(renderer, output, origin, front)
+                    .into_iter()
+                    .map(wrap_layer),
+            );
+            if let Some(window) = fullscreen {
+                elements.extend(
+                    desktop
+                        .fullscreen_elements(renderer, output, window, origin)
+                        .into_iter()
+                        .map(wrap_layer),
+                );
+            } else {
+                elements.extend(
+                    desktop
+                        .scene(renderer, output)
+                        .into_iter()
+                        .map(NativeRenderElements::Space),
+                );
+                elements.extend(
+                    desktop
+                        .layers
+                        .render_elements(renderer, output, origin, LayerPass::Below)
+                        .into_iter()
+                        .map(wrap_layer),
+                );
+            }
+        }
         elements
     }
 
@@ -892,10 +1105,16 @@ impl NativeState {
             let Some(backend) = self.backends.get_mut(&node) else {
                 return Ok(());
             };
+            if !backend.drm_output_manager.device().is_active() {
+                return Ok(());
+            }
             let Some(surface) = backend.surfaces.get_mut(&crtc_handle) else {
                 return Ok(());
             };
-            if surface.pending_frame {
+            if surface.pending_frame
+                || (surface.retry_token.is_some()
+                    && surface.last_lock_frame == self.desktop.session_lock.frame())
+            {
                 surface.needs_redraw = true;
                 return Ok(());
             }
@@ -921,7 +1140,17 @@ impl NativeState {
             .get_mut(&crtc_handle)
             .expect("surface exists");
 
-        let clear_color = render::clear_color_for_output(&self.desktop, &output);
+        let clear_color = if self.desktop.session_lock.active()
+            || self.desktop.fullscreen_window(&output).is_some()
+        {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            self.desktop.config.layout.root_color.to_premultiplied()
+        };
+        if surface.last_lock_frame != self.desktop.session_lock.frame() {
+            surface.drm_output.reset_buffers();
+            surface.last_lock_frame = self.desktop.session_lock.frame();
+        }
         let frame_res = surface.drm_output.render_frame(
             &mut renderer,
             &elements,
@@ -937,8 +1166,12 @@ impl NativeState {
                     {
                         let _ = elem.sync.wait();
                     }
-                    match surface.drm_output.queue_frame(()) {
+                    match surface
+                        .drm_output
+                        .queue_frame(self.desktop.session_lock.frame())
+                    {
                         Ok(()) => {
+                            surface.frame_failures = 0;
                             surface.pending_frame = true;
                             surface.needs_redraw = false;
                         }
@@ -950,16 +1183,18 @@ impl NativeState {
                             surface.pending_frame = false;
                         }
                         Err(err) => {
-                            send_frames_now = true;
+                            Self::schedule_retry(surface, node, crtc_handle, handle);
                             warn!("queue_frame failed on {node} {:?}: {err}", crtc_handle);
                         }
                     }
                 } else {
                     surface.needs_redraw = false;
+                    surface.frame_failures = 0;
                     send_frames_now = !surface.pending_frame;
                 }
             }
             Err(err) => {
+                Self::schedule_retry(surface, node, crtc_handle, handle);
                 warn!("render_frame failed on {node} {:?}: {err}", crtc_handle);
             }
         }
@@ -1038,8 +1273,27 @@ pub(crate) fn run_with_readiness(
     )?;
 
     let mut ipc = ipc::Server::bind(&handle)?;
-    handle.insert_source(input_backend, |event, _, state| {
-        state.input_events.push(event);
+    // Track hotplug even while paused. Discarding queued key events on VT
+    // handoff must not discard the corresponding device removal.
+    let mut applied_pointer = desktop.config.pointer;
+    handle.insert_source(input_backend, move |event, _, state| {
+        let devices = &mut state.devices;
+        match &event {
+            InputEvent::DeviceAdded { device } if !devices.contains(device) => {
+                let mut added = device.clone();
+                super::devices::configure(&mut added, state.desktop.config.pointer);
+                devices.push(added);
+                state.desktop.input_devices = super::devices::snapshot(devices);
+            }
+            InputEvent::DeviceRemoved { device } => {
+                devices.retain(|known| known != device);
+                state.desktop.input_devices = super::devices::snapshot(devices);
+            }
+            _ => {}
+        }
+        if !state.paused {
+            state.input_events.push(event);
+        }
     })?;
     handle.insert_source(session_notifier, |event, _, state| {
         state.session_events.push(event);
@@ -1050,14 +1304,13 @@ pub(crate) fn run_with_readiness(
         state.running = false;
     })?;
 
-    let applied_input_config = desktop.config.input.clone();
     let mut state = NativeState {
+        devices: Vec::new(),
         desktop,
         backends: HashMap::new(),
         gpu_manager,
         libinput,
-        libinput_devices: Vec::new(),
-        applied_input_config,
+        input_retry: DeviceRetry::default(),
         session,
         primary_node,
         dmabuf_initialized: false,
@@ -1082,25 +1335,27 @@ pub(crate) fn run_with_readiness(
         }
     }
 
+    let mut failures = Vec::new();
     for (device_id, path) in initial_devices {
         if let Err(err) = state.device_added(device_id, &path, &handle) {
-            debug!("ignoring DRM device {}: {err}", path.display());
+            let failure = format!("{}: {err}", path.display());
+            warn!("DRM initialization on {failure}");
+            failures.push(failure);
         }
+    }
+    if state.backends.is_empty() {
+        return Err(startup_gpu_error(&seat_name, &failures).into());
+    }
+    if state.backends.values().all(|gpu| gpu.surfaces.is_empty()) {
+        warn!("DRM initialized on {seat_name} without a usable output; waiting for hotplug");
     }
     handle.insert_source(udev, |event, _, state| {
         state.udev_events.push(event);
     })?;
 
-    if state.backends.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no active DRM/KMS GPU devices could be initialized",
-        )
-        .into());
-    }
-
     let mut x11 = crate::x11::Runtime::start(&state.desktop, &handle);
     state.desktop.set_session_env(
+        crate::backend::BackendKind::Native,
         socket_name.clone(),
         ipc.path().to_path_buf(),
         x11.display().map(OsString::from),
@@ -1112,7 +1367,7 @@ pub(crate) fn run_with_readiness(
         &socket_name,
         ipc.path(),
         x11.display(),
-        &state.desktop.config.env,
+        &state.desktop.spawn_environment(),
     )?;
     println!("WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     println!("MANGO_INSTANCE_SIGNATURE={}", ipc.path().display());
@@ -1124,8 +1379,18 @@ pub(crate) fn run_with_readiness(
     state.render_all(&handle);
 
     while state.running && !state.desktop.should_quit() {
+        let idle_timeout = state.desktop.poll_idle(Instant::now());
         display.flush_clients()?;
-        event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
+        let repeat_timeout = (!state.paused)
+            .then(|| state.desktop.next_shortcut_repeat_timeout(Instant::now()))
+            .flatten();
+        let dispatch_timeout = Some(repeat_timeout.map_or(Duration::from_millis(16), |d| {
+            d.min(Duration::from_millis(16))
+        }));
+        event_loop.dispatch(
+            dispatch_timeout.into_iter().chain(idle_timeout).min(),
+            &mut state,
+        )?;
 
         let mut redraw_all = x11.dispatch(&mut state.desktop);
         let session_events = std::mem::take(&mut state.session_events);
@@ -1136,6 +1401,10 @@ pub(crate) fn run_with_readiness(
                 redraw_all = true;
             }
         }
+        if !state.paused && state.input_retry.take_due(Instant::now()) {
+            state.resume_input();
+        }
+        redraw_all |= state.retry_drm_devices(Instant::now(), &handle);
 
         let udev_events = std::mem::take(&mut state.udev_events);
         if !udev_events.is_empty() {
@@ -1146,9 +1415,8 @@ pub(crate) fn run_with_readiness(
         }
 
         for client in state.clients.drain(..) {
-            let _ = display
-                .handle()
-                .insert_client(client, Arc::new(ClientState::default()));
+            let client_state = Arc::new(ClientState::for_connection(&client));
+            let _ = display.handle().insert_client(client, client_state);
         }
 
         if std::mem::take(&mut state.wayland) {
@@ -1156,40 +1424,36 @@ pub(crate) fn run_with_readiness(
             redraw_all = true;
         }
 
-        let input_events = std::mem::take(&mut state.input_events);
-        if !input_events.is_empty() {
-            for event in input_events {
-                match &event {
-                    InputEvent::DeviceAdded { device } => {
-                        let mut dev = device.clone();
-                        configure_libinput_device(&mut dev, &state.desktop.config.input);
-                        debug!("libinput device added and configured: {:?}", dev);
-                        state.libinput_devices.push(dev);
-                    }
-                    InputEvent::DeviceRemoved { device } => {
-                        debug!("libinput device removed: {:?}", device);
-                        state.libinput_devices.retain(|existing| existing != device);
-                    }
-                    _ => {}
-                }
-                state.desktop.input(event);
-                if let Some(vt) = state.desktop.take_pending_vt()
-                    && let Err(err) = state.session.change_vt(vt)
-                {
-                    warn!("failed switching to VT {vt}: {err}");
-                }
+        if !state.paused && !state.desktop.session_lock.active() && !state.input_events.is_empty() {
+            ipc.publish_device_events(
+                state
+                    .input_events
+                    .iter()
+                    .filter_map(super::devices::event_info),
+                &handle,
+            );
+        }
+        let (input_redraw, pending_vts) = process_native_input_and_repeats(
+            &mut state.desktop,
+            state.paused,
+            &mut state.input_events,
+            Instant::now(),
+        );
+        redraw_all |= input_redraw;
+        for vt in pending_vts {
+            if let Err(err) = state.session.change_vt(vt) {
+                warn!("failed switching to VT {vt}: {err}");
             }
-            redraw_all = true;
         }
 
         let mut ipc_events = std::mem::take(&mut state.ipc_events);
         if ipc.process(&mut ipc_events, &mut state.desktop, &handle) {
             redraw_all = true;
         }
-        if state.applied_input_config != state.desktop.config.input {
-            state.applied_input_config = state.desktop.config.input.clone();
-            for dev in &mut state.libinput_devices {
-                configure_libinput_device(dev, &state.applied_input_config);
+        if !state.paused && applied_pointer != state.desktop.config.pointer {
+            applied_pointer = state.desktop.config.pointer;
+            for device in &mut state.devices {
+                super::devices::configure(device, applied_pointer);
             }
         }
         ipc.publish(&state.desktop, &handle);
@@ -1214,6 +1478,7 @@ pub(crate) fn run_with_readiness(
         }
 
         if redraw_all {
+            state.desktop.sync_taskbars();
             state.render_all(&handle);
         }
     }
@@ -1225,9 +1490,107 @@ pub(crate) fn run_with_readiness(
     Ok(())
 }
 
+fn pause_native_session<I: InputBackend>(
+    desktop: &mut Desktop,
+    paused: &mut bool,
+    input_events: &mut Vec<InputEvent<I>>,
+    time: u32,
+) {
+    *paused = true;
+    input_events.clear();
+    desktop.release_host_input(time);
+}
+
+fn process_native_input_and_repeats<I: InputBackend>(
+    desktop: &mut Desktop,
+    paused: bool,
+    input_events: &mut Vec<InputEvent<I>>,
+    now: Instant,
+) -> (bool, Vec<i32>)
+where
+    I::Device: std::fmt::Debug,
+{
+    let queued = std::mem::take(input_events);
+    if paused {
+        return (false, Vec::new());
+    }
+    let mut redraw = false;
+    let mut pending_vts = Vec::new();
+    if !queued.is_empty() {
+        for event in queued {
+            match &event {
+                InputEvent::DeviceAdded { device } => {
+                    debug!("libinput device added: {:?}", device);
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    debug!("libinput device removed: {:?}", device);
+                }
+                _ => {}
+            }
+            desktop.input(event);
+            if let Some(vt) = desktop.take_pending_vt() {
+                pending_vts.push(vt);
+            }
+        }
+        redraw = true;
+    }
+    if desktop.process_shortcut_repeats(now) {
+        redraw = true;
+        if let Some(vt) = desktop.take_pending_vt() {
+            pending_vts.push(vt);
+        }
+    }
+    (redraw, pending_vts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_retry_preserves_deadline_and_stops_after_five_attempts() {
+        let mut retry = DeviceRetry::default();
+        let mut now = Instant::now();
+        assert!(!retry.take_due(now));
+        for millis in [100, 200, 400, 800, 1600] {
+            retry.incomplete(now);
+            now += Duration::from_millis(millis);
+            assert!(!retry.take_due(now - Duration::from_millis(1)));
+            assert!(retry.take_due(now));
+            assert!(!retry.take_due(now));
+        }
+        retry.incomplete(now);
+        assert!(!retry.take_due(now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn frame_failure_backoff_is_bounded_even_after_counter_saturation() {
+        let period = Duration::from_millis(16);
+        assert_eq!(frame_retry_delay(period, 0), period);
+        assert_eq!(frame_retry_delay(period, 2), period * 4);
+        assert_eq!(frame_retry_delay(period, u8::MAX), Duration::from_secs(1));
+        assert_eq!(
+            frame_retry_delay(Duration::ZERO, 0),
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn gpu_startup_reports_each_failed_stage_separately_from_empty_seat() {
+        assert_eq!(
+            startup_gpu_error("seat1", &[]).kind(),
+            io::ErrorKind::NotFound
+        );
+        let failures = [
+            "card0: libseat open denied".into(),
+            "card1: EGL renderer initialization failed".into(),
+        ];
+        let err = startup_gpu_error("seat0", &failures);
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        for detail in failures {
+            assert!(err.to_string().contains(&detail));
+        }
+    }
 
     fn crtc(raw: u32) -> crtc::Handle {
         crtc::Handle::from(std::num::NonZeroU32::new(raw).unwrap())
@@ -1241,6 +1604,17 @@ mod tests {
             connector_name(connector::Interface::EmbeddedDisplayPort, 1),
             "eDP-1"
         );
+    }
+
+    #[test]
+    fn transient_connector_probe_failure_preserves_the_mapped_output() {
+        use connector::State;
+
+        assert!(!connector_is_disconnected(true, None));
+        assert!(!connector_is_disconnected(true, Some(State::Unknown)));
+        assert!(!connector_is_disconnected(true, Some(State::Connected)));
+        assert!(connector_is_disconnected(true, Some(State::Disconnected)));
+        assert!(connector_is_disconnected(false, None));
     }
 
     #[test]
@@ -1345,5 +1719,246 @@ mod tests {
         assert_eq!(&pixels[inner..inner + 4], &[255, 255, 255, 255]);
         let padding = ((CURSOR_SIZE - 1) * CURSOR_SIZE * 4) as usize;
         assert_eq!(&pixels[padding..padding + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn queued_input_cannot_restart_shortcut_repeat_after_drm_session_pause() {
+        use std::{fs, path::PathBuf};
+
+        use smithay::{
+            backend::input::{
+                Device, DeviceCapability, Event as InputEventTrait, KeyState, KeyboardKeyEvent,
+                Keycode, UnusedEvent,
+            },
+            output::{Output, PhysicalProperties, Subpixel},
+            reexports::wayland_server::Display,
+        };
+
+        use crate::tags::TagSet;
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct TestDevice;
+
+        impl Device for TestDevice {
+            fn id(&self) -> String {
+                "test-kbd".to_owned()
+            }
+
+            fn name(&self) -> String {
+                "Test Keyboard".to_owned()
+            }
+
+            fn has_capability(&self, capability: DeviceCapability) -> bool {
+                capability == DeviceCapability::Keyboard
+            }
+
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+
+            fn syspath(&self) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        #[derive(Debug)]
+        struct TestKeyEvent {
+            code: Keycode,
+            state: KeyState,
+            time_usec: u64,
+        }
+
+        struct TestInputBackend;
+
+        impl InputBackend for TestInputBackend {
+            type Device = TestDevice;
+            type KeyboardKeyEvent = TestKeyEvent;
+            type PointerAxisEvent = UnusedEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = UnusedEvent;
+            type GestureSwipeUpdateEvent = UnusedEvent;
+            type GestureSwipeEndEvent = UnusedEvent;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        impl InputEventTrait<TestInputBackend> for TestKeyEvent {
+            fn time(&self) -> u64 {
+                self.time_usec
+            }
+
+            fn device(&self) -> TestDevice {
+                TestDevice
+            }
+        }
+
+        impl KeyboardKeyEvent<TestInputBackend> for TestKeyEvent {
+            fn key_code(&self) -> Keycode {
+                self.code
+            }
+
+            fn state(&self) -> KeyState {
+                self.state
+            }
+
+            fn count(&self) -> u32 {
+                1
+            }
+        }
+
+        const KC_LALT: Keycode = Keycode::new(64);
+        const KC_J: Keycode = Keycode::new(44);
+        const KC_K: Keycode = Keycode::new(45);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("native-pause.conf");
+        fs::write(
+            &cfg_path,
+            "repeat_rate=40\nrepeat_delay=150\nbind=ALT,j,switch_layout\nbind=ALT,k,view,2\n",
+        )
+        .unwrap();
+        let cfg = crate::config::MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+        let display = Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
+        let output = Output::new(
+            "DP-1".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Mango".into(),
+                model: "Test".into(),
+            },
+        );
+        output.create_global::<Desktop>(&desktop.display);
+        desktop.space.map_output(&output, (0, 0));
+        desktop.apply_tag_rules_for_output(&output);
+        let initial_layout = desktop.layout_for("DP-1", 0);
+
+        let t0 = Instant::now();
+        let mut paused = false;
+        let mut queued: Vec<InputEvent<TestInputBackend>> = vec![
+            InputEvent::Keyboard {
+                event: TestKeyEvent {
+                    code: KC_LALT,
+                    state: KeyState::Pressed,
+                    time_usec: 10_000,
+                },
+            },
+            InputEvent::Keyboard {
+                event: TestKeyEvent {
+                    code: KC_J,
+                    state: KeyState::Pressed,
+                    time_usec: 20_000,
+                },
+            },
+        ];
+
+        // While active, Alt+j fires once and arms shortcut repeat.
+        let (redraw, _) = process_native_input_and_repeats(&mut desktop, paused, &mut queued, t0);
+        assert!(redraw);
+        let layout_after_press = desktop.layout_for("DP-1", 0);
+        assert_ne!(layout_after_press, initial_layout);
+        assert!(desktop.next_shortcut_repeat_timeout(t0).is_some());
+
+        // DRM session pause arrives while queued key events are still waiting in the batch.
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_K,
+                state: KeyState::Pressed,
+                time_usec: 30_000,
+            },
+        });
+        pause_native_session(&mut desktop, &mut paused, &mut queued, 35);
+        assert!(paused);
+        assert!(queued.is_empty());
+        assert_eq!(desktop.next_shortcut_repeat_timeout(t0), None);
+        assert_eq!(desktop.view_for("DP-1"), TagSet::single(0));
+
+        // Even if late libinput events were queued while paused, draining must drop them and
+        // never restart repeat or fire the binding.
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_LALT,
+                state: KeyState::Pressed,
+                time_usec: 40_000,
+            },
+        });
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_K,
+                state: KeyState::Pressed,
+                time_usec: 50_000,
+            },
+        });
+        let (paused_redraw, _) = process_native_input_and_repeats(
+            &mut desktop,
+            paused,
+            &mut queued,
+            t0 + Duration::from_millis(200),
+        );
+        assert!(!paused_redraw);
+        assert!(queued.is_empty());
+        assert_eq!(desktop.layout_for("DP-1", 0), layout_after_press);
+        assert_eq!(desktop.view_for("DP-1"), TagSet::single(0));
+        assert_eq!(
+            desktop.next_shortcut_repeat_timeout(t0 + Duration::from_millis(200)),
+            None
+        );
+
+        // Resuming the session without new physical presses must stay idle (no stale replay).
+        paused = false;
+        let (resume_redraw, _) = process_native_input_and_repeats(
+            &mut desktop,
+            paused,
+            &mut queued,
+            t0 + Duration::from_millis(300),
+        );
+        assert!(!resume_redraw);
+        assert_eq!(desktop.layout_for("DP-1", 0), layout_after_press);
+        assert_eq!(desktop.view_for("DP-1"), TagSet::single(0));
+        assert_eq!(
+            desktop.next_shortcut_repeat_timeout(t0 + Duration::from_millis(300)),
+            None
+        );
+
+        // Fresh input after resume works normally again.
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_LALT,
+                state: KeyState::Pressed,
+                time_usec: 310_000,
+            },
+        });
+        queued.push(InputEvent::Keyboard {
+            event: TestKeyEvent {
+                code: KC_K,
+                state: KeyState::Pressed,
+                time_usec: 320_000,
+            },
+        });
+        let (fresh_redraw, _) = process_native_input_and_repeats(
+            &mut desktop,
+            paused,
+            &mut queued,
+            t0 + Duration::from_millis(320),
+        );
+        assert!(fresh_redraw);
+        assert_eq!(desktop.view_for("DP-1"), TagSet::single(1));
     }
 }

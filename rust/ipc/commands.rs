@@ -153,7 +153,7 @@ impl Query {
                     .collect();
                 json!({ "layers": layers })
             }
-            Self::Devices => json!({ "devices": [] }),
+            Self::Devices => json!({ "devices": desktop.input_devices }),
             Self::Monitor(name) => named_output(desktop, name).map_or_else(
                 || error("monitor not found"),
                 |output| monitor(desktop, output),
@@ -176,7 +176,8 @@ impl Query {
                 json!({
                     "monitor": name, "tag_index": number,
                     "is_active": desktop.view_for(name).intersects(tag),
-                    "is_urgent": false, "client_count": client_count_for(desktop, name, tag),
+                    "is_urgent": tag_is_urgent(desktop, name, tag),
+                    "client_count": client_count_for(desktop, name, tag),
                     "focused_client": desktop.focused_for(name)
                         .and_then(|window| desktop.mapped_windows().find(|e| &e.window == window))
                         .is_some_and(|entry| entry.tags.intersects(tag)),
@@ -218,6 +219,9 @@ impl Query {
     }
 
     pub(super) fn watch(&self, desktop: &Desktop) -> Option<Value> {
+        if matches!(self, Self::Devices) {
+            return Some(json!({"name": null, "type": null}));
+        }
         if matches!(self, Self::Focused) && desktop.focused().is_none() {
             return Some(json!({ "id": null, "title": null, "appid": null }));
         }
@@ -261,6 +265,14 @@ fn focused_client(desktop: &Desktop) -> Option<&ClientWindow> {
         .find(|entry| &entry.window == focused)
 }
 
+fn tag_is_urgent(desktop: &Desktop, output_name: &str, tags: TagSet) -> bool {
+    desktop.mapped_windows().any(|entry| {
+        entry.urgent
+            && entry.output_name.as_deref() == Some(output_name)
+            && entry.tags.intersects(tags)
+    })
+}
+
 fn tags_for(desktop: &Desktop, output_name: &str) -> Vec<Value> {
     let view = desktop.view_for(output_name);
     (0..desktop.config.layout.tag_count)
@@ -269,7 +281,7 @@ fn tags_for(desktop: &Desktop, output_name: &str) -> Vec<Value> {
             json!({
                 "index": index + 1,
                 "is_active": view.intersects(tag),
-                "is_urgent": false,
+                "is_urgent": tag_is_urgent(desktop, output_name, tag),
                 "layout": desktop.layout_for(output_name, index).ipc_fields().1,
                 "client_count": client_count_for(desktop, output_name, tag),
             })
@@ -356,6 +368,7 @@ fn client(desktop: &Desktop, entry: &ClientWindow) -> Value {
             .intersects(entry.tags);
     json!({
         "id": entry.id, "pid": pid, "title": title, "appid": appid,
+        "foreign_toplevel_id": entry.foreign_toplevel_id(),
         "monitor": monitor_name,
         "tags": if entry.minimized() { Vec::new() } else { entry.tags.numbers().collect::<Vec<_>>() },
         "is_xwayland": is_xwayland,
@@ -448,6 +461,21 @@ mod tests {
             Request::parse("get all-devices"),
             Ok(Request::Get(Query::Devices))
         ));
+    }
+
+    #[test]
+    fn device_watch_starts_without_a_triggering_device() {
+        let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new(display.handle()).unwrap();
+        desktop.input_devices.push(json!({"name":"USB"}));
+        assert_eq!(
+            Query::Devices.read(&desktop),
+            json!({"devices":[{"name":"USB"}]})
+        );
+        assert_eq!(
+            Query::Devices.watch(&desktop),
+            Some(json!({"name":null,"type":null}))
+        );
     }
 
     #[test]

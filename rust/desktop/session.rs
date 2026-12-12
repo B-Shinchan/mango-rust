@@ -9,55 +9,40 @@ impl Desktop {
     pub(crate) fn set_key_mode(&mut self, mode: &str) {
         let trimmed = mode.trim();
         if !trimmed.is_empty() {
-            self.key_mode = trimmed.chars().take(27).collect();
+            let next: String = trimmed.chars().take(27).collect();
+            if next != self.key_mode {
+                self.key_mode = next;
+                self.shortcut_repeat = None;
+            }
         }
     }
 
-    pub(crate) fn run_startup_commands(&self) {
-        for cmd in &self.config.exec {
-            launch_spawn_shell(
-                cmd,
-                self.wayland_socket.as_deref(),
-                self.ipc_socket_path.as_deref(),
-                self.x11_display.as_deref(),
-                &self.config.env,
-            );
-        }
-        for cmd in &self.config.exec_once {
-            launch_spawn_shell(
-                cmd,
-                self.wayland_socket.as_deref(),
-                self.ipc_socket_path.as_deref(),
-                self.x11_display.as_deref(),
-                &self.config.env,
-            );
+    pub(crate) fn run_startup_commands(&mut self) {
+        self.run_reload_exec_commands();
+        for cmd in self.config.exec_once.clone() {
+            self.spawn_command(&cmd, true);
         }
     }
 
-    pub(crate) fn run_reload_exec_commands(&self) {
-        for cmd in &self.config.exec {
-            launch_spawn_shell(
-                cmd,
-                self.wayland_socket.as_deref(),
-                self.ipc_socket_path.as_deref(),
-                self.x11_display.as_deref(),
-                &self.config.env,
-            );
+    pub(crate) fn run_reload_exec_commands(&mut self) {
+        for cmd in self.config.exec.clone() {
+            self.spawn_command(&cmd, true);
         }
     }
 
-    pub(crate) fn spawn_command(&self, command: &str, via_shell: bool) {
+    pub(crate) fn spawn_command(&mut self, command: &str, via_shell: bool) {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return;
         }
+        let env = self.spawn_environment();
         if via_shell {
             launch_spawn_shell(
                 trimmed,
                 self.wayland_socket.as_deref(),
                 self.ipc_socket_path.as_deref(),
                 self.x11_display.as_deref(),
-                &self.config.env,
+                &env,
             );
         } else {
             launch_spawn(
@@ -65,7 +50,7 @@ impl Desktop {
                 self.wayland_socket.as_deref(),
                 self.ipc_socket_path.as_deref(),
                 self.x11_display.as_deref(),
-                &self.config.env,
+                &env,
             );
         }
     }
@@ -92,6 +77,9 @@ impl Desktop {
         action: DispatchAction,
         target_client: Option<u64>,
     ) -> Result<(), String> {
+        if self.session_lock.active() {
+            return Err("session locked".into());
+        }
         if let Some(id) = target_client
             && !self.mapped_windows().any(|entry| entry.id == id)
         {
@@ -146,6 +134,8 @@ impl Desktop {
             DispatchAction::FocusStack(backwards) => self.cycle_focus(backwards),
             DispatchAction::ResizeWin(width, height) => self.resize_focused(width, height),
             DispatchAction::MoveWin(x, y) => self.move_focused(x, y),
+            DispatchAction::ToggleRenderBorder => self.toggle_render_border(),
+            DispatchAction::SwitchKeyboardLayout => self.switch_keyboard_layout(),
             DispatchAction::ToggleFloating => self.toggle_floating(),
             DispatchAction::ToggleAllFloating => self.toggle_all_floating(),
             DispatchAction::Minimize => self.minimize_focused(),
@@ -173,9 +163,6 @@ impl Desktop {
                 self.reload_config(path.as_deref().map(std::path::Path::new))?;
             }
             DispatchAction::SetOption(key, value) => self.set_option(&key, &value)?,
-            DispatchAction::MoveResize(mode) => self.start_compositor_drag(mode, 0),
-            DispatchAction::ToggleRenderBorder => self.toggle_render_border(),
-            DispatchAction::SwitchKeyboardLayout => self.switch_keyboard_layout(),
             DispatchAction::Spawn(cmd, via_shell) => self.spawn_command(&cmd, via_shell),
             DispatchAction::SpawnOnEmpty(cmd, tags) => self.spawn_on_empty(&cmd, tags),
             DispatchAction::SetKeyMode(mode) => self.set_key_mode(&mode),

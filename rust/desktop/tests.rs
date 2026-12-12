@@ -371,9 +371,7 @@ fn live_config_shrinks_views_and_reapplies_monitor_rules() {
     assert_eq!(desktop.layout_for("DP-1", 3), Layout::Monocle);
     assert_eq!(desktop.output_states.master_settings_for("DP-1", 3).0, 3);
     assert_eq!(desktop.layout_for("DP-1", 30), Layout::Tile);
-    assert!(desktop.set_option("focus_on_activate", "0").is_ok());
-    assert!(!desktop.config.layout.focus_on_activate);
-    assert!(desktop.set_option("blur_radius", "5").is_err());
+    assert!(desktop.set_option("focus_on_activate", "0").is_err());
 }
 
 fn tap_key(desktop: &mut Desktop, code: Keycode, time: &mut u32) {
@@ -641,11 +639,24 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
 
     use smithay::reexports::wayland_server::Display;
     use wayland_client::{
-        Connection, Dispatch, QueueHandle, delegate_noop,
+        Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
         globals::{GlobalListContents, registry_queue_init},
-        protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+        protocol::{
+            wl_buffer, wl_compositor, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+            wl_surface,
+        },
     };
-    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_protocols::{
+        ext::foreign_toplevel_list::v1::client::{
+            ext_foreign_toplevel_handle_v1 as foreign_handle,
+            ext_foreign_toplevel_list_v1 as foreign_list,
+        },
+        xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+    };
+    use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+        zwlr_foreign_toplevel_handle_v1 as task_window,
+        zwlr_foreign_toplevel_manager_v1 as task_list,
+    };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct WindowSnap {
@@ -654,6 +665,7 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
         floating: bool,
         tags: Vec<usize>,
         has_float_geometry: bool,
+        foreign_toplevel_id: String,
     }
 
     enum ServerCmd {
@@ -665,6 +677,116 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
     #[derive(Default)]
     struct Client {
         configured: usize,
+        close_requests: usize,
+        toplevels: std::collections::HashMap<wayland_client::backend::ObjectId, ForeignWindow>,
+        task_windows:
+            std::collections::HashMap<task_window::ZwlrForeignToplevelHandleV1, TaskWindow>,
+        task_list_finished: bool,
+    }
+    #[derive(Default)]
+    struct ForeignWindow {
+        id: String,
+        title: String,
+        app_id: String,
+        done: usize,
+    }
+    #[derive(Default)]
+    struct TaskWindow {
+        title: String,
+        app_id: String,
+        states: Vec<u32>,
+        output: Option<wl_output::WlOutput>,
+        closed: bool,
+    }
+    impl TaskWindow {
+        fn has(&self, state: task_window::State) -> bool {
+            self.states.contains(&u32::from(state))
+        }
+    }
+    impl Dispatch<task_list::ZwlrForeignToplevelManagerV1, ()> for Client {
+        fn event(
+            client: &mut Self,
+            _: &task_list::ZwlrForeignToplevelManagerV1,
+            event: task_list::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, task_list::Event::Finished) {
+                client.task_list_finished = true;
+            }
+        }
+
+        wayland_client::event_created_child!(Client, task_list::ZwlrForeignToplevelManagerV1, [
+            task_list::EVT_TOPLEVEL_OPCODE => (task_window::ZwlrForeignToplevelHandleV1, ()),
+        ]);
+    }
+    impl Dispatch<task_window::ZwlrForeignToplevelHandleV1, ()> for Client {
+        fn event(
+            client: &mut Self,
+            handle: &task_window::ZwlrForeignToplevelHandleV1,
+            event: task_window::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let entry = client.task_windows.entry(handle.clone()).or_default();
+            match event {
+                task_window::Event::Title { title } => entry.title = title,
+                task_window::Event::AppId { app_id } => entry.app_id = app_id,
+                task_window::Event::State { state } => {
+                    entry.states = state
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_ne_bytes)
+                        .collect();
+                }
+                task_window::Event::OutputEnter { output } => entry.output = Some(output),
+                task_window::Event::OutputLeave { .. } => entry.output = None,
+                task_window::Event::Closed => entry.closed = true,
+                _ => {}
+            }
+        }
+    }
+    impl Dispatch<foreign_list::ExtForeignToplevelListV1, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &foreign_list::ExtForeignToplevelListV1,
+            _: foreign_list::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+
+        wayland_client::event_created_child!(Client, foreign_list::ExtForeignToplevelListV1, [
+            foreign_list::EVT_TOPLEVEL_OPCODE => (foreign_handle::ExtForeignToplevelHandleV1, ()),
+        ]);
+    }
+    impl Dispatch<foreign_handle::ExtForeignToplevelHandleV1, ()> for Client {
+        fn event(
+            client: &mut Self,
+            handle: &foreign_handle::ExtForeignToplevelHandleV1,
+            event: foreign_handle::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let entry = client.toplevels.entry(handle.id()).or_default();
+            match event {
+                foreign_handle::Event::Identifier { identifier } => entry.id = identifier,
+                foreign_handle::Event::Title { title } => entry.title = title,
+                foreign_handle::Event::AppId { app_id } => entry.app_id = app_id,
+                foreign_handle::Event::Done => entry.done += 1,
+                foreign_handle::Event::Closed => {
+                    client.toplevels.remove(&handle.id());
+                    handle.destroy();
+                }
+                _ => {}
+            }
+        }
     }
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Client {
         fn event(
@@ -711,7 +833,22 @@ fn window_rules_assign_float_tags_and_once_to_mapped_xdg_clients() {
     delegate_noop!(Client: ignore wl_shm::WlShm);
     delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
     delegate_noop!(Client: ignore wl_buffer::WlBuffer);
-    delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(Client: ignore wl_seat::WlSeat);
+    delegate_noop!(Client: ignore wl_output::WlOutput);
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+        fn event(
+            client: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, xdg_toplevel::Event::Close) {
+                client.close_requests += 1;
+            }
+        }
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("window-rules.conf");
@@ -744,6 +881,7 @@ window_rule=title:broken,is_floating:1
         let mut display = Display::<Desktop>::new().unwrap();
         let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
         let output = synthetic_output("HDMI-A-1", 0);
+        output.create_global::<Desktop>(&display.handle());
         desktop.space.map_output(&output, (0, 0));
         desktop.apply_tag_rules_for_output(&output);
         desktop.output_states.set_active("HDMI-A-1".into());
@@ -757,6 +895,7 @@ window_rule=title:broken,is_floating:1
         ready_tx.send(()).unwrap();
         loop {
             display.dispatch_clients(&mut desktop).unwrap();
+            desktop.sync_taskbars();
             display.flush_clients().unwrap();
             match cmd_rx.recv_timeout(Duration::from_millis(1)) {
                 Ok(ServerCmd::Snapshot(reply)) => {
@@ -770,6 +909,7 @@ window_rule=title:broken,is_floating:1
                                 floating: entry.floating,
                                 tags: entry.tags.numbers().collect(),
                                 has_float_geometry: entry.float_geometry.is_some(),
+                                foreign_toplevel_id: entry.foreign_toplevel_id().unwrap(),
                             }
                         })
                         .collect();
@@ -834,7 +974,8 @@ window_rule=title:broken,is_floating:1
         (surface, xdg_surface, toplevel)
     };
 
-    let _w1 = spawn_mapped_window(Some("org.test.FloatApp"), Some("Player"));
+    let (surface, xdg_surface, toplevel) =
+        spawn_mapped_window(Some("org.test.FloatApp"), Some("Player"));
     let _w2 = spawn_mapped_window(Some("org.test.TaggedApp"), Some("Alpha Omega"));
     assert_eq!(current_tags(), TagSet::parse("2|3").unwrap());
     let _w3 = spawn_mapped_window(Some("org.test.TaggedApp"), Some("Other"));
@@ -901,80 +1042,701 @@ window_rule=title:broken,is_floating:1
     assert!(once3.floating);
     assert_eq!(once3.tags, vec![2]);
 
+    // A list bound after mapping reports all existing windows and their current metadata.
+    let _list: foreign_list::ExtForeignToplevelListV1 = globals.bind(&handle, 1..=1, ()).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.toplevels.len(), after.len());
+    let id = &float_app.foreign_toplevel_id;
+    let find_handle = |client: &Client| {
+        client
+            .toplevels
+            .iter()
+            .find_map(|(handle, entry)| (entry.id == *id).then(|| handle.clone()))
+            .unwrap()
+    };
+    let original_handle = find_handle(&client);
+    let original = &client.toplevels[&original_handle];
+    assert_eq!(original.title, "Player");
+    assert_eq!(original.app_id, "org.test.FloatApp");
+    assert_eq!(original.done, 1);
+
+    let seat: wl_seat::WlSeat = globals.bind(&handle, 1..=1, ()).unwrap();
+    let taskbar: task_list::ZwlrForeignToplevelManagerV1 =
+        globals.bind(&handle, 2..=2, ()).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.task_windows.len(), after.len());
+    let task_for_title = |client: &Client, title: &str| {
+        client
+            .task_windows
+            .iter()
+            .find(|(_, window)| window.title == title && !window.closed)
+            .map(|(handle, _)| handle.clone())
+            .unwrap()
+    };
+    let task = task_for_title(&client, "Player");
+    // Panels may bind wl_output after the manager.
+    let output: wl_output::WlOutput = globals.bind(&handle, 1..=1, ()).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.task_windows[&task].output.as_ref(), Some(&output));
+
+    task.set_maximized();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.task_windows[&task].has(task_window::State::Maximized));
+    task.set_minimized();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.task_windows[&task].has(task_window::State::Minimized));
+    task.activate(&seat);
+    queue.roundtrip(&mut client).unwrap();
+    let restored = &client.task_windows[&task];
+    assert!(!restored.has(task_window::State::Minimized));
+    assert!(restored.has(task_window::State::Maximized));
+    assert!(restored.has(task_window::State::Activated));
+    assert_eq!(current_tags(), TagSet::FIRST);
+
+    task.unset_maximized();
+    task.set_fullscreen(Some(&output));
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.task_windows[&task].has(task_window::State::Fullscreen));
+    assert!(!client.task_windows[&task].has(task_window::State::Maximized));
+    task.unset_fullscreen();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(!client.task_windows[&task].has(task_window::State::Fullscreen));
+
+    toplevel.set_title("Renamed player".into());
+    toplevel.set_app_id("org.test.Renamed".into());
+    queue.roundtrip(&mut client).unwrap();
+    let renamed = &client.toplevels[&original_handle];
+    assert_eq!(renamed.id, *id);
+    assert_eq!(renamed.title, "Renamed player");
+    assert_eq!(renamed.app_id, "org.test.Renamed");
+    assert!(renamed.done > 1);
+    assert_eq!(client.task_windows[&task].title, "Renamed player");
+    assert_eq!(client.task_windows[&task].app_id, "org.test.Renamed");
+
+    surface.attach(None, 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(!client.toplevels.contains_key(&original_handle));
+    assert!(client.task_windows[&task].closed);
+
+    let before = client.configured;
+    toplevel.set_title("Mapped again".into());
+    surface.commit();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.configured > before);
+    assert_eq!(client.toplevels.len(), after.len() - 1);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.toplevels.len(), after.len());
+    let remapped = client
+        .toplevels
+        .values()
+        .find(|entry| {
+            !after
+                .iter()
+                .any(|window| window.foreign_toplevel_id == entry.id)
+        })
+        .unwrap();
+    assert_eq!(remapped.done, 1);
+    assert!(
+        snapshot()
+            .iter()
+            .any(|window| window.foreign_toplevel_id == remapped.id)
+    );
+
+    let new_task = task_for_title(&client, "Mapped again");
+    assert_ne!(task, new_task);
+    task.close();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.close_requests, 0);
+    task.destroy();
+    taskbar.stop();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.task_list_finished);
+    new_task.close();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.close_requests, 1);
+    assert!(!client.task_windows[&new_task].closed);
+
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.toplevels.len(), after.len() - 1);
+    assert!(client.task_windows[&new_task].closed);
+
     drop(cmd_tx);
     server.join().unwrap();
 }
 
 #[test]
-fn non_key_bindings_render_border_and_layout_switching_work_at_runtime() {
+fn shortcut_repeat_fires_after_delay_and_cadence_and_stops_on_release() {
+    const KC_LALT: Keycode = Keycode::new(64);
+    const KC_J: Keycode = Keycode::new(44);
+    const KC_P: Keycode = Keycode::new(33);
+
     let dir = tempfile::tempdir().unwrap();
-    let cfg_path = dir.path().join("bindings.conf");
+    let cfg_path = dir.path().join("repeat.conf");
     fs::write(
         &cfg_path,
         "\
-xkb_rules_layout=us,de
-tag_rule=id:2,no_render_border:1
-axis_bind_apply_timeout=100
-axisbind=NONE,DOWN,view,2,0
-axisbind=NONE,UP,view,1,0
-gesturebind=none,right,3,view,3,0
-switchbind=fold,toggle_render_border
+repeat_rate=50
+repeat_delay=200
+bind=ALT,j,incnmaster,1
+bindp=ALT,p,incnmaster,10
 ",
     )
     .unwrap();
-    let cfg = MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
-    assert!(
-        !cfg.errors.has_errors(),
-        "{}",
-        cfg.errors.format_detailed_report()
-    );
+    let cfg = crate::config::MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+    assert!(!cfg.errors.has_errors());
 
-    let mut display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
     let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
-    let output = synthetic_output("DP-1", 0);
+    let output = synthetic_output("HDMI-A-1", 0);
     desktop.space.map_output(&output, (0, 0));
     desktop.apply_tag_rules_for_output(&output);
+    desktop.output_states.set_active("HDMI-A-1".into());
 
-    // Tag 1 renders borders by default; tag 2 disabled via tag_rule.no_render_border.
-    assert!(desktop.render_borders_for("DP-1", 0));
-    assert!(!desktop.render_borders_for("DP-1", 1));
+    let base_master = desktop.output_states.master_settings_for("HDMI-A-1", 0).0;
+    let t0 = Instant::now();
 
-    // Switch binding toggles render borders on active tag 1.
-    assert!(desktop.trigger_switch_binding(crate::config::binding::SwitchEventKind::Fold));
-    assert!(!desktop.render_borders_for("DP-1", 0));
-    desktop.toggle_render_border();
-    assert!(desktop.render_borders_for("DP-1", 0));
-
-    // Axis binding switches to tag 2 and debounces rapid repeated ticks within timeout.
-    assert!(desktop.trigger_axis_binding(crate::config::binding::AxisDirection::Down, 1_000));
-    assert_eq!(desktop.view_for("DP-1"), TagSet::single(1));
-    assert!(desktop.trigger_axis_binding(crate::config::binding::AxisDirection::Up, 1_050));
+    // Press Alt+j: fires once immediately and arms repeat for repeat_delay (200ms).
+    desktop.key_at(KC_LALT, KeyState::Pressed, 100, t0);
+    desktop.key_at(KC_J, KeyState::Pressed, 110, t0);
     assert_eq!(
-        desktop.view_for("DP-1"),
-        TagSet::single(1),
-        "axis bind inside debounce window must be suppressed"
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 1
     );
-    assert!(desktop.trigger_axis_binding(crate::config::binding::AxisDirection::Up, 1_150));
-    assert_eq!(desktop.view_for("DP-1"), TagSet::single(0));
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t0),
+        Some(Duration::from_millis(200))
+    );
 
-    // Gesture binding switches to tag 3.
-    assert!(desktop.trigger_gesture_binding(3, crate::config::binding::GestureDirection::Right));
-    assert_eq!(desktop.view_for("DP-1"), TagSet::single(2));
+    // Before repeat_delay: must not repeat.
+    assert!(!desktop.process_shortcut_repeats(t0 + Duration::from_millis(199)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 1
+    );
 
-    // Keyboard layout switching cycles between configured layouts.
-    assert_eq!(desktop.keyboard_layout_abbr(), "us");
-    desktop.switch_keyboard_layout();
-    assert_eq!(desktop.keyboard_layout_abbr(), "de");
-    desktop.switch_keyboard_layout();
-    assert_eq!(desktop.keyboard_layout_abbr(), "us");
+    // At repeat_delay (200ms): fires repeat #1 and re-arms for 1000/50 = 20ms.
+    assert!(desktop.process_shortcut_repeats(t0 + Duration::from_millis(200)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 2
+    );
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t0 + Duration::from_millis(200)),
+        Some(Duration::from_millis(20))
+    );
 
-    // Visual and input options update cleanly via runtime set_option.
-    desktop.set_option("border_px", "7").unwrap();
-    desktop.set_option("shadows", "1").unwrap();
-    desktop.set_option("tap_to_click", "0").unwrap();
-    assert_eq!(desktop.config.visual.border_px, 7);
-    assert!(desktop.config.visual.shadows);
-    assert!(!desktop.config.input.tap_to_click);
+    // Before next interval (219ms): must not fire.
+    assert!(!desktop.process_shortcut_repeats(t0 + Duration::from_millis(219)));
 
-    let _ = display.flush_clients();
+    // At 220ms: fires repeat #2.
+    assert!(desktop.process_shortcut_repeats(t0 + Duration::from_millis(220)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 3
+    );
+
+    // Even after a large stall (e.g. +200ms), a single wakeup executes one repeat tick.
+    assert!(desktop.process_shortcut_repeats(t0 + Duration::from_millis(420)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 4
+    );
+
+    // Releasing the bound key disarms shortcut repeat immediately.
+    desktop.key_at(
+        KC_J,
+        KeyState::Released,
+        530,
+        t0 + Duration::from_millis(430),
+    );
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t0 + Duration::from_millis(430)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t0 + Duration::from_millis(600)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 4
+    );
+
+    // Releasing modifier while bound key stays held also disarms shortcut repeat.
+    let t1 = t0 + Duration::from_millis(700);
+    desktop.key_at(KC_J, KeyState::Pressed, 700, t1);
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 5
+    );
+    assert!(desktop.next_shortcut_repeat_timeout(t1).is_some());
+    desktop.key_at(
+        KC_LALT,
+        KeyState::Released,
+        750,
+        t1 + Duration::from_millis(50),
+    );
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t1 + Duration::from_millis(50)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t1 + Duration::from_millis(500)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 5
+    );
+    desktop.key_at(
+        KC_J,
+        KeyState::Released,
+        800,
+        t1 + Duration::from_millis(100),
+    );
+
+    // bindp (`pass`) runs once on initial press and never arms compositor repeat.
+    let t2 = t0 + Duration::from_secs(2);
+    desktop.key_at(KC_LALT, KeyState::Pressed, 2000, t2);
+    desktop.key_at(KC_P, KeyState::Pressed, 2010, t2);
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 15
+    );
+    assert_eq!(desktop.next_shortcut_repeat_timeout(t2), None);
+    assert!(!desktop.process_shortcut_repeats(t2 + Duration::from_secs(1)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 15
+    );
+}
+
+#[test]
+fn shortcut_repeat_respects_bindn_focus_loss_key_mode_and_config_reload() {
+    const KC_LALT: Keycode = Keycode::new(64);
+    const KC_LSUPER: Keycode = Keycode::new(133);
+    const KC_J: Keycode = Keycode::new(44);
+    const KC_N: Keycode = Keycode::new(57);
+    const KC_R: Keycode = Keycode::new(27);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("repeat-edge.conf");
+    fs::write(
+        &cfg_path,
+        "\
+repeat_rate=40
+repeat_delay=150
+bind=ALT,j,incnmaster,1
+bindn=ALT,n,incnmaster,1
+bindr=SUPER,Super_L,setlayout,grid
+bind=ALT,r,setkeymode,resize
+key_mode=resize
+bind=ALT,r,incnmaster,10
+",
+    )
+    .unwrap();
+    let cfg = crate::config::MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+    assert!(!cfg.errors.has_errors());
+
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
+    let output = synthetic_output("HDMI-A-1", 0);
+    desktop.space.map_output(&output, (0, 0));
+    desktop.apply_tag_rules_for_output(&output);
+    desktop.output_states.set_active("HDMI-A-1".into());
+
+    let base_master = desktop.output_states.master_settings_for("HDMI-A-1", 0).0;
+    let t0 = Instant::now();
+
+    // 1. bindn fires once on press, does not arm timer repeat, and ignores duplicate press.
+    desktop.key_at(KC_LALT, KeyState::Pressed, 10, t0);
+    desktop.key_at(KC_N, KeyState::Pressed, 20, t0);
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 1
+    );
+    assert_eq!(desktop.next_shortcut_repeat_timeout(t0), None);
+    assert!(!desktop.process_shortcut_repeats(t0 + Duration::from_millis(500)));
+    desktop.key_at(KC_N, KeyState::Pressed, 30, t0 + Duration::from_millis(200));
+    desktop.key_at(
+        KC_N,
+        KeyState::Released,
+        40,
+        t0 + Duration::from_millis(220),
+    );
+    desktop.key_at(
+        KC_LALT,
+        KeyState::Released,
+        50,
+        t0 + Duration::from_millis(230),
+    );
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 1
+    );
+
+    // 2. Host focus loss clears held repeat and cancels pending bindr release tap.
+    let t1 = t0 + Duration::from_secs(1);
+    desktop.key_at(KC_LALT, KeyState::Pressed, 1000, t1);
+    desktop.key_at(KC_J, KeyState::Pressed, 1010, t1);
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 2
+    );
+    assert!(desktop.next_shortcut_repeat_timeout(t1).is_some());
+    desktop.release_host_input(1050);
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t1 + Duration::from_millis(50)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t1 + Duration::from_millis(500)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 2
+    );
+
+    // Hold Super_L (bindr) and lose host focus: bindr tap must NOT trigger.
+    let t2 = t0 + Duration::from_secs(2);
+    desktop.key_at(KC_LSUPER, KeyState::Pressed, 2000, t2);
+    desktop.release_host_input(2050);
+    assert_eq!(desktop.layout_for("HDMI-A-1", 0), Layout::Tile);
+
+    // 3. Key-mode change while a key is held stops repeat (including setkeymode key itself).
+    let t3 = t0 + Duration::from_secs(3);
+    desktop.key_at(KC_LALT, KeyState::Pressed, 3000, t3);
+    desktop.key_at(KC_R, KeyState::Pressed, 3010, t3);
+    assert_eq!(desktop.key_mode, "resize");
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 2
+    );
+    assert_eq!(desktop.next_shortcut_repeat_timeout(t3), None);
+    assert!(!desktop.process_shortcut_repeats(t3 + Duration::from_millis(500)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 2
+    );
+    desktop.key_at(
+        KC_R,
+        KeyState::Released,
+        3520,
+        t3 + Duration::from_millis(510),
+    );
+    desktop.key_at(
+        KC_LALT,
+        KeyState::Released,
+        3530,
+        t3 + Duration::from_millis(520),
+    );
+    desktop.set_key_mode("default");
+
+    // Switching key_mode externally while another repeating binding is held stops it too.
+    let t4 = t0 + Duration::from_secs(4);
+    desktop.key_at(KC_LALT, KeyState::Pressed, 4000, t4);
+    desktop.key_at(KC_J, KeyState::Pressed, 4010, t4);
+    assert!(desktop.process_shortcut_repeats(t4 + Duration::from_millis(150)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 4
+    );
+    desktop.set_key_mode("resize");
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t4 + Duration::from_millis(160)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t4 + Duration::from_millis(400)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 4
+    );
+    desktop.key_at(
+        KC_J,
+        KeyState::Released,
+        4410,
+        t4 + Duration::from_millis(410),
+    );
+    desktop.key_at(
+        KC_LALT,
+        KeyState::Released,
+        4420,
+        t4 + Duration::from_millis(420),
+    );
+    desktop.set_key_mode("default");
+
+    // 4. Config reload while held: failed reload keeps working repeat; successful reload disarms it.
+    let t5 = t0 + Duration::from_secs(5);
+    desktop.key_at(KC_LALT, KeyState::Pressed, 5000, t5);
+    desktop.key_at(KC_J, KeyState::Pressed, 5010, t5);
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 5
+    );
+    fs::write(&cfg_path, "bind=BADMOD,j,quit\n").unwrap();
+    assert!(desktop.reload_config(None).is_err());
+    assert!(desktop.process_shortcut_repeats(t5 + Duration::from_millis(150)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 6
+    );
+
+    fs::write(
+        &cfg_path,
+        "repeat_rate=40\nrepeat_delay=150\nbind=ALT,j,view,2\n",
+    )
+    .unwrap();
+    desktop.reload_config(None).unwrap();
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t5 + Duration::from_millis(160)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t5 + Duration::from_millis(400)));
+    assert_eq!(desktop.view_for("HDMI-A-1"), TagSet::single(0));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        base_master + 6
+    );
+}
+
+#[test]
+fn shortcut_repeat_cancels_on_keymap_and_repeat_changes_and_preserves_chain_termination() {
+    const KC_LALT: Keycode = Keycode::new(64);
+    const KC_C: Keycode = Keycode::new(54);
+    const KC_G: Keycode = Keycode::new(42);
+    const KC_J: Keycode = Keycode::new(44);
+    const KC_K: Keycode = Keycode::new(45);
+    const KC_Y: Keycode = Keycode::new(29);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("keymap-repeat.conf");
+    let base_conf = "\
+xkb_rules_layout=us
+repeat_rate=40
+repeat_delay=150
+binds=ALT,j,incnmaster,1
+bindc=ALT,k,incnmaster,1
+bindc=ALT,k,incnmaster,2
+bindc=ALT,c,incnmaster,1
+bindc=ALT,c,setkeymode,resize
+bindc=ALT,c,incnmaster,50
+bindc=ALT,g,reload_config
+bindc=ALT,g,incnmaster,50
+bind=ALT,y,setoption,xkb_rules_layout,fr
+";
+    fs::write(&cfg_path, base_conf).unwrap();
+    let cfg = crate::config::MangoConfig::load_for_check(Some(&cfg_path)).unwrap();
+    assert!(!cfg.errors.has_errors());
+
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new_with_config(display.handle(), cfg).unwrap();
+    let output = synthetic_output("HDMI-A-1", 0);
+    desktop.space.map_output(&output, (0, 0));
+    desktop.apply_tag_rules_for_output(&output);
+    desktop.output_states.set_active("HDMI-A-1".into());
+
+    let mut expected_master = desktop.output_states.master_settings_for("HDMI-A-1", 0).0;
+    let t0 = Instant::now();
+
+    // 1. Non-terminating `bindc` chain repeats all chained actions together.
+    desktop.key_at(KC_LALT, KeyState::Pressed, 10, t0);
+    desktop.key_at(KC_K, KeyState::Pressed, 20, t0);
+    expected_master += 3;
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+    assert!(desktop.process_shortcut_repeats(t0 + Duration::from_millis(150)));
+    expected_master += 3;
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+    desktop.key_at(
+        KC_K,
+        KeyState::Released,
+        190,
+        t0 + Duration::from_millis(160),
+    );
+
+    // 2. Dispatch-chain termination at SetKeyMode stops trailing `bindc` and disarms repeat.
+    let t1 = t0 + Duration::from_millis(300);
+    desktop.key_at(KC_C, KeyState::Pressed, 300, t1);
+    expected_master += 1;
+    assert_eq!(desktop.key_mode, "resize");
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+    assert_eq!(desktop.next_shortcut_repeat_timeout(t1), None);
+    assert!(!desktop.process_shortcut_repeats(t1 + Duration::from_millis(300)));
+    desktop.key_at(
+        KC_C,
+        KeyState::Released,
+        620,
+        t1 + Duration::from_millis(310),
+    );
+    desktop.set_key_mode("default");
+
+    // 3. Dispatch-chain termination at ReloadConfig stops trailing `bindc` and disarms repeat.
+    let t2 = t0 + Duration::from_millis(800);
+    desktop.key_at(KC_G, KeyState::Pressed, 800, t2);
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+    assert_eq!(desktop.next_shortcut_repeat_timeout(t2), None);
+    assert!(!desktop.process_shortcut_repeats(t2 + Duration::from_millis(300)));
+    desktop.key_at(
+        KC_G,
+        KeyState::Released,
+        1120,
+        t2 + Duration::from_millis(310),
+    );
+
+    // 4. Changing XKB keymap via setoption cancels a held repeat (including binds).
+    let t3 = t0 + Duration::from_secs(2);
+    desktop.key_at(KC_J, KeyState::Pressed, 2000, t3);
+    expected_master += 1;
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+    assert!(desktop.process_shortcut_repeats(t3 + Duration::from_millis(150)));
+    expected_master += 1;
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+    desktop.set_option("xkb_rules_layout", "de").unwrap();
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t3 + Duration::from_millis(160)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t3 + Duration::from_millis(400)));
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+    desktop.key_at(
+        KC_J,
+        KeyState::Released,
+        2410,
+        t3 + Duration::from_millis(410),
+    );
+
+    // Holding a key bound to `setoption,xkb_rules_layout,...` itself must not arm repeat.
+    let t4 = t0 + Duration::from_secs(3);
+    desktop.key_at(KC_Y, KeyState::Pressed, 3000, t4);
+    assert_eq!(desktop.config.keyboard.layout, "fr");
+    assert_eq!(desktop.next_shortcut_repeat_timeout(t4), None);
+    assert!(!desktop.process_shortcut_repeats(t4 + Duration::from_millis(300)));
+    desktop.key_at(
+        KC_Y,
+        KeyState::Released,
+        3310,
+        t4 + Duration::from_millis(310),
+    );
+
+    // 5. Changing repeat_rate or repeat_delay via setoption cancels a held repeat;
+    //    invalid setoption values fail without cancelling the active repeat.
+    let t5 = t0 + Duration::from_secs(4);
+    desktop.key_at(KC_J, KeyState::Pressed, 4000, t5);
+    expected_master += 1;
+    assert!(desktop.set_option("repeat_rate", "0").is_err());
+    assert!(desktop.process_shortcut_repeats(t5 + Duration::from_millis(150)));
+    expected_master += 1;
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+    desktop.set_option("repeat_rate", "80").unwrap();
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t5 + Duration::from_millis(160)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t5 + Duration::from_millis(400)));
+    desktop.key_at(
+        KC_J,
+        KeyState::Released,
+        4410,
+        t5 + Duration::from_millis(410),
+    );
+
+    let t6 = t0 + Duration::from_secs(5);
+    desktop.key_at(KC_J, KeyState::Pressed, 5000, t6);
+    expected_master += 1;
+    assert!(desktop.next_shortcut_repeat_timeout(t6).is_some());
+    desktop.set_option("repeat_delay", "250").unwrap();
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t6 + Duration::from_millis(10)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t6 + Duration::from_millis(400)));
+    desktop.key_at(
+        KC_J,
+        KeyState::Released,
+        5410,
+        t6 + Duration::from_millis(410),
+    );
+
+    // 6. Reloading config with changed variant/repeat (keeping key_bindings identical) cancels repeat.
+    let t7 = t0 + Duration::from_secs(6);
+    desktop.key_at(KC_J, KeyState::Pressed, 6000, t7);
+    expected_master += 1;
+    assert!(desktop.next_shortcut_repeat_timeout(t7).is_some());
+    fs::write(
+        &cfg_path,
+        base_conf.replacen(
+            "xkb_rules_layout=us",
+            "xkb_rules_layout=us\nxkb_rules_variant=altgr-intl",
+            1,
+        ),
+    )
+    .unwrap();
+    desktop.reload_config(None).unwrap();
+    assert_eq!(
+        desktop.next_shortcut_repeat_timeout(t7 + Duration::from_millis(10)),
+        None
+    );
+    assert!(!desktop.process_shortcut_repeats(t7 + Duration::from_millis(400)));
+    desktop.key_at(
+        KC_J,
+        KeyState::Released,
+        6410,
+        t7 + Duration::from_millis(410),
+    );
+    desktop.key_at(
+        KC_LALT,
+        KeyState::Released,
+        6420,
+        t7 + Duration::from_millis(420),
+    );
+    assert_eq!(
+        desktop.output_states.master_settings_for("HDMI-A-1", 0).0,
+        expected_master
+    );
+}
+
+#[test]
+fn unplug_and_reconnect_keep_pointer_on_a_mapped_output() {
+    let display = smithay::reexports::wayland_server::Display::<Desktop>::new().unwrap();
+    let mut desktop = Desktop::new(display.handle()).unwrap();
+    let left = synthetic_output("left", -1920);
+    let right = synthetic_output("right", 0);
+    for output in [&left, &right] {
+        desktop.space.map_output(output, output.current_location());
+        desktop.apply_tag_rules_for_output(output);
+    }
+    let pointer = desktop.seat.get_pointer().unwrap();
+    pointer.set_location((450., 320.).into());
+    desktop.space.unmap_output(&right);
+    desktop.remove_output(&right);
+    let pos = pointer.current_location();
+    assert!(pos.x < 0. && pos.x > -1.);
+    assert_eq!(pos.y, 320.);
+    desktop.space.unmap_output(&left);
+    desktop.remove_output(&left);
+    assert!(desktop.surface_under(pos).is_none());
+    desktop.space.map_output(&right, (0, 0));
+    desktop.apply_tag_rules_for_output(&right);
+    assert_eq!(pointer.current_location(), Point::from((0., 320.)));
 }

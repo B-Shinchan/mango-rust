@@ -4,6 +4,12 @@ set -euo pipefail
 compositor_bin="${1:?path to mango-rust required}"
 mmsg_bin="${2:?path to mmsg required}"
 host_wayland_display="${WAYLAND_DISPLAY:-}"
+if [[ -n "$host_wayland_display" && "$host_wayland_display" != /* ]]; then
+    host_wayland_display="${XDG_RUNTIME_DIR:?relative WAYLAND_DISPLAY requires XDG_RUNTIME_DIR}/$host_wayland_display"
+fi
+if [ -n "$host_wayland_display" ]; then
+    export WAYLAND_DISPLAY="$host_wayland_display"
+fi
 runtime_dir="$(mktemp -d)"
 export XDG_RUNTIME_DIR="$runtime_dir"
 empty_xdg_config="$(mktemp -d)"
@@ -59,14 +65,7 @@ MANGO_INSTANCE_SIGNATURE="$(sed -n 's/^MANGO_INSTANCE_SIGNATURE=//p' "$runtime_d
 export MANGO_INSTANCE_SIGNATURE
 [ -S "$MANGO_INSTANCE_SIGNATURE" ]
 timeout 10 wayland-info >"$runtime_dir/globals"
-for global in \
-    wl_compositor wl_shm wl_seat wl_output xdg_wm_base zwlr_layer_shell_v1 \
-    wp_viewporter zwp_relative_pointer_manager_v1 \
-    zxdg_decoration_manager_v1 zwp_primary_selection_device_manager_v1 \
-    zwlr_data_control_manager_v1 zwp_idle_inhibit_manager_v1 \
-    wp_fractional_scale_manager_v1 xdg_activation_v1 \
-    zwp_pointer_constraints_v1 wp_cursor_shape_manager_v1 \
-    wp_single_pixel_buffer_manager_v1; do
+for global in wl_compositor wl_shm wl_seat wl_output xdg_wm_base zwlr_layer_shell_v1 wp_viewporter zwp_relative_pointer_manager_v1 ext_foreign_toplevel_list_v1 zwlr_foreign_toplevel_manager_v1 ext_data_control_manager_v1 zwlr_data_control_manager_v1 zwp_primary_selection_device_manager_v1 zxdg_decoration_manager_v1 wp_fractional_scale_manager_v1 zwp_text_input_manager_v3 zwp_idle_inhibit_manager_v1 ext_idle_notifier_v1 zwp_pointer_constraints_v1; do
     grep -F "'$global'" "$runtime_dir/globals"
 done
 
@@ -117,6 +116,7 @@ import sys
 
 clients = json.load(sys.stdin)["clients"]
 assert any(client["is_xwayland"] and client["is_floating"]
+           and client["foreign_toplevel_id"]
            and client["title"] == "Mango X11 smoke test" for client in clients), clients
 '
         kill "$xterm_pid"
@@ -365,10 +365,19 @@ try:
             case "vertical_deck":
                 assert first == second and master[1] < first[1]
             case "dwindle":
-                # Batch switch keeps clients[0] focused while clients[1] and clients[2] insert,
-                # so both split clients[0]: (master / second) on the left, first full-height right.
-                assert master[0] == second[0] < first[0]
-                assert master[1] < second[1] and first[3] > master[3]
+                # C dwindle_assign splits the longer axis, preferring X on ties.
+                # Both insertions target master. Check the outer and inner split.
+                axis = 0 if output_rect[2] >= output_rect[3] else 1
+                cross = 1 - axis
+                assert master[axis] < first[axis] and second[axis] < first[axis]
+                assert master[cross] == first[cross]
+                span = [output_rect[2] - 20, output_rect[3] - 20]
+                assert first[cross + 2] == span[cross]
+                span[axis] -= first[axis] - master[axis]
+                inner = 0 if span[0] >= span[1] else 1
+                assert master[inner] < second[inner]
+                assert master[1-inner] == second[1-inner]
+                assert master[3-inner] == second[3-inner]
 finally:
     for process in extra_clients:
         if process.poll() is None:
@@ -416,7 +425,7 @@ verify_configured_geometry() {
     local cfg_file="$cfg_dir/custom.conf"
     local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
     if [ -n "$host_wayland_display" ]; then
-        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+        host_env=(-u MANGO_INSTANCE_SIGNATURE WAYLAND_DISPLAY="$host_wayland_display")
     fi
 
     if [ "$mode" = "conf" ]; then
@@ -587,7 +596,7 @@ EOF
     "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
     local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
     if [ -n "$host_wayland_display" ]; then
-        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+        host_env=(-u MANGO_INSTANCE_SIGNATURE WAYLAND_DISPLAY="$host_wayland_display")
     fi
     env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
     local sub_pid=$!
@@ -641,48 +650,60 @@ try:
     id1 = next(iter(c1_map))
     assert c1_map[id1]["width"] == mon["width"] - 20, c1_map[id1]
 
-    # 2. C2 opens while C1 is focused -> horizontal split with dwindle_split_ratio=0.6.
+    # Express both orientations in coordinates along/across the first split.
+    landscape = mon["width"] >= mon["height"]
+    along, across, size, extent = (
+        ("x", "y", "width", "height") if landscape else ("y", "x", "height", "width")
+    )
     procs.append(subprocess.Popen([client_bin], env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     c2_map = wait_clients(2)
     id2 = next(cid for cid in c2_map if cid != id1)
-    area_w = mon["width"] - 20
-    expected_w1 = int(area_w * 0.6) - 5
-    assert c2_map[id1]["width"] == expected_w1, (c2_map[id1], expected_w1)
-    assert c2_map[id2]["x"] > c2_map[id1]["x"] and c2_map[id2]["height"] == mon["height"] - 20
+    area_length = mon[size] - 20
+    expected_length = int(area_length * 0.6) - 5
+    assert c2_map[id1][size] == expected_length, (c2_map[id1], expected_length)
+    assert c2_map[id2][along] > c2_map[id1][along] and c2_map[id2][extent] == mon[extent] - 20
 
-    # 3. C3 opens while C2 is focused -> splits C2 vertically.
+    # 3. C3 opens while C2 is focused -> splits C2 across the shorter monitor axis.
     assert call("get", "focusing-client")["id"] == id2
     procs.append(subprocess.Popen([client_bin], env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     c3_map = wait_clients(3)
     id3 = next(cid for cid in c3_map if cid not in (id1, id2))
-    assert c3_map[id1]["width"] == expected_w1
-    assert c3_map[id2]["x"] == c3_map[id3]["x"] and c3_map[id2]["y"] < c3_map[id3]["y"]
+    assert c3_map[id1][size] == expected_length
+    assert c3_map[id2][along] == c3_map[id3][along] and c3_map[id2][across] < c3_map[id3][across]
 
-    # 4. Resize active window (id3): grow horizontally (-/+ splits) and shrink C3?
-    # Note: id3 is focused; focus id2 first so resizing +100,-50 shifts H parent +100 and V parent -50.
-    while call("get", "focusing-client")["id"] != id2:
+    # Grow the first split and shrink the nested split.
+    for _ in range(4):
+        if call("get", "focusing-client")["id"] == id2:
+            break
         assert call("dispatch", "focusstack,next") == {"success": True}
+    else:
+        raise AssertionError(f"focusstack never reached client {id2}")
     before2 = wait_clients(3)[id2]
     before1 = wait_clients(3)[id1]
-    assert call("dispatch", "resizewin,+100,-50") == {"success": True}
+    delta = "+100,-50" if landscape else "-50,+100"
+    assert call("dispatch", f"resizewin,{delta}") == {"success": True}
     after_resize = wait_clients(3)
-    assert after_resize[id1]["width"] > before1["width"], (before1, after_resize[id1])
-    assert after_resize[id2]["height"] < before2["height"], (before2, after_resize[id2])
+    assert after_resize[id1][size] > before1[size], (before1, after_resize[id1])
+    assert after_resize[id2][extent] < before2[extent], (before2, after_resize[id2])
 
-    # 5. Toggle current split flips (id2, id3) from vertical to horizontal.
+    # 5. Toggle current split flips (id2, id3) to the original axis.
     assert call("dispatch", "dwindle_toggle_current_split") == {"success": True}
     toggled = wait_clients(3)
-    assert toggled[id2]["y"] == toggled[id3]["y"] and toggled[id2]["x"] < toggled[id3]["x"]
+    assert toggled[id2][across] == toggled[id3][across] and toggled[id2][along] < toggled[id3][along]
 
-    # 6. Close C3 -> C2 promotes back to right half full height.
+    # 6. Close C3 -> C2 promotes back to its original extent.
     procs[2].terminate()
     procs[2].wait(timeout=2)
     after_close = wait_clients(2)
-    assert after_close[id2]["height"] == mon["height"] - 20
+    assert after_close[id2][extent] == mon[extent] - 20
 
     # 7. Move focused C2 to tag 2 -> tag 2 shows C2 full area, tag 1 shows C1 full area.
-    while call("get", "focusing-client")["id"] != id2:
+    for _ in range(4):
+        if call("get", "focusing-client")["id"] == id2:
+            break
         assert call("dispatch", "focusstack,next") == {"success": True}
+    else:
+        raise AssertionError(f"focusstack never reached client {id2}")
     assert call("dispatch", "tag,2") == {"success": True}
     on_tag2 = wait_clients(2)
     assert on_tag2[id2]["width"] == mon["width"] - 20
@@ -750,7 +771,7 @@ EOF
     "$compositor_bin" -c "$cfg_file" -p 2>"$cfg_dir/check.log"
     local host_env=(-u WAYLAND_DISPLAY -u MANGO_INSTANCE_SIGNATURE)
     if [ -n "$host_wayland_display" ]; then
-        host_env=(WAYLAND_DISPLAY="$host_wayland_display" -u MANGO_INSTANCE_SIGNATURE)
+        host_env=(-u MANGO_INSTANCE_SIGNATURE WAYLAND_DISPLAY="$host_wayland_display")
     fi
     env "${host_env[@]}" XDG_RUNTIME_DIR="$cfg_rt" "$compositor_bin" -c "$cfg_file" >"$comp_log" 2>&1 &
     local sub_pid=$!

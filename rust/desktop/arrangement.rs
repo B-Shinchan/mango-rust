@@ -16,12 +16,17 @@ impl Desktop {
             .space
             .outputs()
             .filter_map(|output| {
-                self.space
-                    .output_geometry(output)
-                    .map(|bounds| (output.name(), bounds, layers.arrange(output, bounds)))
+                self.space.output_geometry(output).map(|bounds| {
+                    (
+                        output.name(),
+                        bounds,
+                        layers.arrange(output, bounds),
+                        output.current_scale().fractional_scale(),
+                    )
+                })
             })
             .collect();
-        let Some(first_output) = mapped_outputs.first().map(|(name, _, _)| name.clone()) else {
+        let Some(first_output) = mapped_outputs.first().map(|(name, _, _, _)| name.clone()) else {
             self.apply_seat_focus(None, false);
             return;
         };
@@ -36,7 +41,7 @@ impl Desktop {
         let cursor = self.pointer_location();
         let mut active_focus: Option<Window> = None;
 
-        for (out_name, output_bounds, bounds) in mapped_outputs {
+        for (out_name, output_bounds, bounds, scale) in mapped_outputs {
             self.apply_tag_gather(&out_name);
             let (
                 view,
@@ -270,6 +275,11 @@ impl Desktop {
                 } else {
                     entry.geometry.loc
                 };
+                entry.window.with_surfaces(|_, states| {
+                    smithay::wayland::fractional_scale::with_fractional_scale(states, |s| {
+                        s.set_preferred_scale(scale)
+                    });
+                });
                 self.space
                     .map_element(entry.window.clone(), position, false);
             }

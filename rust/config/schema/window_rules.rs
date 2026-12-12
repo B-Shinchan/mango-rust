@@ -198,12 +198,6 @@ const UNSUPPORTED_WINDOW_RULE_FIELDS: &[(&str, &str, WindowRuleValueKind, &str)]
         DEFER_WIN_RULE_BEHAVIOR,
     ),
     (
-        "activation_bypass",
-        "window_rule.activation_bypass",
-        WindowRuleValueKind::BoolInt,
-        DEFER_WIN_RULE_BEHAVIOR,
-    ),
-    (
         "force_tearing",
         "window_rule.force_tearing",
         WindowRuleValueKind::BoolInt,
@@ -237,6 +231,7 @@ pub(crate) fn parse_window_rule_pairs(
     let mut no_border: Option<bool> = None;
     let mut no_shadow: Option<bool> = None;
     let mut no_force_center: Option<bool> = None;
+    let mut activation_bypass = None;
     let mut allow_csd: Option<bool> = None;
     let mut width: Option<f32> = None;
     let mut height: Option<f32> = None;
@@ -291,7 +286,7 @@ pub(crate) fn parse_window_rule_pairs(
             },
             "is_floating" | "is_fullscreen" | "is_maximized" | "is_open_silent"
             | "is_tag_silent" | "no_focus" | "no_border" | "no_shadow" | "no_force_center"
-            | "allow_csd" => {
+            | "activation_bypass" | "allow_csd" => {
                 let (property, label) = match key {
                     "is_floating" => (&mut is_floating, "window_rule.is_floating"),
                     "is_fullscreen" => (&mut is_fullscreen, "window_rule.is_fullscreen"),
@@ -302,6 +297,9 @@ pub(crate) fn parse_window_rule_pairs(
                     "no_border" => (&mut no_border, "window_rule.no_border"),
                     "no_shadow" => (&mut no_shadow, "window_rule.no_shadow"),
                     "no_force_center" => (&mut no_force_center, "window_rule.no_force_center"),
+                    "activation_bypass" => {
+                        (&mut activation_bypass, "window_rule.activation_bypass")
+                    }
                     _ => (&mut allow_csd, "window_rule.allow_csd"),
                 };
                 if let Some(value) = parse_strict_bool(label, val, file, line, raw_line, errors) {
@@ -483,6 +481,7 @@ pub(crate) fn parse_window_rule_pairs(
                 no_border,
                 no_shadow,
                 no_force_center,
+                activation_bypass,
                 allow_csd,
                 width,
                 height,

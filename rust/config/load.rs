@@ -13,9 +13,8 @@ use crate::{
     config::{
         ConfigSourceKind, MangoConfig, UnappliedOption,
         binding::{
-            AxisBinding, BindFlags, GestureBinding, KeyBinding, KeyboardConfig, MouseBinding,
-            ParsedNonKeyBinding, SwitchBinding, default_vt_bindings, parse_conf_key_binding,
-            parse_non_key_binding, parse_toml_key_binding, resolve_and_check_conflicts,
+            BindFlags, DeviceBinding, KeyBinding, KeyboardConfig, default_vt_bindings,
+            parse_conf_key_binding, parse_toml_key_binding, resolve_and_check_conflicts,
         },
         error_store::ConfigErrorStore,
         schema::{
@@ -145,14 +144,12 @@ pub(crate) fn load_config(
         source_path: Some(entry_path),
         loaded_files: state.loaded_files,
         layout: state.layout,
-        visual: state.visual,
-        input: state.input,
         keyboard: state.keyboard,
-        key_bindings: state.key_bindings,
+        pointer: state.pointer,
         mouse_bindings: state.mouse_bindings,
+        device_bindings: state.device_bindings,
         axis_bindings: state.axis_bindings,
-        gesture_bindings: state.gesture_bindings,
-        switch_bindings: state.switch_bindings,
+        key_bindings: state.key_bindings,
         env: state.env,
         exec: state.exec,
         exec_once: state.exec_once,
@@ -170,15 +167,13 @@ struct LoadState {
     loaded_files: Vec<PathBuf>,
     include_stack: HashSet<PathBuf>,
     layout: crate::config::LayoutConfig,
-    visual: crate::config::VisualConfig,
-    input: crate::config::InputConfig,
     keyboard: KeyboardConfig,
+    pub(crate) pointer: crate::config::pointer::PointerConfig,
     key_mode: String,
+    mouse_bindings: Vec<super::binding::MouseBinding>,
+    device_bindings: Vec<super::binding::DeviceBinding>,
+    axis_bindings: Vec<super::binding::AxisBinding>,
     key_bindings: Vec<KeyBinding>,
-    mouse_bindings: Vec<MouseBinding>,
-    axis_bindings: Vec<AxisBinding>,
-    gesture_bindings: Vec<GestureBinding>,
-    switch_bindings: Vec<SwitchBinding>,
     env: Vec<(String, String)>,
     exec: Vec<String>,
     exec_once: Vec<String>,
@@ -195,15 +190,13 @@ impl Default for LoadState {
             loaded_files: Vec::new(),
             include_stack: HashSet::new(),
             layout: crate::config::LayoutConfig::default(),
-            visual: crate::config::VisualConfig::default(),
-            input: crate::config::InputConfig::default(),
             keyboard: KeyboardConfig::default(),
+            pointer: crate::config::pointer::PointerConfig::default(),
             key_mode: "default".to_owned(),
-            key_bindings: Vec::new(),
             mouse_bindings: Vec::new(),
+            device_bindings: Vec::new(),
             axis_bindings: Vec::new(),
-            gesture_bindings: Vec::new(),
-            switch_bindings: Vec::new(),
+            key_bindings: Vec::new(),
             env: Vec::new(),
             exec: Vec::new(),
             exec_once: Vec::new(),
@@ -217,6 +210,59 @@ impl Default for LoadState {
 }
 
 impl LoadState {
+    fn add_device_binding(
+        &mut self,
+        result: Result<DeviceBinding, String>,
+        file: &Path,
+        line: usize,
+        raw: &str,
+    ) {
+        match result {
+            Ok(binding) => {
+                if let Some(name) = binding.action.unimplemented_name() {
+                    self.record_unapplied(
+                        format!("device binding:{name}"),
+                        file,
+                        line,
+                        "device action is pending",
+                    );
+                }
+                self.device_bindings.push(binding);
+            }
+            Err(msg) => {
+                self.errors
+                    .record_error(Some(&file.display().to_string()), line, Some(raw), msg)
+            }
+        }
+    }
+    fn add_mouse_binding(
+        &mut self,
+        binding: Result<super::binding::MouseBinding, String>,
+        file: &Path,
+        line: usize,
+        raw: &str,
+    ) {
+        match binding {
+            Ok(binding) => {
+                if let super::binding::MouseAction::Dispatch(action) = &binding.action
+                    && let Some(name) = action.unimplemented_name()
+                {
+                    self.record_unapplied(
+                        format!("mousebind:{name}"),
+                        file,
+                        line,
+                        "mouse action is pending",
+                    );
+                }
+                self.mouse_bindings.push(binding);
+            }
+            Err(msg) => {
+                self.errors
+                    .record_error(Some(&file.display().to_string()), line, Some(raw), msg)
+            }
+        }
+    }
+
     fn push_env(&mut self, key: String, value: String) {
         if let Some(existing) = self.env.iter_mut().find(|(k, _)| k == &key) {
             existing.1 = value;
@@ -242,29 +288,6 @@ impl LoadState {
                 reason,
                 count: 1,
             });
-    }
-
-    fn push_non_key_binding(
-        &mut self,
-        bind_kind: &str,
-        parsed: ParsedNonKeyBinding,
-        file: &Path,
-        line: usize,
-    ) {
-        if let Some(action_name) = parsed.action().unimplemented_name() {
-            self.record_unapplied(
-                format!("{bind_kind}:{action_name}"),
-                file,
-                line,
-                "binding action is not implemented yet",
-            );
-        }
-        match parsed {
-            ParsedNonKeyBinding::Mouse(binding) => self.mouse_bindings.push(binding),
-            ParsedNonKeyBinding::Axis(binding) => self.axis_bindings.push(binding),
-            ParsedNonKeyBinding::Gesture(binding) => self.gesture_bindings.push(binding),
-            ParsedNonKeyBinding::Switch(binding) => self.switch_bindings.push(binding),
-        }
     }
 
     fn load_file(
@@ -577,18 +600,40 @@ impl LoadState {
                         }
                         self.key_bindings.push(binding);
                     }
-                } else if let Some(base_kind) = non_key_bind_kind(bind_key)
-                    && let Some(parsed) = parse_non_key_binding(
-                        base_kind,
-                        &self.key_mode,
-                        value,
+                } else if bind_key.starts_with("mousebind") {
+                    self.add_mouse_binding(
+                        super::binding::MouseBinding::parse(&self.key_mode, value),
                         file,
                         line,
                         raw_line,
-                        &mut self.errors,
-                    )
-                {
-                    self.push_non_key_binding(base_kind, parsed, file, line);
+                    );
+                } else if bind_key.starts_with("axisbind") {
+                    match super::binding::AxisBinding::parse(&self.key_mode, value) {
+                        Ok(binding) => {
+                            if let Some(name) = binding.action.unimplemented_name() {
+                                self.record_unapplied(
+                                    format!("axisbind:{name}"),
+                                    file,
+                                    line,
+                                    "axis action is pending",
+                                );
+                            }
+                            self.axis_bindings.push(binding);
+                        }
+                        Err(msg) => self.errors.record_error(
+                            Some(&file.display().to_string()),
+                            line,
+                            Some(raw_line),
+                            msg,
+                        ),
+                    }
+                } else if let Some(base_kind) = non_key_bind_kind(bind_key) {
+                    self.add_device_binding(
+                        DeviceBinding::parse(&self.key_mode, base_kind, value),
+                        file,
+                        line,
+                        raw_line,
+                    );
                 }
             }
             _ => {
@@ -596,9 +641,8 @@ impl LoadState {
                     if let Some(reason) = parse_and_apply_global(
                         AppliedTargets {
                             layout: &mut self.layout,
-                            visual: &mut self.visual,
-                            input: &mut self.input,
                             keyboard: &mut self.keyboard,
+                            pointer: &mut self.pointer,
                         },
                         spec,
                         value,
@@ -1329,16 +1373,40 @@ impl LoadState {
                         } else if let Some(formatted) =
                             format_toml_non_key_binding(bindtype, &expanded_combo, &expanded_action)
                         {
-                            if let Some(parsed) = parse_non_key_binding(
-                                bindtype,
-                                &mode,
-                                &formatted,
-                                file,
-                                kline,
-                                kraw,
-                                &mut self.errors,
-                            ) {
-                                self.push_non_key_binding(bindtype, parsed, file, kline);
+                            if bindtype == "mousebind" {
+                                self.add_mouse_binding(
+                                    super::binding::MouseBinding::parse(&mode, &formatted),
+                                    file,
+                                    kline,
+                                    kraw,
+                                );
+                            } else if bindtype == "axisbind" {
+                                match super::binding::AxisBinding::parse(&mode, &formatted) {
+                                    Ok(binding) => {
+                                        if let Some(name) = binding.action.unimplemented_name() {
+                                            self.record_unapplied(
+                                                format!("axisbind:{name}"),
+                                                file,
+                                                kline,
+                                                "axis action is pending",
+                                            );
+                                        }
+                                        self.axis_bindings.push(binding);
+                                    }
+                                    Err(msg) => self.errors.record_error(
+                                        Some(&file.display().to_string()),
+                                        kline,
+                                        Some(kraw),
+                                        msg,
+                                    ),
+                                }
+                            } else {
+                                self.add_device_binding(
+                                    DeviceBinding::parse(&mode, bindtype, &formatted),
+                                    file,
+                                    kline,
+                                    kraw,
+                                );
                             }
                         } else {
                             self.errors.record_error(
@@ -1391,10 +1459,16 @@ fn format_toml_non_key_binding(bindtype: &str, combo: &str, action: &str) -> Opt
         return None;
     }
     match bindtype {
-        "switchbind" => Some(format!("{},{action}", segs[0])),
-        "gesturebind" => {
-            (segs.len() >= 3).then(|| format!("{},{},{},{action}", segs[0], segs[1], segs[2]))
-        }
+        "switchbind" => (segs.len() == 1).then(|| format!("{},{action}", segs[0])),
+        "gesturebind" => (segs.len() >= 3).then(|| {
+            let n = segs.len();
+            format!(
+                "{},{},{},{action}",
+                segs[..n - 2].join("+"),
+                segs[n - 2],
+                segs[n - 1]
+            )
+        }),
         _ => {
             let prefix = if segs.len() >= 2 {
                 format!(

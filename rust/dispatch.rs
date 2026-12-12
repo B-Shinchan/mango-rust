@@ -20,13 +20,6 @@ use crate::{
     window_state::{AxisChange, Presentation},
 };
 
-/// Interactive pointer drag mode for `moveresize` (`curmove` / `curresize`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MoveResizeMode {
-    CurMove,
-    CurResize,
-}
-
 /// Dispatch actions shared between configured keybindings (`binding_parse.c`) and IPC (`ipc.c`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DispatchAction {
@@ -51,7 +44,8 @@ pub(crate) enum DispatchAction {
     FocusStack(bool),
     ResizeWin(AxisChange, AxisChange),
     MoveWin(AxisChange, AxisChange),
-    MoveResize(MoveResizeMode),
+    ToggleRenderBorder,
+    SwitchKeyboardLayout,
     ToggleFloating,
     ToggleAllFloating,
     Minimize,
@@ -70,8 +64,6 @@ pub(crate) enum DispatchAction {
     Close,
     SmartClose,
     TogglePresentation(Presentation),
-    ToggleRenderBorder,
-    SwitchKeyboardLayout,
     AdjustGaps(i32, i32, i32, i32),
     ToggleGaps,
     ResetGaps,
@@ -109,6 +101,7 @@ const PENDING_UPSTREAM_ACTIONS: &[&str] = &[
     "togglegroupbar",
     "create_virtual_output",
     "destroy_all_virtual_output",
+    "moveresize",
     "smartmovewin",
     "smartresizewin",
     "toggle_named_scratchpad",
@@ -406,11 +399,6 @@ impl DispatchAction {
             }
             ["movewin", x, y] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::parse(y)?),
             ["movewin", x] => Self::MoveWin(AxisChange::parse(x)?, AxisChange::Relative(0)),
-            ["moveresize", mode] => match mode.to_ascii_lowercase().as_str() {
-                "curmove" | "move" => Self::MoveResize(MoveResizeMode::CurMove),
-                "curresize" | "resize" => Self::MoveResize(MoveResizeMode::CurResize),
-                _ => return Err("invalid moveresize mode"),
-            },
             ["toggle_render_border"] => Self::ToggleRenderBorder,
             ["toggle_render_border", flag] => {
                 check_optional_int(Some(flag))?;

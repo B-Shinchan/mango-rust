@@ -57,16 +57,28 @@ impl Desktop {
         };
         let geometry = surface.geometry();
         let index = self.windows.len();
-        self.windows.push(ClientWindow::new(
-            self.next_window_id,
-            Window::new_x11_window(surface),
-            self.view(),
-            self.active_output_name(),
+        self.windows.push(ClientWindow {
+            id: self.next_window_id,
+            window: Window::new_x11_window(surface),
+            tags: self.view(),
+            output_name: self.active_output_name(),
             geometry,
             presentation,
             floating,
-            floating.then_some(geometry),
-        ));
+            scratchpad: None,
+            urgent: false,
+            effects: Default::default(),
+            no_border: false,
+            no_shadow: false,
+            focused_opacity: None,
+            unfocused_opacity: None,
+            allow_csd: false,
+            activation_bypass: false,
+            float_geometry: floating.then_some(geometry),
+            tiled_geometry: Rectangle::default(),
+            mapped: false,
+            foreign_toplevel: None,
+        });
         self.next_window_id += 1;
         if buffered {
             self.map_x11_window(index);
@@ -125,6 +137,8 @@ impl Desktop {
             } else if !buffered && self.windows[index].mapped {
                 let entry = &mut self.windows[index];
                 entry.mapped = false;
+                entry.close_foreign_toplevel(&mut self.foreign_toplevels);
+                self.taskbars.close(entry.id);
                 self.space.unmap_elem(&entry.window);
                 self.output_states.forget_focus(&entry.window);
                 self.output_states
@@ -133,6 +147,15 @@ impl Desktop {
             }
         }
         true
+    }
+
+    pub(crate) fn update_x11_toplevel_metadata(&mut self, surface: &X11Surface) {
+        if let Some(index) = self.x11_window_index(surface)
+            && self.windows[index].mapped
+        {
+            self.windows[index].update_foreign_toplevel();
+            self.x11_dirty = true;
+        }
     }
 
     pub(crate) fn place_override_redirect(

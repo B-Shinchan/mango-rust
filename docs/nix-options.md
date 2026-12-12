@@ -55,10 +55,7 @@ package
 
 
 *Default:*
-
-```nix
-<derivation mango-0.1.0-alpha.1>
-```
+Mango Rust built with the host package set
 
 *Declared by:*
  - [\<mango/nix/nixos-modules\.nix>](https://github.com/mangowm/mango/blob/main/nix/nixos-modules.nix)
@@ -79,6 +76,38 @@ boolean
 
 
 *Default:*
+
+```nix
+true
+```
+
+*Declared by:*
+ - [\<mango/nix/nixos-modules\.nix>](https://github.com/mangowm/mango/blob/main/nix/nixos-modules.nix)
+
+
+
+### manageSession
+
+
+
+Whether to enable importing the Mango login environment and managing mango-session\.target\.
+
+
+
+*Type:*
+boolean
+
+
+
+*Default:*
+
+```nix
+false
+```
+
+
+
+*Example:*
 
 ```nix
 true
@@ -129,10 +158,7 @@ package
 
 
 *Default:*
-
-```nix
-<derivation mango-0.1.0-alpha.1>
-```
+Mango Rust built with the host package set
 
 *Declared by:*
  - [\<mango/nix/hm-modules\.nix>](https://github.com/mangowm/mango/blob/main/nix/hm-modules.nix)
@@ -398,7 +424,6 @@ list of string
 
 ```nix
 [
-  "systemctl --user reset-failed"
   "systemctl --user start mango-session.target"
 ]
 ```
@@ -427,6 +452,8 @@ list of string
 [
   "DISPLAY"
   "WAYLAND_DISPLAY"
+  "MANGO_INSTANCE_SIGNATURE"
+  "XDG_SESSION_DESKTOP"
   "XDG_CURRENT_DESKTOP"
   "XDG_SESSION_TYPE"
   "NIXOS_OZONE_WL"

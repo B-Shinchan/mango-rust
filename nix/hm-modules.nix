@@ -8,11 +8,17 @@ self:
 let
   cfg = config.wayland.windowManager.mango;
   selflib = import ./lib.nix lib;
-  variables = lib.concatStringsSep " " cfg.systemd.variables;
+  variables = lib.escapeShellArgs cfg.systemd.variables;
   extraCommands = lib.concatStringsSep " && " cfg.systemd.extraCommands;
   systemdActivation = "${pkgs.dbus}/bin/dbus-update-activation-environment --systemd ${variables}; ${extraCommands}";
+  hasConfig = cfg.settings != { } || cfg.extraConfig != "" || cfg.autostart_sh != "";
+  needsScript = cfg.autostart_sh != "" || (hasConfig && cfg.systemd.enable);
   autostart_sh = pkgs.writeShellScript "autostart.sh" ''
-    ${lib.optionalString cfg.systemd.enable systemdActivation}
+    ${lib.optionalString cfg.systemd.enable ''
+      if [ "''${MANGO_BACKEND_KIND-}" = native ] && [ "''${XDG_SESSION_DESKTOP-}" = mango ] && [ "''${MANGO_MANAGED_SESSION-}" != 1 ]; then
+        ${systemdActivation}
+      fi
+    ''}
     ${cfg.autostart_sh}
   '';
 in
@@ -26,7 +32,8 @@ in
       };
       package = lib.mkOption {
         type = lib.types.package;
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.mango;
+        default = pkgs.callPackage ./. { };
+        defaultText = lib.literalMD "Mango Rust built with the host package set";
         description = "The mango package to use";
       };
       systemd = {
@@ -53,6 +60,8 @@ in
           default = [
             "DISPLAY"
             "WAYLAND_DISPLAY"
+            "MANGO_INSTANCE_SIGNATURE"
+            "XDG_SESSION_DESKTOP"
             "XDG_CURRENT_DESKTOP"
             "XDG_SESSION_TYPE"
             "NIXOS_OZONE_WL"
@@ -67,7 +76,6 @@ in
         extraCommands = mkOption {
           type = types.listOf types.str;
           default = [
-            "systemctl --user reset-failed"
             "systemctl --user start mango-session.target"
           ];
           description = ''
@@ -228,7 +236,7 @@ in
             )
         )
         + lib.optionalString (cfg.extraConfig != "") cfg.extraConfig
-        + lib.optionalString (cfg.autostart_sh != "") "\nexec_once=~/.config/mango/autostart.sh\n";
+        + lib.optionalString needsScript "\nexec_once=~/.config/mango/autostart.sh\n";
 
       validatedConfig = pkgs.runCommand "mango-config.conf" { } ''
         cp ${pkgs.writeText "mango-config.conf" finalConfigText} "$out"
@@ -246,12 +254,10 @@ in
 
       home.packages = [ cfg.package ];
       xdg.configFile = {
-        "mango/config.conf" =
-          lib.mkIf (cfg.settings != { } || cfg.extraConfig != "" || cfg.autostart_sh != "")
-            {
-              source = validatedConfig;
-            };
-        "mango/autostart.sh" = lib.mkIf (cfg.autostart_sh != "") {
+        "mango/config.conf" = lib.mkIf hasConfig {
+          source = validatedConfig;
+        };
+        "mango/autostart.sh" = lib.mkIf needsScript {
           source = autostart_sh;
           executable = true;
         };

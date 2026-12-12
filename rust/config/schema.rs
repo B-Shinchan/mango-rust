@@ -8,8 +8,7 @@ use crate::{
     common::types::MAX_TAGS,
     common::util::{parse_bool_int, parse_color},
     config::{
-        AccelProfileConfig, InputConfig, LayoutConfig, TagRuleConfig, TapButtonMapConfig,
-        VisualConfig,
+        LayoutConfig, TagRuleConfig,
         binding::KeyboardConfig,
         error_store::ConfigErrorStore,
         preset::{AnimationEasing, LayoutDescriptor},
@@ -19,9 +18,8 @@ use crate::{
 
 pub(crate) struct AppliedTargets<'a> {
     pub(crate) layout: &'a mut LayoutConfig,
-    pub(crate) visual: &'a mut VisualConfig,
-    pub(crate) input: &'a mut InputConfig,
     pub(crate) keyboard: &'a mut KeyboardConfig,
+    pub(crate) pointer: &'a mut crate::config::pointer::PointerConfig,
 }
 
 /// Whether a recognized configuration option is already applied at runtime or still deferred.
@@ -399,11 +397,7 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         GlobalValueKind::BoolInt
     ),
     opt!("jump_labels", DEFER_OVERVIEW),
-    opt!(
-        "focus_on_activate",
-        OptionHandling::Applied,
-        GlobalValueKind::BoolInt
-    ),
+    opt!("focus_on_activate", DEFER_WM, GlobalValueKind::BoolInt),
     opt!(
         "sloppy_focus",
         OptionHandling::Applied,
@@ -550,16 +544,8 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         OptionHandling::Applied,
         GlobalValueKind::Color
     ),
-    opt!(
-        "drop_color",
-        OptionHandling::Applied,
-        GlobalValueKind::Color
-    ),
-    opt!(
-        "split_color",
-        OptionHandling::Applied,
-        GlobalValueKind::Color
-    ),
+    opt!("drop_color", DEFER_RENDER, GlobalValueKind::Color),
+    opt!("split_color", DEFER_RENDER, GlobalValueKind::Color),
     opt!(
         "focus_color",
         OptionHandling::Applied,
@@ -580,16 +566,8 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         OptionHandling::Applied,
         GlobalValueKind::Color
     ),
-    opt!(
-        "global_color",
-        OptionHandling::Applied,
-        GlobalValueKind::Color
-    ),
-    opt!(
-        "overlay_color",
-        OptionHandling::Applied,
-        GlobalValueKind::Color
-    ),
+    opt!("global_color", DEFER_RENDER, GlobalValueKind::Color),
+    opt!("overlay_color", DEFER_RENDER, GlobalValueKind::Color),
     opt!("group_bar_decorate_font_desc", DEFER_RENDER),
     opt!(
         "group_bar_decorate_fg_color",
@@ -793,10 +771,10 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
-    opt!("mouse_scroll_method", DEFER_INPUT),
-    opt!("mouse_scroll_button", DEFER_INPUT),
-    opt!("mouse_click_method", DEFER_INPUT),
-    opt!("mouse_send_events_mode", DEFER_INPUT),
+    opt!("mouse_scroll_method", OptionHandling::Applied),
+    opt!("mouse_scroll_button", OptionHandling::Applied),
+    opt!("mouse_click_method", OptionHandling::Applied),
+    opt!("mouse_send_events_mode", OptionHandling::Applied),
     opt!(
         "trackpad_left_handed",
         OptionHandling::Applied,
@@ -812,11 +790,11 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
         OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
-    opt!("trackpad_scroll_method", DEFER_INPUT),
-    opt!("trackpad_scroll_button", DEFER_INPUT),
-    opt!("trackpad_click_method", DEFER_INPUT),
-    opt!("trackpad_send_events_mode", DEFER_INPUT),
-    opt!("send_events_mode", DEFER_INPUT),
+    opt!("trackpad_scroll_method", OptionHandling::Applied),
+    opt!("trackpad_scroll_button", OptionHandling::Applied),
+    opt!("trackpad_click_method", OptionHandling::Applied),
+    opt!("trackpad_send_events_mode", OptionHandling::Applied),
+    opt!("send_events_mode", OptionHandling::Applied),
     opt!("button_map", OptionHandling::Applied),
     opt!("axis_scroll_factor", OptionHandling::Applied),
     opt!("trackpad_scroll_factor", OptionHandling::Applied),
@@ -874,41 +852,197 @@ pub(crate) fn parse_and_apply_global(
 ) -> Option<&'static str> {
     match spec.handling {
         OptionHandling::Applied => {
-            if !apply_keyboard_option(
-                targets.keyboard,
-                targets.layout,
-                spec.name,
-                value,
-                file,
-                line,
-                raw_line,
-                errors,
-            ) && !apply_visual_option(
-                targets.visual,
-                spec.name,
-                value,
-                file,
-                line,
-                raw_line,
-                errors,
-            ) && !apply_input_option(
-                targets.input,
-                spec.name,
-                value,
-                file,
-                line,
-                raw_line,
-                errors,
-            ) {
-                apply_layout_option(
-                    targets.layout,
-                    spec.name,
-                    value,
-                    file,
-                    line,
-                    raw_line,
-                    errors,
-                );
+            let key = spec.name;
+            let raw = value.trim();
+            let raw = match key {
+                "button_map" if raw.eq_ignore_ascii_case("lmr") => "1",
+                "button_map" if raw.eq_ignore_ascii_case("lrm") => "0",
+                "mouse_accel_profile" | "trackpad_accel_profile" => {
+                    match raw.to_ascii_lowercase().as_str() {
+                        "default" => "0",
+                        "flat" => "1",
+                        "adaptive" => "2",
+                        _ => raw,
+                    }
+                }
+                _ => raw,
+            };
+            match key {
+                "disable_trackpad" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.disable_trackpad = v;
+                    }
+                }
+                "send_events_mode" | "button_map" => {
+                    let max = if key == "button_map" { 1 } else { 2 };
+                    if let Some(v) =
+                        parse_ranged_i32(key, raw, 0, max, file, line, raw_line, errors)
+                    {
+                        if key == "button_map" {
+                            targets.pointer.button_map = v;
+                        } else {
+                            targets.pointer.send_events = v;
+                        }
+                    }
+                }
+                "mouse_scroll_method"
+                | "trackpad_scroll_method"
+                | "mouse_scroll_button"
+                | "trackpad_scroll_button"
+                | "mouse_click_method"
+                | "trackpad_click_method"
+                | "mouse_send_events_mode"
+                | "trackpad_send_events_mode" => {
+                    let (device, field) = key.split_once('_').expect("device option");
+                    let settings = if device == "mouse" {
+                        &mut targets.pointer.mouse
+                    } else {
+                        &mut targets.pointer.trackpad
+                    };
+                    let (min, max) = match field {
+                        "scroll_button" => (272, 279),
+                        "scroll_method" => (0, 4),
+                        _ => (0, 2),
+                    };
+                    if let Some(v) =
+                        parse_ranged_i32(key, raw, min, max, file, line, raw_line, errors)
+                    {
+                        match field {
+                            "scroll_button" => settings.scroll_button = v as u32,
+                            "scroll_method" if v == 3 => errors.record_error(
+                                Some(file),
+                                line,
+                                Some(raw_line),
+                                format!("{key} requires one scroll method (0, 1, 2 or 4)"),
+                            ),
+                            "scroll_method" => settings.scroll_method = v,
+                            // The safe input 0.9 API only exposes ButtonAreas and Clickfinger.
+                            "click_method" if v == 0 => {
+                                return Some(
+                                    "disabling physical click methods is unsupported by the libinput binding",
+                                );
+                            }
+                            "click_method" => settings.click_method = v,
+                            _ => settings.send_events = v,
+                        }
+                    }
+                }
+                "tap_to_click" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.tap = v;
+                    }
+                }
+                "tap_and_drag" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.drag = v;
+                    }
+                }
+                "drag_lock" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.lock = v;
+                    }
+                }
+                "trackpad_disable_while_typing" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.dwt = v;
+                    }
+                }
+                "mouse_natural_scrolling" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.mouse.natural = v;
+                    }
+                }
+                "mouse_left_handed" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.mouse.left = v;
+                    }
+                }
+                "mouse_middle_button_emulation" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.mouse.middle = v;
+                    }
+                }
+                "axis_bind_apply_timeout" => {
+                    if let Some(v) =
+                        parse_ranged_i32(key, raw, 0, 1000, file, line, raw_line, errors)
+                    {
+                        targets.pointer.timeout_ms = v as u32;
+                    }
+                }
+                "axis_scroll_factor" | "trackpad_scroll_factor" => {
+                    if let Some(v) =
+                        parse_ranged_f32(key, raw, 0.1, 10., file, line, raw_line, errors)
+                    {
+                        if key == "axis_scroll_factor" {
+                            targets.pointer.wheel_factor = v;
+                        } else {
+                            targets.pointer.finger_factor = v;
+                        }
+                    }
+                }
+                "mouse_accel_speed" => {
+                    if let Some(v) =
+                        parse_ranged_f32(key, raw, -1.0, 1.0, file, line, raw_line, errors)
+                    {
+                        targets.pointer.mouse.speed = v;
+                    }
+                }
+                "mouse_accel_profile" => {
+                    if let Some(v) = parse_ranged_i32(key, raw, 0, 2, file, line, raw_line, errors)
+                    {
+                        targets.pointer.mouse.profile = v;
+                    }
+                }
+                "trackpad_natural_scrolling" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.trackpad.natural = v;
+                    }
+                }
+                "trackpad_left_handed" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.trackpad.left = v;
+                    }
+                }
+                "trackpad_middle_button_emulation" => {
+                    if let Some(v) = parse_strict_bool(key, raw, file, line, raw_line, errors) {
+                        targets.pointer.trackpad.middle = v;
+                    }
+                }
+                "trackpad_accel_speed" => {
+                    if let Some(v) =
+                        parse_ranged_f32(key, raw, -1.0, 1.0, file, line, raw_line, errors)
+                    {
+                        targets.pointer.trackpad.speed = v;
+                    }
+                }
+                "trackpad_accel_profile" => {
+                    if let Some(v) = parse_ranged_i32(key, raw, 0, 2, file, line, raw_line, errors)
+                    {
+                        targets.pointer.trackpad.profile = v;
+                    }
+                }
+                _ => {
+                    if !apply_keyboard_option(
+                        targets.keyboard,
+                        targets.layout,
+                        spec.name,
+                        value,
+                        file,
+                        line,
+                        raw_line,
+                        errors,
+                    ) {
+                        apply_layout_option(
+                            targets.layout,
+                            spec.name,
+                            value,
+                            file,
+                            line,
+                            raw_line,
+                            errors,
+                        );
+                    }
+                }
             }
             None
         }
@@ -955,238 +1089,6 @@ fn apply_keyboard_option(
                 parse_ranged_i32(key, trimmed, 1, 20000, file, line, raw_line, errors)
             {
                 keyboard.repeat_delay = delay;
-            }
-        }
-        _ => return false,
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_visual_option(
-    visual: &mut VisualConfig,
-    key: &str,
-    value: &str,
-    file: &str,
-    line: usize,
-    raw_line: &str,
-    errors: &mut ConfigErrorStore,
-) -> bool {
-    let trimmed = value.trim();
-    let mut parse_col = |target: &mut crate::common::types::ColorRgba| {
-        if let Some(color) = parse_color(trimmed) {
-            *target = color;
-        } else {
-            errors.record_error(
-                Some(file),
-                line,
-                Some(raw_line),
-                format!("invalid color value '{trimmed}' for key '{key}'"),
-            );
-        }
-    };
-    match key {
-        "border_px" => {
-            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 200, file, line, raw_line, errors) {
-                visual.border_px = v;
-            }
-        }
-        "no_border_when_single" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                visual.no_border_when_single = v;
-            }
-        }
-        "monocle_no_border" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                visual.monocle_no_border = v;
-            }
-        }
-        "root_color" => parse_col(&mut visual.root_color),
-        "border_color" => parse_col(&mut visual.border_color),
-        "focus_color" => parse_col(&mut visual.focus_color),
-        "maximized_screen_color" => parse_col(&mut visual.maximized_screen_color),
-        "urgent_color" => parse_col(&mut visual.urgent_color),
-        "scratchpad_color" => parse_col(&mut visual.scratchpad_color),
-        "global_color" => parse_col(&mut visual.global_color),
-        "overlay_color" => parse_col(&mut visual.overlay_color),
-        "drop_color" => parse_col(&mut visual.drop_color),
-        "split_color" => parse_col(&mut visual.split_color),
-        "shadows_color" => parse_col(&mut visual.shadows_color),
-        "dim_focused_color" => parse_col(&mut visual.dim_focused_color),
-        "dim_unfocused_color" => parse_col(&mut visual.dim_unfocused_color),
-        "focused_opacity" => {
-            if let Some(v) = parse_ranged_f32(key, trimmed, 0.0, 1.0, file, line, raw_line, errors)
-            {
-                visual.focused_opacity = v;
-            }
-        }
-        "unfocused_opacity" => {
-            if let Some(v) = parse_ranged_f32(key, trimmed, 0.0, 1.0, file, line, raw_line, errors)
-            {
-                visual.unfocused_opacity = v;
-            }
-        }
-        "shadows" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                visual.shadows = v;
-            }
-        }
-        "shadow_only_floating" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                visual.shadow_only_floating = v;
-            }
-        }
-        "shadows_size" => {
-            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 200, file, line, raw_line, errors) {
-                visual.shadows_size = v;
-            }
-        }
-        "shadows_blur" => {
-            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 200, file, line, raw_line, errors) {
-                visual.shadows_blur = v;
-            }
-        }
-        "shadows_position_x" => {
-            if let Some(v) = parse_ranged_i32(key, trimmed, -200, 200, file, line, raw_line, errors)
-            {
-                visual.shadows_position_x = v;
-            }
-        }
-        "shadows_position_y" => {
-            if let Some(v) = parse_ranged_i32(key, trimmed, -200, 200, file, line, raw_line, errors)
-            {
-                visual.shadows_position_y = v;
-            }
-        }
-        "dim_enable" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                visual.dim_enable = v;
-            }
-        }
-        _ => return false,
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_input_option(
-    input: &mut InputConfig,
-    key: &str,
-    value: &str,
-    file: &str,
-    line: usize,
-    raw_line: &str,
-    errors: &mut ConfigErrorStore,
-) -> bool {
-    let trimmed = value.trim();
-    match key {
-        "disable_trackpad" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.disable_trackpad = v;
-            }
-        }
-        "tap_to_click" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.tap_to_click = v;
-            }
-        }
-        "tap_and_drag" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.tap_and_drag = v;
-            }
-        }
-        "drag_lock" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.drag_lock = v;
-            }
-        }
-        "trackpad_natural_scrolling" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.trackpad_natural_scrolling = v;
-            }
-        }
-        "trackpad_disable_while_typing" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.trackpad_disable_while_typing = v;
-            }
-        }
-        "trackpad_left_handed" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.trackpad_left_handed = v;
-            }
-        }
-        "trackpad_middle_button_emulation" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.trackpad_middle_button_emulation = v;
-            }
-        }
-        "mouse_natural_scrolling" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.mouse_natural_scrolling = v;
-            }
-        }
-        "mouse_left_handed" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.mouse_left_handed = v;
-            }
-        }
-        "mouse_middle_button_emulation" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                input.mouse_middle_button_emulation = v;
-            }
-        }
-        "mouse_accel_profile" | "trackpad_accel_profile" => {
-            let parsed = match trimmed.to_ascii_lowercase().as_str() {
-                "0" | "none" | "default" => Ok(None),
-                "1" | "flat" => Ok(Some(AccelProfileConfig::Flat)),
-                "2" | "adaptive" => Ok(Some(AccelProfileConfig::Adaptive)),
-                _ => Err(()),
-            };
-            match parsed {
-                Ok(profile) => {
-                    if key == "mouse_accel_profile" {
-                        input.mouse_accel_profile = profile;
-                    } else {
-                        input.trackpad_accel_profile = profile;
-                    }
-                }
-                Err(()) => errors.record_error(
-                    Some(file),
-                    line,
-                    Some(raw_line),
-                    format!("{key} must be 0/default, 1/flat, or 2/adaptive (got '{trimmed}')"),
-                ),
-            }
-        }
-        "mouse_accel_speed" | "trackpad_accel_speed" => {
-            if let Some(v) = parse_ranged_f32(key, trimmed, -1.0, 1.0, file, line, raw_line, errors)
-            {
-                if key == "mouse_accel_speed" {
-                    input.mouse_accel_speed = f64::from(v);
-                } else {
-                    input.trackpad_accel_speed = f64::from(v);
-                }
-            }
-        }
-        "button_map" => match trimmed.to_ascii_lowercase().as_str() {
-            "0" | "lrm" => input.button_map = TapButtonMapConfig::LeftRightMiddle,
-            "1" | "lmr" => input.button_map = TapButtonMapConfig::LeftMiddleRight,
-            _ => errors.record_error(
-                Some(file),
-                line,
-                Some(raw_line),
-                format!("button_map must be 0/lrm or 1/lmr (got '{trimmed}')"),
-            ),
-        },
-        "axis_scroll_factor" | "trackpad_scroll_factor" => {
-            if let Some(v) =
-                parse_ranged_f32(key, trimmed, 0.05, 20.0, file, line, raw_line, errors)
-            {
-                if key == "axis_scroll_factor" {
-                    input.axis_scroll_factor = f64::from(v);
-                } else {
-                    input.trackpad_scroll_factor = f64::from(v);
-                }
             }
         }
         _ => return false,
@@ -1247,6 +1149,171 @@ fn apply_layout_option(
         "gap_outer_vertical" => {
             if let Some(v) = parse_ranged_i32(key, trimmed, 0, 1000, file, line, raw_line, errors) {
                 layout.gap_outer_vertical = v;
+            }
+        }
+        "idle_inhibit_when_fullscreen" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.idle_inhibit_when_fullscreen = v;
+            }
+        }
+        "idle_inhibit_ignore_visible" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.idle_inhibit_ignore_visible = v;
+            }
+        }
+        "sloppy_focus" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.sloppy_focus = v;
+            }
+        }
+        "swipe_min_threshold" => {
+            if let Some(v) =
+                parse_ranged_f32(key, trimmed, 0., 100000., file, line, raw_line, errors)
+            {
+                layout.swipe_min_threshold = f64::from(v);
+            }
+        }
+        "shadows" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.shadows = v;
+            }
+        }
+        "shadow_only_floating" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.shadow_only_floating = v;
+            }
+        }
+        "shadows_size" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 4096, file, line, raw_line, errors) {
+                layout.shadows_size = v;
+            }
+        }
+        "shadows_blur" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 4096, file, line, raw_line, errors) {
+                layout.shadows_blur = v;
+            }
+        }
+        "shadows_position_x" => {
+            if let Some(v) =
+                parse_ranged_i32(key, trimmed, -4096, 4096, file, line, raw_line, errors)
+            {
+                layout.shadows_position_x = v;
+            }
+        }
+        "shadows_position_y" => {
+            if let Some(v) =
+                parse_ranged_i32(key, trimmed, -4096, 4096, file, line, raw_line, errors)
+            {
+                layout.shadows_position_y = v;
+            }
+        }
+        "border_px" => {
+            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 200, file, line, raw_line, errors) {
+                layout.border_px = v;
+            }
+        }
+        "dim_enable" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.dim_enable = v;
+            }
+        }
+        "monocle_no_border" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.monocle_no_border = v;
+            }
+        }
+        "no_border_when_single" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.no_border_when_single = v;
+            }
+        }
+        "focused_opacity" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, 0., 1., file, line, raw_line, errors) {
+                layout.focused_opacity = v;
+            }
+        }
+        "unfocused_opacity" => {
+            if let Some(v) = parse_ranged_f32(key, trimmed, 0., 1., file, line, raw_line, errors) {
+                layout.unfocused_opacity = v;
+            }
+        }
+        "dim_focused_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                layout.dim_focused_color = c;
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
+        "dim_unfocused_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                layout.dim_unfocused_color = c;
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
+        "focus_color" | "root_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                if key == "root_color" {
+                    layout.root_color = c;
+                } else {
+                    layout.focus_color = c;
+                }
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
+        "shadows_color" | "scratchpad_color" | "maximized_screen_color" | "border_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                match key {
+                    "shadows_color" => layout.shadows_color = c,
+                    "scratchpad_color" => layout.scratchpad_color = c,
+                    "maximized_screen_color" => layout.maximized_screen_color = c,
+                    _ => layout.border_color = c,
+                }
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
+            }
+        }
+        "urgent_color" => {
+            if let Some(c) =
+                parse_color(trimmed).filter(|c| c.to_premultiplied().iter().all(|n| n.is_finite()))
+            {
+                layout.urgent_color = c;
+            } else {
+                errors.record_error(
+                    Some(file),
+                    line,
+                    Some(raw_line),
+                    format!("invalid color for '{key}'"),
+                );
             }
         }
         "smart_gaps" => {
@@ -1454,39 +1521,6 @@ fn apply_layout_option(
             }
             if valid {
                 layout.circle_layout = list;
-            }
-        }
-        "sloppy_focus" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                layout.sloppy_focus = v;
-            }
-        }
-        "focus_on_activate" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                layout.focus_on_activate = v;
-            }
-        }
-        "axis_bind_apply_timeout" => {
-            if let Some(v) = parse_ranged_i32(key, trimmed, 0, 10_000, file, line, raw_line, errors)
-            {
-                layout.axis_bind_apply_timeout = v as u32;
-            }
-        }
-        "swipe_min_threshold" => {
-            if let Some(v) =
-                parse_ranged_f32(key, trimmed, 0.0, 1000.0, file, line, raw_line, errors)
-            {
-                layout.swipe_min_threshold = f64::from(v);
-            }
-        }
-        "idle_inhibit_ignore_visible" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                layout.idle_inhibit_ignore_visible = v;
-            }
-        }
-        "idle_inhibit_when_fullscreen" => {
-            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
-                layout.idle_inhibit_when_fullscreen = v;
             }
         }
         _ => {}

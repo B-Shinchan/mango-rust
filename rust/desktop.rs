@@ -1,11 +1,15 @@
+mod activation;
 mod arrangement;
 mod config_runtime;
 mod output_state;
+pub(crate) mod scene;
 mod scratchpad;
 mod session;
 mod tag_navigation;
 #[cfg(test)]
 mod tests;
+mod toplevel_list;
+mod toplevel_management;
 mod window_commands;
 #[cfg(feature = "xwayland")]
 mod x11_windows;
@@ -17,42 +21,30 @@ use smithay::{
         allocator::dmabuf::Dmabuf,
         renderer::{
             ImportAll, Renderer, Texture,
-            element::{AsRenderElements, Id, surface::WaylandSurfaceRenderElement},
-            utils::CommitCounter,
+            element::{AsRenderElements, surface::WaylandSurfaceRenderElement},
         },
     },
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState, keyboard::Keycode, pointer::CursorImageStatus},
     output::Output,
     reexports::{
-        wayland_protocols::xdg::{
-            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
-            shell::server::xdg_toplevel,
-        },
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             DisplayHandle, Resource,
             protocol::{wl_seat::WlSeat, wl_surface::WlSurface},
         },
     },
-    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
     wayland::{
-        compositor::{CompositorState, get_parent, with_states},
-        cursor_shape::CursorShapeManagerState,
+        compositor::{CompositorState, get_parent},
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState},
-        fractional_scale::{FractionalScaleManagerState, with_fractional_scale},
-        idle_inhibit::IdleInhibitManagerState,
+        foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListState},
         output::OutputManagerState,
-        pointer_constraints::PointerConstraintsState,
         relative_pointer::RelativePointerManagerState,
-        selection::{
-            data_device::DataDeviceState, primary_selection::PrimarySelectionState,
-            wlr_data_control::DataControlState,
-        },
-        shell::xdg::{ToplevelSurface, XdgShellState, decoration::XdgDecorationState},
+        selection::{data_device::DataDeviceState, ext_data_control, wlr_data_control},
+        shell::xdg::{ToplevelSurface, XdgShellState},
         shm::ShmState,
-        single_pixel_buffer::SinglePixelBufferState,
         viewporter::ViewporterState,
-        xdg_activation::XdgActivationState,
     },
 };
 
@@ -60,7 +52,6 @@ use crate::{
     backend::OutputSerial,
     common::types::{Direction, MAX_TAGS},
     config::MangoConfig,
-    dispatch::MoveResizeMode,
     keyboard_focus::KeyboardFocus,
     layer_shell::{LayerPass, LayerShell},
     layout::{
@@ -72,7 +63,7 @@ use crate::{
     tags::TagSet,
     window_state::{
         AxisChange, DragOperation, Presentation, Scratchpad, WindowDrag,
-        constrain_floating_location, nearest_resize_edge, requested_size,
+        constrain_floating_location, requested_size,
     },
 };
 
@@ -88,13 +79,11 @@ fn scroller_orientation(layout: Layout) -> Option<ScrollOrientation> {
 
 pub(crate) type DmabufValidator = Box<dyn FnMut(&Dmabuf) -> bool>;
 
-#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SwipeGestureState {
     pub(crate) fingers: u32,
     pub(crate) dx: f64,
     pub(crate) dy: f64,
 }
-
 pub(crate) struct ClientWindow {
     pub(crate) id: u64,
     pub(crate) window: Window,
@@ -104,54 +93,21 @@ pub(crate) struct ClientWindow {
     pub(crate) presentation: Presentation,
     pub(crate) floating: bool,
     pub(crate) scratchpad: Option<Scratchpad>,
+    pub(crate) urgent: bool,
+    effects: std::cell::RefCell<[smithay::backend::renderer::element::solid::SolidColorBuffer; 9]>,
+    no_border: bool,
+    no_shadow: bool,
+    focused_opacity: Option<f32>,
+    unfocused_opacity: Option<f32>,
+    allow_csd: bool,
+    activation_bypass: bool,
     float_geometry: Option<Rectangle<i32, Logical>>,
     tiled_geometry: Rectangle<i32, Logical>,
-    pub(crate) mapped: bool,
-    pub(crate) no_border: bool,
-    pub(crate) no_shadow: bool,
-    pub(crate) allow_csd: bool,
-    pub(crate) focused_opacity: Option<f32>,
-    pub(crate) unfocused_opacity: Option<f32>,
-    pub(crate) border_ids: [Id; 4],
-    pub(crate) shadow_ids: [Id; 4],
-    pub(crate) dim_id: Id,
+    mapped: bool,
+    foreign_toplevel: Option<ForeignToplevelHandle>,
 }
 
 impl ClientWindow {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        id: u64,
-        window: Window,
-        tags: TagSet,
-        output_name: Option<String>,
-        geometry: Rectangle<i32, Logical>,
-        presentation: Presentation,
-        floating: bool,
-        float_geometry: Option<Rectangle<i32, Logical>>,
-    ) -> Self {
-        Self {
-            id,
-            window,
-            tags,
-            output_name,
-            geometry,
-            presentation,
-            floating,
-            scratchpad: None,
-            float_geometry,
-            tiled_geometry: Rectangle::default(),
-            mapped: false,
-            no_border: false,
-            no_shadow: false,
-            allow_csd: false,
-            focused_opacity: None,
-            unfocused_opacity: None,
-            border_ids: std::array::from_fn(|_| Id::new()),
-            shadow_ids: std::array::from_fn(|_| Id::new()),
-            dim_id: Id::new(),
-        }
-    }
-
     pub(crate) fn minimized(&self) -> bool {
         matches!(self.scratchpad, Some(Scratchpad::Hidden { .. }))
     }
@@ -164,42 +120,44 @@ pub(crate) struct Desktop {
     pub(crate) seat_state: SeatState<Self>,
     pub(crate) compositor: CompositorState,
     pub(crate) xdg_shell: XdgShellState,
-    _xdg_decoration: XdgDecorationState,
+    xdg_activation: smithay::wayland::xdg_activation::XdgActivationState,
+    foreign_toplevels: ForeignToplevelListState,
+    taskbars: toplevel_management::Taskbars,
     pub(crate) layers: LayerShell,
     pub(crate) shm: ShmState,
     pub(crate) _output_manager: OutputManagerState,
     _viewporter: ViewporterState,
     _relative_pointer: RelativePointerManagerState,
-    _cursor_shape: CursorShapeManagerState,
-    _single_pixel_buffer: SinglePixelBufferState,
+    pub(crate) session_lock: crate::protocols::lock::Session,
+    pub(crate) idle: crate::protocols::idle::Idle,
+    pub(crate) primary: smithay::wayland::selection::primary_selection::PrimarySelectionState,
     pub(crate) data_device: DataDeviceState,
-    pub(crate) primary_selection: PrimarySelectionState,
-    pub(crate) data_control: DataControlState,
-    _idle_inhibit: IdleInhibitManagerState,
-    _fractional_scale: FractionalScaleManagerState,
-    pub(crate) xdg_activation: XdgActivationState,
-    _pointer_constraints: PointerConstraintsState,
+    pub(crate) ext_data_control: ext_data_control::DataControlState,
+    pub(crate) wlr_data_control: wlr_data_control::DataControlState,
     pub(crate) dmabuf_state: DmabufState,
     pub(crate) dmabuf_global: Option<DmabufGlobal>,
     pub(crate) dmabuf_validator: Option<DmabufValidator>,
     pub(crate) popups: PopupManager,
     pub(crate) cursor_status: CursorImageStatus,
     pub(crate) pending_vt: Option<i32>,
+    pub(crate) forwarded_buttons: HashSet<u32>,
     pub(crate) shortcuts: HashSet<Keycode>,
-    pub(crate) held_mouse_bindings: HashSet<u32>,
     pub(crate) last_hold_keycode: Option<Keycode>,
-    pub(crate) last_axis_bind_ms: Option<u32>,
+    pub(crate) input_devices: Vec<serde_json::Value>,
+    pub(crate) shortcut_repeat: Option<crate::input::ShortcutRepeatState>,
     pub(crate) active_swipe: Option<SwipeGestureState>,
-    pub(crate) idle_inhibitors: Vec<WlSurface>,
-    pub(crate) decoration_commit: CommitCounter,
+    pub(crate) last_axis: Option<(u32, bool)>,
+    pub(crate) last_input_time: u32,
     pub(crate) key_mode: String,
     pub(crate) last_reload_error: Option<String>,
+    pub(crate) config_generation: u64,
     applied_once_window_rules: HashSet<usize>,
     pub(crate) config: MangoConfig,
     windows: Vec<ClientWindow>,
     next_window_id: u64,
     output_states: OutputRegistry,
     drag: Option<WindowDrag>,
+    session_backend: Option<crate::backend::BackendKind>,
     wayland_socket: Option<std::ffi::OsString>,
     ipc_socket_path: Option<std::path::PathBuf>,
     x11_display: Option<std::ffi::OsString>,
@@ -235,10 +193,14 @@ impl Desktop {
         )?;
         seat.add_pointer();
 
+        smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Self>(&display);
+        let primary = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<
+            Self,
+        >(&display);
+        smithay::wayland::text_input::TextInputManagerState::new::<Self>(&display);
+        smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&display);
+        smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&display);
         let output_states = OutputRegistry::new(&config);
-        let primary_selection = PrimarySelectionState::new::<Self>(&display);
-        let data_control =
-            DataControlState::new::<Self, _>(&display, Some(&primary_selection), |_| true);
 
         Ok(Self {
             space: Space::default(),
@@ -251,21 +213,30 @@ impl Desktop {
                     xdg_toplevel::WmCapabilities::Minimize,
                 ],
             ),
-            _xdg_decoration: XdgDecorationState::new::<Self>(&display),
+            foreign_toplevels: ForeignToplevelListState::new::<Self>(&display),
+            xdg_activation: smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(
+                &display,
+            ),
+            taskbars: toplevel_management::Taskbars::new(&display),
             layers: LayerShell::new(&display),
             shm: ShmState::new::<Self>(&display, Vec::new()),
             _output_manager: OutputManagerState::new_with_xdg_output::<Self>(&display),
             _viewporter: ViewporterState::new::<Self>(&display),
             _relative_pointer: RelativePointerManagerState::new::<Self>(&display),
-            _cursor_shape: CursorShapeManagerState::new::<Self>(&display),
-            _single_pixel_buffer: SinglePixelBufferState::new::<Self>(&display),
             data_device: DataDeviceState::new::<Self>(&display),
-            primary_selection,
-            data_control,
-            _idle_inhibit: IdleInhibitManagerState::new::<Self>(&display),
-            _fractional_scale: FractionalScaleManagerState::new::<Self>(&display),
-            xdg_activation: XdgActivationState::new::<Self>(&display),
-            _pointer_constraints: PointerConstraintsState::new::<Self>(&display),
+            ext_data_control: ext_data_control::DataControlState::new::<Self, _>(
+                &display,
+                Some(&primary),
+                crate::protocols::ClientState::can_manage_clipboard,
+            ),
+            wlr_data_control: wlr_data_control::DataControlState::new::<Self, _>(
+                &display,
+                Some(&primary),
+                crate::protocols::ClientState::can_manage_clipboard,
+            ),
+            session_lock: crate::protocols::lock::Session::new(&display),
+            idle: crate::protocols::idle::Idle::new(&display),
+            primary,
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
             dmabuf_validator: None,
@@ -285,21 +256,24 @@ impl Desktop {
             display,
             seat,
             seat_state,
+            forwarded_buttons: HashSet::new(),
             shortcuts: HashSet::new(),
-            held_mouse_bindings: HashSet::new(),
             last_hold_keycode: None,
-            last_axis_bind_ms: None,
+            input_devices: Vec::new(),
+            shortcut_repeat: None,
             active_swipe: None,
-            idle_inhibitors: Vec::new(),
-            decoration_commit: CommitCounter::default(),
+            last_axis: None,
+            last_input_time: 0,
             key_mode: "default".to_owned(),
             last_reload_error: None,
+            config_generation: 0,
             applied_once_window_rules: HashSet::new(),
             config,
             windows: Vec::new(),
             next_window_id: 1,
             output_states,
             drag: None,
+            session_backend: None,
             wayland_socket: None,
             ipc_socket_path: None,
             x11_display: None,
@@ -311,10 +285,12 @@ impl Desktop {
 
     pub(crate) fn set_session_env(
         &mut self,
+        backend: crate::backend::BackendKind,
         wayland_socket: std::ffi::OsString,
         ipc_socket_path: std::path::PathBuf,
         x11_display: Option<std::ffi::OsString>,
     ) {
+        self.session_backend = Some(backend);
         self.wayland_socket = Some(wayland_socket);
         self.ipc_socket_path = Some(ipc_socket_path);
         self.x11_display = x11_display;
@@ -341,12 +317,15 @@ impl Desktop {
 
     /// Registers a newly mapped output with isolated per-output tag/layout/master state.
     pub(crate) fn apply_tag_rules_for_output(&mut self, output: &Output) {
+        self.session_lock.add_output(output);
         self.output_states.register_output(&self.config, output);
         self.relayout();
+        self.reconcile_output_pointer();
     }
 
     /// Removes per-output state cleanly when an output disconnects and migrates orphaned clients.
     pub(crate) fn remove_output(&mut self, output: &Output) {
+        self.session_lock.remove_output(output);
         self.layers.remove_output(output);
         let removed_name = output.name();
         let space_fallback = self
@@ -363,6 +342,7 @@ impl Desktop {
             }
         }
         self.relayout();
+        self.reconcile_output_pointer();
     }
 
     pub(crate) fn init_dmabuf(&mut self, feedback: &DmabufFeedback, validator: DmabufValidator) {
@@ -391,17 +371,56 @@ impl Desktop {
     pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
         let view = self.view();
         let output_name = self.active_output_name();
-        self.windows.push(ClientWindow::new(
-            self.next_window_id,
-            Window::new_wayland_window(surface),
-            view,
+        self.windows.push(ClientWindow {
+            id: self.next_window_id,
+            window: Window::new_wayland_window(surface),
+            tags: view,
             output_name,
-            Rectangle::default(),
-            Presentation::Tiled,
-            false,
-            None,
-        ));
+            geometry: Rectangle::default(),
+            tiled_geometry: Rectangle::default(),
+            presentation: Presentation::Tiled,
+            floating: false,
+            scratchpad: None,
+            urgent: false,
+            effects: Default::default(),
+            no_border: false,
+            no_shadow: false,
+            focused_opacity: None,
+            unfocused_opacity: None,
+            allow_csd: false,
+            activation_bypass: false,
+            float_geometry: None,
+            mapped: false,
+            foreign_toplevel: None,
+        });
         self.next_window_id += 1;
+    }
+
+    pub(crate) fn permits_csd(&self, surface: &WlSurface) -> bool {
+        let Some(entry) = self.windows.iter().find(|e| {
+            e.window
+                .toplevel()
+                .is_some_and(|t| t.wl_surface() == surface)
+        }) else {
+            return false;
+        };
+        if entry.mapped {
+            return entry.allow_csd;
+        }
+        let (app, title) = window_identifiers(&entry.window);
+        self.config
+            .window_rules
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, r)| {
+                if r.once && self.applied_once_window_rules.contains(&i) {
+                    return None;
+                }
+                r.allow_csd
+                    .filter(|_| r.matches(app.as_deref(), title.as_deref()))
+            })
+            .unwrap_or(false)
     }
 
     pub(crate) fn update_window(&mut self, root: &WlSurface, root_commit: bool, buffered: bool) {
@@ -440,6 +459,8 @@ impl Desktop {
                 pending.size = None;
             });
             toplevel.reset_initial_configure_sent();
+            entry.close_foreign_toplevel(&mut self.foreign_toplevels);
+            self.taskbars.close(entry.id);
             let window = entry.window.clone();
             let client_id = entry.id;
             if self.drag.is_some_and(|drag| drag.id == client_id) {
@@ -451,7 +472,9 @@ impl Desktop {
                 .remove_client_layout_states(client_id, &self.config.layout);
             self.relayout();
         } else if !toplevel.is_initial_configure_sent() {
-            toplevel.send_configure();
+            let top = toplevel.clone();
+            self.update_decoration(&top);
+            top.send_configure();
         } else if !entry.mapped && buffered {
             let owner = if entry.presentation == Presentation::Fullscreen {
                 entry.output_name.clone()
@@ -481,6 +504,14 @@ impl Desktop {
 
     pub(super) fn insert_mapped_client(&mut self, mut entry: ClientWindow) {
         let (app_id, title) = window_identifiers(&entry.window);
+        entry.foreign_toplevel =
+            Some(self.publish_foreign_toplevel(app_id.as_deref(), title.as_deref()));
+        entry.allow_csd = false;
+        entry.activation_bypass = false;
+        entry.no_border = false;
+        entry.no_shadow = false;
+        entry.focused_opacity = None;
+        entry.unfocused_opacity = None;
         let mut rule_floating: Option<bool> = None;
         let mut rule_fullscreen: Option<bool> = None;
         let mut rule_maximized: Option<bool> = None;
@@ -502,6 +533,9 @@ impl Desktop {
             }
             if rule.once {
                 self.applied_once_window_rules.insert(idx);
+            }
+            if let Some(v) = rule.activation_bypass {
+                entry.activation_bypass = v;
             }
             if let Some(floating) = rule.is_floating {
                 rule_floating = Some(floating);
@@ -570,19 +604,6 @@ impl Desktop {
         } else if rule_maximized == Some(true) {
             entry.presentation = Presentation::Maximized;
         }
-        if let Some(toplevel) = entry.window.toplevel() {
-            let mode = if entry.allow_csd {
-                DecorationMode::ClientSide
-            } else {
-                DecorationMode::ServerSide
-            };
-            toplevel.with_pending_state(|state| {
-                if state.decoration_mode.is_some() {
-                    state.decoration_mode = Some(mode);
-                }
-            });
-        }
-
         let tag_num = entry.tags.first() + 1;
         let monitor = entry
             .output_name
@@ -636,7 +657,7 @@ impl Desktop {
                     } else {
                         w.round() as i32
                     };
-                    geom.size.w = px.max(1);
+                    geom.size.w = px.clamp(1, 65535);
                     resized = true;
                 }
                 if let Some(h) = rule_height {
@@ -645,7 +666,7 @@ impl Desktop {
                     } else {
                         h.round() as i32
                     };
-                    geom.size.h = px.max(1);
+                    geom.size.h = px.clamp(1, 65535);
                     resized = true;
                 }
                 if resized && !no_force_center {
@@ -805,7 +826,9 @@ impl Desktop {
     }
 
     fn remove_managed_window(&mut self, index: usize) {
-        let entry = self.windows.remove(index);
+        let mut entry = self.windows.remove(index);
+        entry.close_foreign_toplevel(&mut self.foreign_toplevels);
+        self.taskbars.close(entry.id);
         if self.drag.is_some_and(|drag| drag.id == entry.id) {
             self.drag = None;
         }
@@ -992,44 +1015,42 @@ impl Desktop {
         }) else {
             return;
         };
-        if !self.windows[index].floating && !self.make_floating(index, false) {
-            return;
-        }
-        let entry = &self.windows[index];
-        let Some(geometry) = entry.float_geometry else {
-            return;
-        };
-        self.drag = Some(WindowDrag {
-            id: entry.id,
-            button: start.button,
-            operation,
-            pointer: start.location,
-            geometry,
-        });
-        if matches!(operation, DragOperation::Resize(_)) {
-            surface.with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Resizing));
-        }
-        let window = entry.window.clone();
-        self.focus(Some(window));
-        self.relayout();
+        self.begin_drag(index, start.button, start.location, operation);
     }
 
-    pub(crate) fn start_compositor_drag(&mut self, mode: MoveResizeMode, button: u32) {
-        if self.drag.is_some() {
-            return;
-        }
-        let pointer = self.pointer_location();
-        let index = match self.pointer_target(pointer).map(|t| t.focus) {
-            Some(PointerFocus::Window(window)) => self
-                .windows
-                .iter()
-                .position(|entry| entry.mapped && entry.window == window),
-            _ => self.focused_window_index(),
-        };
-        let Some(index) = index else {
+    pub(crate) fn start_bound_drag(&mut self, button: u32, resize: bool) {
+        let point = self.pointer_location();
+        let Some(PointerFocus::Window(window)) =
+            self.pointer_target(point).map(|target| target.focus)
+        else {
             return;
         };
-        if self.windows[index].presentation != Presentation::Tiled {
+        let Some(index) = self
+            .windows
+            .iter()
+            .position(|e| e.window == window && e.mapped && e.presentation == Presentation::Tiled)
+        else {
+            return;
+        };
+        let operation = if resize {
+            DragOperation::Resize(crate::window_state::resize_corner(
+                self.windows[index].geometry,
+                point,
+            ))
+        } else {
+            DragOperation::Move
+        };
+        self.begin_drag(index, button, point, operation);
+    }
+
+    fn begin_drag(
+        &mut self,
+        index: usize,
+        button: u32,
+        point: Point<f64, Logical>,
+        operation: DragOperation,
+    ) {
+        if self.drag.is_some() || self.session_lock.active() {
             return;
         }
         if !self.windows[index].floating && !self.make_floating(index, false) {
@@ -1038,33 +1059,22 @@ impl Desktop {
         let entry = &self.windows[index];
         let Some(geometry) = entry.float_geometry else {
             return;
-        };
-        let operation = match mode {
-            MoveResizeMode::CurMove => DragOperation::Move,
-            MoveResizeMode::CurResize => {
-                DragOperation::Resize(nearest_resize_edge(pointer, geometry))
-            }
         };
         self.drag = Some(WindowDrag {
             id: entry.id,
             button,
             operation,
-            pointer,
+            pointer: point,
             geometry,
         });
         if matches!(operation, DragOperation::Resize(_))
-            && let Some(toplevel) = entry.window.toplevel()
+            && let Some(surface) = entry.window.toplevel()
         {
-            toplevel
-                .with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Resizing));
+            surface.with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Resizing));
         }
         let window = entry.window.clone();
         self.focus(Some(window));
         self.relayout();
-    }
-
-    pub(crate) fn is_dragging(&self) -> bool {
-        self.drag.is_some()
     }
 
     pub(crate) fn update_window_drag(&mut self, point: Point<f64, Logical>) {
@@ -1123,6 +1133,19 @@ impl Desktop {
         self.output_states.state_for(name)
     }
 
+    pub(crate) fn toggle_render_border(&mut self) {
+        let state = self.active_state_mut();
+        let idx = state.view.first();
+        state.render_borders[idx] = !state.render_borders[idx];
+    }
+
+    pub(crate) fn switch_keyboard_layout(&mut self) {
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.with_xkb_state(self, |mut xkb| {
+                xkb.cycle_next_layout();
+            });
+        }
+    }
     fn active_state(&self) -> &OutputState {
         let name = self.active_output_name();
         self.state_for_name(name.as_deref())
@@ -1233,168 +1256,12 @@ impl Desktop {
         self.output_states.layout_for(output_name, index)
     }
 
-    pub(crate) fn windows_slice(&self) -> &[ClientWindow] {
-        &self.windows
-    }
-
-    pub(crate) fn render_borders_for(&self, output_name: &str, index: usize) -> bool {
-        self.output_states.render_borders_for(output_name, index)
-    }
-
-    pub(crate) fn toggle_render_border(&mut self) {
-        let state = self.active_state_mut();
-        let idx = state.view.first();
-        state.render_borders[idx] = !state.render_borders[idx];
-        self.decoration_commit.increment();
-    }
-
-    pub(crate) fn switch_keyboard_layout(&mut self) {
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.with_xkb_state(self, |mut xkb| {
-                xkb.cycle_next_layout();
-            });
-        }
-    }
-
-    pub(crate) fn window_allows_csd(&self, toplevel: &ToplevelSurface) -> bool {
-        let surface = toplevel.wl_surface();
-        if let Some(entry) = self.windows.iter().find(|entry| {
-            entry
-                .window
-                .toplevel()
-                .is_some_and(|t| t.wl_surface() == surface)
-        }) && entry.allow_csd
-        {
-            return true;
-        }
-        let (app_id, title) = with_states(surface, |states| {
-            states
-                .data_map
-                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                .and_then(|data| data.lock().ok())
-                .map(|attrs| (attrs.app_id.clone(), attrs.title.clone()))
-                .unwrap_or_default()
-        });
-        let mut allowed = false;
-        for rule in &self.config.window_rules {
-            if rule.matches(app_id.as_deref(), title.as_deref())
-                && let Some(csd) = rule.allow_csd
-            {
-                allowed = csd;
-            }
-        }
-        allowed
-    }
-
-    pub(crate) fn update_surface_fractional_scale(&self, surface: &WlSurface) {
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
-        let output = self
-            .windows
-            .iter()
-            .find(|entry| {
-                entry
-                    .window
-                    .toplevel()
-                    .is_some_and(|t| t.wl_surface() == &root)
-            })
-            .and_then(|entry| entry.output_name.as_deref())
-            .and_then(|name| self.space.outputs().find(|o| o.name() == name))
-            .or_else(|| self.space.outputs().next());
-        let scale = output.map_or(1.0, |o| o.current_scale().fractional_scale());
-        with_states(surface, |states| {
-            with_fractional_scale(states, |fs| {
-                fs.set_preferred_scale(scale);
-            });
-        });
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn has_active_idle_inhibitor(&self) -> bool {
-        if self.config.layout.idle_inhibit_when_fullscreen
-            && self
-                .space
-                .outputs()
-                .any(|output| self.fullscreen_window(output).is_some())
-        {
-            return true;
-        }
-        for surface in &self.idle_inhibitors {
-            if !surface.alive() {
-                continue;
-            }
-            if self.config.layout.idle_inhibit_ignore_visible {
-                return true;
-            }
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-            let visible = self.windows.iter().any(|entry| {
-                entry.mapped
-                    && !entry.minimized()
-                    && entry
-                        .window
-                        .toplevel()
-                        .is_some_and(|t| t.wl_surface() == &root)
-                    && entry
-                        .output_name
-                        .as_deref()
-                        .is_some_and(|name| self.view_for(name).intersects(entry.tags))
-            });
-            if visible {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn activate_surface(&mut self, surface: &WlSurface) {
-        if !self.config.layout.focus_on_activate {
-            return;
-        }
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
-        let Some(index) = self.windows.iter().position(|entry| {
-            entry.mapped
-                && entry
-                    .window
-                    .toplevel()
-                    .is_some_and(|t| t.wl_surface() == &root)
-        }) else {
-            return;
-        };
-        if self.windows[index].minimized()
-            && let Some(name) = self.windows[index]
-                .output_name
-                .clone()
-                .or_else(|| self.active_output_name())
-        {
-            let target_view = self.view_for(&name);
-            self.place_scratchpad(index, &name, target_view, false);
-            return;
-        }
-        let owner = self.windows[index].output_name.clone();
-        let tags = self.windows[index].tags;
-        let window = self.windows[index].window.clone();
-        if let Some(name) = owner {
-            self.output_states.set_active(name.clone());
-            let view = self.view_for(&name);
-            if !view.intersects(tags) {
-                self.output_states
-                    .set_view(Some(&name), TagSet::single(tags.first()), false);
-                self.relayout();
-            }
-        }
-        self.focus(Some(window));
-    }
-
     pub(crate) fn relayout(&mut self) {
-        self.decoration_commit.increment();
+        for output in self.space.outputs() {
+            if let Some(bounds) = self.space.output_geometry(output) {
+                self.session_lock.resize(output, bounds.size);
+            }
+        }
         self.arrange_windows(true);
     }
 
@@ -1427,8 +1294,19 @@ impl Desktop {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        if self.session_lock.active() {
+            self.focus_locker();
+            return;
+        }
         let panel_focus = self.exclusive_panel_focus().or(panel_focus);
         if let Some(window) = focus.as_ref().filter(|_| panel_focus.is_none()) {
+            if let Some(entry) = self
+                .windows
+                .iter_mut()
+                .find(|entry| &entry.window == window)
+            {
+                entry.urgent = false;
+            }
             self.space.raise_element(window, false);
             #[cfg(feature = "xwayland")]
             if let Some(wm) = self.xwm.as_mut()
@@ -1446,7 +1324,6 @@ impl Desktop {
         let focus = panel_focus
             .map(KeyboardFocus::Wayland)
             .or_else(|| focus.as_ref().and_then(KeyboardFocus::from_window));
-        self.decoration_commit.increment();
         keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
     }
 
@@ -1750,6 +1627,10 @@ impl Desktop {
         let Some(index) = self.focused_window_index() else {
             return;
         };
+        self.close_window(index);
+    }
+
+    fn close_window(&self, index: usize) {
         let window = &self.windows[index].window;
         if let Some(toplevel) = window.toplevel() {
             toplevel.send_close();
@@ -2058,10 +1939,22 @@ impl Desktop {
         &self,
         point: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.session_lock.active() {
+            return self.space.output_under(point).find_map(|o| {
+                Some((
+                    self.session_lock.surface(o)?.clone(),
+                    self.space.output_geometry(o)?.loc.to_f64(),
+                ))
+            });
+        }
         self.pointer_target(point).map(|target| target.surface)
     }
 
     pub(crate) fn focus_under_pointer(&mut self, point: Point<f64, Logical>) {
+        if self.session_lock.active() {
+            self.focus_locker();
+            return;
+        }
         match self.pointer_target(point).map(|target| target.focus) {
             Some(PointerFocus::Window(window)) => self.focus(Some(window)),
             Some(PointerFocus::Panel(surface, output)) => {
@@ -2073,7 +1966,11 @@ impl Desktop {
     }
 
     pub(crate) fn focus_window_under_pointer_sloppy(&mut self, point: Point<f64, Logical>) {
-        if !self.config.layout.sloppy_focus || self.exclusive_panel_focus().is_some() {
+        if self.session_lock.active()
+            || self.drag.is_some()
+            || !self.config.layout.sloppy_focus
+            || self.exclusive_panel_focus().is_some()
+        {
             return;
         }
         if let Some(PointerFocus::Window(window)) =
@@ -2096,9 +1993,8 @@ impl Desktop {
     }
 
     fn pointer_target(&self, point: Point<f64, Logical>) -> Option<PointerTarget> {
-        let output = self.space.output_under(point).next();
+        let output = self.space.output_under(point).next()?;
         let panel = |pass| {
-            let output = output?;
             let (surface, location, focus) = self.layers.panel_under(output, point, pass)?;
             Some(PointerTarget {
                 surface: (surface, location),
@@ -2115,7 +2011,7 @@ impl Desktop {
                 focus: PointerFocus::Window(window.clone()),
             })
         };
-        if let Some(window) = output.and_then(|output| self.fullscreen_window(output)) {
+        if let Some(window) = self.fullscreen_window(output) {
             return panel(LayerPass::Overlay).or_else(|| {
                 let location = self.space.element_location(window)? - window.geometry().loc;
                 window_target(window, location)

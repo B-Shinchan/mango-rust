@@ -1132,6 +1132,40 @@ mod tests {
     }
 
     #[test]
+    fn portrait_nested_output_splits_top_then_left_on_batch_insert() {
+        // 954x1038 host window, ten-pixel outer gaps, five-pixel inner gaps.
+        let area = Rectangle::new((10, 10).into(), (934, 1018).into());
+        let cfg = LayoutConfig {
+            dwindle_split_ratio: 0.5,
+            ..Default::default()
+        };
+        let mut tree = DwindleTree::new();
+        let windows = [(1, area), (2, area), (3, area)];
+        let rects = tree.sync_and_arrange(
+            area,
+            5,
+            5,
+            &windows,
+            Some(1),
+            None,
+            Point::from((0.0, 0.0)),
+            &cfg,
+        );
+        assert_eq!(
+            rect_for(&rects, 1),
+            Rectangle::new((10, 10).into(), (465, 507).into())
+        );
+        assert_eq!(
+            rect_for(&rects, 2),
+            Rectangle::new((10, 522).into(), (934, 506).into())
+        );
+        assert_eq!(
+            rect_for(&rects, 3),
+            Rectangle::new((480, 10).into(), (464, 507).into())
+        );
+    }
+
+    #[test]
     fn incremental_open_splits_focused_branch_and_honors_split_ratio_and_directions() {
         let cfg = LayoutConfig {
             dwindle_split_ratio: 0.6,

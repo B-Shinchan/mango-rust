@@ -3,6 +3,7 @@
 pub mod binding;
 pub mod error_store;
 pub mod load;
+pub(crate) mod pointer;
 pub mod preset;
 pub mod schema;
 pub mod variable_expand;
@@ -13,13 +14,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::common::types::ColorRgba;
 use fancy_regex::Regex;
 
-use crate::{common::types::ColorRgba, layout::Layout, tags::TagSet};
-use binding::{
-    AxisBinding, GestureBinding, KeyBinding, KeyboardConfig, MouseBinding, SwitchBinding,
-    default_vt_bindings,
-};
+use crate::{layout::Layout, tags::TagSet};
+use binding::{KeyBinding, KeyboardConfig, default_vt_bindings};
 use error_store::ConfigErrorStore;
 use load::ConfigLoadError;
 use variable_expand::ConfigVarTable;
@@ -29,68 +28,6 @@ use variable_expand::ConfigVarTable;
 pub enum ConfigSourceKind {
     Conf,
     Toml,
-}
-
-/// Visual appearance, borders, shadows, opacity, and dim colors matching Mango `0.19.13`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct VisualConfig {
-    pub border_px: i32,
-    pub no_border_when_single: bool,
-    pub monocle_no_border: bool,
-    pub root_color: ColorRgba,
-    pub border_color: ColorRgba,
-    pub focus_color: ColorRgba,
-    pub maximized_screen_color: ColorRgba,
-    pub urgent_color: ColorRgba,
-    pub scratchpad_color: ColorRgba,
-    pub global_color: ColorRgba,
-    pub overlay_color: ColorRgba,
-    pub drop_color: ColorRgba,
-    pub split_color: ColorRgba,
-    pub focused_opacity: f32,
-    pub unfocused_opacity: f32,
-    pub shadows: bool,
-    pub shadow_only_floating: bool,
-    pub shadows_size: i32,
-    pub shadows_blur: i32,
-    pub shadows_position_x: i32,
-    pub shadows_position_y: i32,
-    pub shadows_color: ColorRgba,
-    pub dim_enable: bool,
-    pub dim_focused_color: ColorRgba,
-    pub dim_unfocused_color: ColorRgba,
-}
-
-impl Default for VisualConfig {
-    fn default() -> Self {
-        Self {
-            border_px: 4,
-            no_border_when_single: false,
-            monocle_no_border: false,
-            root_color: ColorRgba::from_u32_rgba(0x201b_14ff),
-            border_color: ColorRgba::from_u32_rgba(0x4444_44ff),
-            focus_color: ColorRgba::from_u32_rgba(0xc9b8_90ff),
-            maximized_screen_color: ColorRgba::from_u32_rgba(0x89aa_61ff),
-            urgent_color: ColorRgba::from_u32_rgba(0xad40_1fff),
-            scratchpad_color: ColorRgba::from_u32_rgba(0x516c_93ff),
-            global_color: ColorRgba::from_u32_rgba(0xb153_a7ff),
-            overlay_color: ColorRgba::from_u32_rgba(0x14a5_7cff),
-            drop_color: ColorRgba::from_u32_rgba(0x8fba_7c55),
-            split_color: ColorRgba::from_u32_rgba(0xeb44_1eff),
-            focused_opacity: 1.0,
-            unfocused_opacity: 1.0,
-            shadows: false,
-            shadow_only_floating: true,
-            shadows_size: 10,
-            shadows_blur: 15,
-            shadows_position_x: 0,
-            shadows_position_y: 0,
-            shadows_color: ColorRgba::from_u32_rgba(0x0000_00ff),
-            dim_enable: false,
-            dim_focused_color: ColorRgba::from_u32_rgba(0x0000_0000),
-            dim_unfocused_color: ColorRgba::from_u32_rgba(0x0000_0055),
-        }
-    }
 }
 
 /// Runtime layout and gap parameters matching Mango `0.19.13` (`config.*` defaults).
@@ -108,17 +45,36 @@ pub struct LayoutConfig {
     pub focus_direction_only_zone_overlap: bool,
     pub exchange_cross_monitor: bool,
     pub focus_cross_tag: bool,
-    pub sloppy_focus: bool,
-    pub focus_on_activate: bool,
-    pub axis_bind_apply_timeout: u32,
-    pub swipe_min_threshold: f64,
-    pub idle_inhibit_ignore_visible: bool,
-    pub idle_inhibit_when_fullscreen: bool,
     pub xkb_rules_layout: String,
     pub gap_inner_horizontal: i32,
     pub gap_inner_vertical: i32,
     pub gap_outer_horizontal: i32,
     pub gap_outer_vertical: i32,
+    pub idle_inhibit_when_fullscreen: bool,
+    pub idle_inhibit_ignore_visible: bool,
+    pub sloppy_focus: bool,
+    pub swipe_min_threshold: f64,
+    pub shadows: bool,
+    pub shadow_only_floating: bool,
+    pub shadows_size: i32,
+    pub shadows_blur: i32,
+    pub shadows_position_x: i32,
+    pub shadows_position_y: i32,
+    pub shadows_color: ColorRgba,
+    pub maximized_screen_color: ColorRgba,
+    pub scratchpad_color: ColorRgba,
+    pub border_px: i32,
+    pub dim_enable: bool,
+    pub monocle_no_border: bool,
+    pub no_border_when_single: bool,
+    pub focused_opacity: f32,
+    pub unfocused_opacity: f32,
+    pub dim_focused_color: ColorRgba,
+    pub dim_unfocused_color: ColorRgba,
+    pub root_color: ColorRgba,
+    pub focus_color: ColorRgba,
+    pub border_color: ColorRgba,
+    pub urgent_color: ColorRgba,
     pub smart_gaps: bool,
     pub default_master_factor: f32,
     pub default_master_count: usize,
@@ -157,17 +113,36 @@ impl Default for LayoutConfig {
             focus_direction_only_zone_overlap: true,
             exchange_cross_monitor: false,
             focus_cross_tag: false,
-            sloppy_focus: true,
-            focus_on_activate: true,
-            axis_bind_apply_timeout: 100,
-            swipe_min_threshold: 1.0,
-            idle_inhibit_ignore_visible: false,
-            idle_inhibit_when_fullscreen: false,
             xkb_rules_layout: "us".to_owned(),
             gap_inner_horizontal: 5,
             gap_inner_vertical: 5,
             gap_outer_horizontal: 10,
             gap_outer_vertical: 10,
+            idle_inhibit_when_fullscreen: false,
+            idle_inhibit_ignore_visible: false,
+            sloppy_focus: true,
+            swipe_min_threshold: 1.,
+            shadows: false,
+            shadow_only_floating: true,
+            shadows_size: 10,
+            shadows_blur: 15,
+            shadows_position_x: 0,
+            shadows_position_y: 0,
+            shadows_color: ColorRgba::from_u32_rgba(0xff),
+            maximized_screen_color: ColorRgba::from_u32_rgba(0x89aa61ff),
+            scratchpad_color: ColorRgba::from_u32_rgba(0x516c93ff),
+            border_px: 4,
+            dim_enable: false,
+            monocle_no_border: false,
+            no_border_when_single: false,
+            focused_opacity: 1.,
+            unfocused_opacity: 1.,
+            dim_focused_color: ColorRgba::from_u32_rgba(0x00000000),
+            dim_unfocused_color: ColorRgba::from_u32_rgba(0x00000055),
+            root_color: ColorRgba::from_u32_rgba(0x323232ff),
+            focus_color: ColorRgba::from_u32_rgba(0xc66b25ff),
+            border_color: ColorRgba::from_u32_rgba(0x444444ff),
+            urgent_color: ColorRgba::from_u32_rgba(0xad401fff),
             smart_gaps: false,
             default_master_factor: 0.55,
             default_master_count: 1,
@@ -225,6 +200,7 @@ pub struct MonitorMatch<'a> {
 /// Effective layout, master, and scroller defaults resolved for one tag slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedTagSettings {
+    pub no_render_border: bool,
     pub layout: Layout,
     pub master_count: usize,
     pub master_factor: f32,
@@ -232,7 +208,6 @@ pub struct ResolvedTagSettings {
     pub scroller_default_proportion_single: f32,
     pub scroller_ignore_proportion_single: bool,
     pub open_as_floating: bool,
-    pub no_render_border: bool,
 }
 
 /// Parsed valid option/rule/binding that cannot yet be applied by the Rust runtime.
@@ -260,6 +235,7 @@ pub struct WindowRuleConfig {
     pub no_border: Option<bool>,
     pub no_shadow: Option<bool>,
     pub no_force_center: Option<bool>,
+    pub activation_bypass: Option<bool>,
     pub allow_csd: Option<bool>,
     pub width: Option<f32>,
     pub height: Option<f32>,
@@ -286,6 +262,7 @@ impl PartialEq for WindowRuleConfig {
             && self.no_border == other.no_border
             && self.no_shadow == other.no_shadow
             && self.no_force_center == other.no_force_center
+            && self.activation_bypass == other.activation_bypass
             && self.allow_csd == other.allow_csd
             && self.width == other.width
             && self.height == other.height
@@ -327,83 +304,18 @@ impl WindowRuleConfig {
     }
 }
 
-/// Pointer acceleration profile matching libinput `LIBINPUT_CONFIG_ACCEL_PROFILE_*`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AccelProfileConfig {
-    Flat,
-    Adaptive,
-}
-
-/// Touchpad tap button mapping matching libinput `LIBINPUT_CONFIG_TAP_MAP_*`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TapButtonMapConfig {
-    #[default]
-    LeftRightMiddle,
-    LeftMiddleRight,
-}
-
-/// Applied pointer, trackpad, and scroll hardware configuration (`assets/config.conf`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct InputConfig {
-    pub disable_trackpad: bool,
-    pub tap_to_click: bool,
-    pub tap_and_drag: bool,
-    pub drag_lock: bool,
-    pub trackpad_natural_scrolling: bool,
-    pub trackpad_disable_while_typing: bool,
-    pub trackpad_left_handed: bool,
-    pub trackpad_middle_button_emulation: bool,
-    pub trackpad_accel_profile: Option<AccelProfileConfig>,
-    pub trackpad_accel_speed: f64,
-    pub mouse_natural_scrolling: bool,
-    pub mouse_left_handed: bool,
-    pub mouse_middle_button_emulation: bool,
-    pub mouse_accel_profile: Option<AccelProfileConfig>,
-    pub mouse_accel_speed: f64,
-    pub button_map: TapButtonMapConfig,
-    pub axis_scroll_factor: f64,
-    pub trackpad_scroll_factor: f64,
-}
-
-impl Default for InputConfig {
-    fn default() -> Self {
-        Self {
-            disable_trackpad: false,
-            tap_to_click: true,
-            tap_and_drag: true,
-            drag_lock: true,
-            trackpad_natural_scrolling: false,
-            trackpad_disable_while_typing: true,
-            trackpad_left_handed: false,
-            trackpad_middle_button_emulation: false,
-            trackpad_accel_profile: None,
-            trackpad_accel_speed: 0.0,
-            mouse_natural_scrolling: false,
-            mouse_left_handed: false,
-            mouse_middle_button_emulation: false,
-            mouse_accel_profile: None,
-            mouse_accel_speed: 0.0,
-            button_map: TapButtonMapConfig::LeftRightMiddle,
-            axis_scroll_factor: 1.0,
-            trackpad_scroll_factor: 1.0,
-        }
-    }
-}
-
 /// Complete loaded configuration snapshot for compositor startup and `-p` validation.
 #[derive(Clone, Debug)]
 pub struct MangoConfig {
     pub source_path: Option<PathBuf>,
     pub loaded_files: Vec<PathBuf>,
     pub layout: LayoutConfig,
-    pub visual: VisualConfig,
-    pub input: InputConfig,
     pub keyboard: KeyboardConfig,
+    pub(crate) pointer: crate::config::pointer::PointerConfig,
+    pub(crate) mouse_bindings: Vec<binding::MouseBinding>,
+    pub(crate) device_bindings: Vec<binding::DeviceBinding>,
+    pub(crate) axis_bindings: Vec<binding::AxisBinding>,
     pub(crate) key_bindings: Vec<KeyBinding>,
-    pub(crate) mouse_bindings: Vec<MouseBinding>,
-    pub(crate) axis_bindings: Vec<AxisBinding>,
-    pub(crate) gesture_bindings: Vec<GestureBinding>,
-    pub(crate) switch_bindings: Vec<SwitchBinding>,
     pub env: Vec<(String, String)>,
     pub exec: Vec<String>,
     pub exec_once: Vec<String>,
@@ -420,14 +332,12 @@ impl Default for MangoConfig {
             source_path: None,
             loaded_files: Vec::new(),
             layout: LayoutConfig::default(),
-            visual: VisualConfig::default(),
-            input: InputConfig::default(),
             keyboard: KeyboardConfig::default(),
-            key_bindings: default_vt_bindings(),
+            pointer: crate::config::pointer::PointerConfig::default(),
             mouse_bindings: Vec::new(),
+            device_bindings: Vec::new(),
             axis_bindings: Vec::new(),
-            gesture_bindings: Vec::new(),
-            switch_bindings: Vec::new(),
+            key_bindings: default_vt_bindings(),
             env: Vec::new(),
             exec: Vec::new(),
             exec_once: Vec::new(),
@@ -469,12 +379,11 @@ impl MangoConfig {
             return Err(format!("option '{key}' cannot be applied at runtime"));
         }
         let mut errors = ConfigErrorStore::new();
-        let _ = schema::parse_and_apply_global(
+        let deferred = schema::parse_and_apply_global(
             schema::AppliedTargets {
                 layout: &mut self.layout,
-                visual: &mut self.visual,
-                input: &mut self.input,
                 keyboard: &mut self.keyboard,
+                pointer: &mut self.pointer,
             },
             spec,
             value,
@@ -485,6 +394,9 @@ impl MangoConfig {
         );
         if errors.has_errors() {
             return Err(errors.format_detailed_report());
+        }
+        if let Some(reason) = deferred {
+            return Err(format!("{key}: {reason}"));
         }
         Ok(())
     }
@@ -497,6 +409,7 @@ impl MangoConfig {
         monitor: Option<MonitorMatch<'_>>,
     ) -> ResolvedTagSettings {
         let mut resolved = ResolvedTagSettings {
+            no_render_border: false,
             layout: Layout::default(),
             master_count: self.layout.default_master_count,
             master_factor: self.layout.default_master_factor,
@@ -504,7 +417,6 @@ impl MangoConfig {
             scroller_default_proportion_single: self.layout.scroller_default_proportion_single,
             scroller_ignore_proportion_single: self.layout.scroller_ignore_proportion_single,
             open_as_floating: false,
-            no_render_border: false,
         };
         if !(1..=self.layout.tag_count).contains(&tag_number) {
             return resolved;
@@ -538,11 +450,11 @@ impl MangoConfig {
             if let Some(ignore) = rule.scroller_ignore_proportion_single {
                 resolved.scroller_ignore_proportion_single = ignore;
             }
-            if let Some(open_float) = rule.open_as_floating {
-                resolved.open_as_floating = open_float;
-            }
             if let Some(no_border) = rule.no_render_border {
                 resolved.no_render_border = no_border;
+            }
+            if let Some(open_float) = rule.open_as_floating {
+                resolved.open_as_floating = open_float;
             }
         }
         resolved

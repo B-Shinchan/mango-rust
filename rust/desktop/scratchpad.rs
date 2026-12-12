@@ -42,17 +42,26 @@ impl Desktop {
             .remove_client_layout_states(entry.id, &self.config.layout);
         self.space.unmap_elem(&entry.window);
         entry.window.set_activated(false);
+        entry.set_suspended(true);
         if let Some(toplevel) = entry.window.toplevel() {
-            toplevel
-                .with_pending_state(|pending| pending.states.set(xdg_toplevel::State::Suspended));
             toplevel.send_pending_configure();
-        }
-        #[cfg(feature = "xwayland")]
-        if let Some(surface) = entry.window.x11_surface() {
-            let _ = surface.set_suspended(true);
         }
         self.windows.push(entry);
         self.relayout();
+    }
+
+    pub(super) fn unminimize(&mut self, index: usize) {
+        let entry = &mut self.windows[index];
+        if let Some(Scratchpad::Hidden { was_floating }) = entry.scratchpad {
+            entry.scratchpad = None;
+            entry.floating = was_floating;
+            entry.set_suspended(false);
+            let toplevel = entry.window.toplevel().cloned();
+            self.relayout();
+            if let Some(toplevel) = toplevel {
+                toplevel.send_pending_configure();
+            }
+        }
     }
 
     pub(crate) fn restore_minimized(&mut self) {
@@ -139,16 +148,27 @@ impl Desktop {
             }
             entry.float_geometry = Some(geometry);
         }
-        if let Some(toplevel) = entry.window.toplevel() {
-            toplevel
-                .with_pending_state(|pending| pending.states.unset(xdg_toplevel::State::Suspended));
-        }
-        #[cfg(feature = "xwayland")]
-        if let Some(surface) = entry.window.x11_surface() {
-            let _ = surface.set_suspended(false);
-        }
+        entry.set_suspended(false);
         let state = self.output_states.state_for_mut(Some(name));
         state.set_focus(state.view.first(), Some(entry.window.clone()));
         self.relayout();
+    }
+}
+
+impl ClientWindow {
+    fn set_suspended(&self, suspended: bool) {
+        if let Some(toplevel) = self.window.toplevel() {
+            toplevel.with_pending_state(|pending| {
+                if suspended {
+                    pending.states.set(xdg_toplevel::State::Suspended);
+                } else {
+                    pending.states.unset(xdg_toplevel::State::Suspended);
+                }
+            });
+        }
+        #[cfg(feature = "xwayland")]
+        if let Some(surface) = self.window.x11_surface() {
+            let _ = surface.set_suspended(suspended);
+        }
     }
 }

@@ -84,6 +84,8 @@ fn shipped_conf_and_toml_configs_parse_cleanly_with_identical_layout_defaults() 
     assert_eq!(
         conf.layout,
         crate::config::LayoutConfig {
+            focus_color: crate::common::types::ColorRgba::from_u32_rgba(0xc9b890ff),
+            root_color: crate::common::types::ColorRgba::from_u32_rgba(0x201b14ff),
             scroller_default_proportion: 0.8,
             scroller_proportion_preset: vec![0.5, 0.8, 1.0],
             ..crate::config::LayoutConfig::default()
@@ -278,7 +280,7 @@ fn explicit_missing_file_returns_error_and_default_search_without_files_uses_def
     let err = MangoConfig::load(Some(Path::new("/nonexistent/mango/config.conf"))).unwrap_err();
     assert!(err.to_string().contains("/nonexistent/mango/config.conf"));
 
-    // Unsupported fields (e.g. window_rule.no_border, tag_rule.no_hide) are valid upstream
+    // Unsupported fields (e.g. tag_rule.no_hide) are valid upstream
     // syntax tracked explicitly as unapplied without error.
     let dir = tempfile::tempdir().unwrap();
     let deferred_conf = dir.path().join("deferred.conf");
@@ -916,11 +918,6 @@ offset_x = 20
     assert_eq!(r2.is_floating, Some(false));
     assert!(r2.matches(None, Some("Welcome to Mango")));
 
-    assert_eq!(r0.width, Some(800.0));
-    assert_eq!(r0.height, Some(600.0));
-    assert_eq!(r1.no_border, Some(true));
-    assert_eq!(conf.window_rules[3].offset_x, Some(20));
-
     let unapplied_keys: Vec<&str> = conf
         .unapplied_options
         .iter()
@@ -932,6 +929,10 @@ offset_x = 20
         .map(|u| u.key.as_str())
         .collect();
     assert_eq!(unapplied_keys, toml_unapplied_keys);
+    assert_eq!(conf.window_rules[0].width, Some(800.));
+    assert_eq!(conf.window_rules[0].height, Some(600.));
+    assert_eq!(conf.window_rules[1].no_border, Some(true));
+    assert_eq!(conf.window_rules[3].offset_x, Some(20));
     for applied_key in [
         "window_rule.width",
         "window_rule.height",
@@ -1009,6 +1010,105 @@ unknown_toml_rule_key = 1
     assert!(treport.contains("window_rule.title"));
     assert!(treport.contains("unknown window rule option 'unknown_toml_rule_key'"));
     assert!(treport.contains("window_rule_once"));
+}
+
+#[test]
+fn wheel_bindings_match_shipped_modes_modifiers_and_actions() {
+    use crate::config::binding::{AxisBinding, BindModifiers};
+    let mods = BindModifiers::parse("SUPER").unwrap();
+    for name in ["config.conf", "config.toml"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join(name);
+        let cfg = crate::config::MangoConfig::load(Some(&path)).unwrap();
+        for (dir, verb) in [
+            ("up", "viewtoleft_have_client"),
+            ("down", "viewtoright_have_client"),
+        ] {
+            let b = cfg
+                .axis_bindings
+                .iter()
+                .find(|b| b.matches("default", mods, dir))
+                .unwrap();
+            assert!(!b.matches("other", mods, dir));
+            assert!(!b.matches("default", BindModifiers::default(), dir));
+            assert_eq!(
+                b.action,
+                crate::dispatch::DispatchAction::parse_bind_parts(verb, None).unwrap()
+            );
+        }
+    }
+    assert!(
+        AxisBinding::parse("common", "SUPER,ALLDIR,quit")
+            .unwrap()
+            .matches("other", mods, "left")
+    );
+    assert!(AxisBinding::parse("default", "SUPER,diagonal,quit").is_err());
+}
+
+#[test]
+fn mouse_bindings_match_in_both_formats_and_reject_invalid_codes() {
+    use crate::config::binding::{BindModifiers, MouseAction, MouseBinding};
+    let conf = MangoConfig::load(Some(&shipped_asset("config.conf"))).unwrap();
+    let toml = MangoConfig::load(Some(&shipped_asset("config.toml"))).unwrap();
+    assert_eq!(conf.mouse_bindings, toml.mouse_bindings);
+    let mods = BindModifiers::parse("super").unwrap();
+    for (button, action) in [(0x110, MouseAction::Move), (0x111, MouseAction::Resize)] {
+        let b = conf
+            .mouse_bindings
+            .iter()
+            .find(|b| b.matches("default", mods, button))
+            .unwrap();
+        assert_eq!(b.action, action);
+        assert!(!b.matches("other", mods, button));
+        assert!(!b.matches("default", BindModifiers::default(), button));
+    }
+    let b = MouseBinding::parse("common", "SUPER,code:275,quit").unwrap();
+    assert!(b.matches("other", mods, 0x113));
+    for key in [
+        "code:-1",
+        "code:4294967295",
+        "code:275oops",
+        "button_unknown",
+    ] {
+        assert!(MouseBinding::parse("common", &format!("SUPER,{key},quit")).is_err());
+    }
+}
+
+#[test]
+fn device_bindings_and_shadows_match_across_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("input.conf");
+    let b = dir.path().join("input.toml");
+    fs::write(&a,"shadows=1\nshadows_position_x=-4\nswipe_min_threshold=17\ngesturebind=SUPER+SHIFT,left,3,focusdir,left\nswitchbind=fold,toggle_render_border\n").unwrap();
+    fs::write(
+        &b,
+        r#"[global]
+shadows=1
+shadows_position_x=-4
+swipe_min_threshold=17
+[gesturebind.default]
+"SUPER+SHIFT+left+3"="focusdir,left"
+[switchbind.default]
+"fold"="toggle_render_border"
+"#,
+    )
+    .unwrap();
+    let conf = MangoConfig::load_for_check(Some(&a)).unwrap();
+    let toml = MangoConfig::load_for_check(Some(&b)).unwrap();
+    for cfg in [&conf, &toml] {
+        assert!(
+            !cfg.errors.has_errors(),
+            "{}",
+            cfg.errors.format_detailed_report()
+        );
+        assert_eq!(cfg.device_bindings.len(), 2);
+        assert!(cfg.layout.shadows);
+        assert_eq!(cfg.layout.shadows_position_x, -4);
+        assert_eq!(cfg.layout.swipe_min_threshold, 17.);
+        assert!(cfg.unapplied_options.is_empty());
+    }
+    assert_eq!(conf.device_bindings, toml.device_bindings);
 }
 
 #[test]
@@ -1112,39 +1212,19 @@ trackpad_scroll_factor = 0.75
         "{}",
         toml_cfg.errors.format_detailed_report()
     );
-    assert_eq!(conf.visual, toml_cfg.visual);
-    assert_eq!(conf.input, toml_cfg.input);
-    assert_eq!(conf.visual.border_px, 6);
-    assert!(conf.visual.shadows);
-    assert!(!conf.visual.shadow_only_floating);
-    assert!(conf.visual.dim_enable);
-    assert!(conf.visual.no_border_when_single);
-    assert!(conf.visual.monocle_no_border);
+    assert_eq!(conf.layout, toml_cfg.layout);
+    assert_eq!(conf.pointer, toml_cfg.pointer);
     assert!(!conf.layout.sloppy_focus);
-    assert_eq!(conf.layout.axis_bind_apply_timeout, 250);
-    assert!((conf.layout.swipe_min_threshold - 3.5).abs() < 1e-6);
-    assert!(!conf.input.tap_to_click);
-    assert!(conf.input.trackpad_natural_scrolling);
-    assert_eq!(
-        conf.input.mouse_accel_profile,
-        Some(crate::config::AccelProfileConfig::Flat)
-    );
-    assert!((conf.input.mouse_accel_speed - (-0.4)).abs() < 1e-5);
-    assert_eq!(
-        conf.input.button_map,
-        crate::config::TapButtonMapConfig::LeftMiddleRight
-    );
-    assert_eq!(conf.mouse_bindings.len(), 2);
-    assert_eq!(toml_cfg.mouse_bindings.len(), 2);
-    assert_eq!(conf.axis_bindings.len(), 1);
-    assert_eq!(toml_cfg.axis_bindings.len(), 1);
-    assert_eq!(conf.gesture_bindings.len(), 1);
-    assert_eq!(toml_cfg.gesture_bindings.len(), 1);
-    assert_eq!(conf.switch_bindings.len(), 1);
-    assert_eq!(toml_cfg.switch_bindings.len(), 1);
-    assert!(
-        conf.unapplied_options.is_empty(),
-        "unexpected unapplied options: {:?}",
-        conf.unapplied_options
-    );
+    assert_eq!(conf.pointer.timeout_ms, 250);
+    assert_eq!(conf.layout.swipe_min_threshold, 3.5);
+    assert_eq!(conf.pointer.button_map, 1);
+    assert_eq!(conf.pointer.mouse.profile, 1);
+    assert!(!conf.pointer.tap);
+    assert!(conf.pointer.trackpad.natural);
+    assert_eq!(conf.pointer.mouse.speed, -0.4);
+    for cfg in [&conf, &toml_cfg] {
+        assert_eq!(cfg.mouse_bindings.len(), 2);
+        assert_eq!(cfg.axis_bindings.len(), 1);
+        assert_eq!(cfg.device_bindings.len(), 2);
+    }
 }
