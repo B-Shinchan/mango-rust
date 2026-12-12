@@ -112,3 +112,37 @@ impl XdgActivationHandler for Desktop {
 }
 
 delegate_xdg_activation!(Desktop);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn spawned_clients_receive_distinct_trusted_tokens_and_expired_tokens_are_pruned() {
+        let display = Display::<Desktop>::new().unwrap();
+        let mut desktop = Desktop::new(display.handle()).unwrap();
+        let mut expired = XdgActivationTokenData::default();
+        expired.timestamp -= TOKEN_LIFETIME;
+        desktop.xdg_activation.create_external_token(expired);
+
+        let mut issued = Vec::new();
+        for _ in 0..2 {
+            let env = desktop.spawn_environment();
+            let (_, token) = env
+                .iter()
+                .rev()
+                .find(|(name, _)| name == "XDG_ACTIVATION_TOKEN")
+                .unwrap();
+            assert!(
+                desktop
+                    .xdg_activation
+                    .tokens()
+                    .any(|(key, data)| key.as_str() == token && data.client_id.is_none())
+            );
+            issued.push(token.clone());
+        }
+        assert_ne!(issued[0], issued[1]);
+        assert_eq!(desktop.xdg_activation.tokens().count(), 2);
+    }
+}
