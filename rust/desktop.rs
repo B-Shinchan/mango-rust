@@ -177,6 +177,7 @@ impl Desktop {
         )?;
         seat.add_pointer();
 
+        smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Self>(&display);
         let primary = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<
             Self,
         >(&display);

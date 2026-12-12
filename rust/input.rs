@@ -355,6 +355,9 @@ impl Desktop {
     fn refresh_pointer_focus(&mut self, time: u32) {
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
+            if pointer.current_focus() != self.surface_under(location).map(|(surface, _)| surface) {
+                self.release_pointer_constraint();
+            }
             pointer.motion(
                 self,
                 self.surface_under(location),
@@ -371,6 +374,7 @@ impl Desktop {
     pub(crate) fn release_host_input(&mut self, time: u32) {
         self.shortcut_repeat = None;
         self.last_hold_keycode = None;
+        self.release_pointer_constraint();
         self.finish_drag(None);
         if let Some(keyboard) = self.seat.get_keyboard() {
             for key in keyboard.pressed_keys() {
@@ -406,6 +410,10 @@ impl Desktop {
                     },
                 );
                 let point = clamp_point_to_space(&self.space, origin + delta);
+                let Some(point) = self.constrained_motion(&pointer, point) else {
+                    pointer.frame(self);
+                    return;
+                };
                 self.update_window_drag(point);
                 pointer.motion(
                     self,
@@ -435,6 +443,10 @@ impl Desktop {
                     &self.space,
                     event.position_transformed(bounds.size) + bounds.loc.to_f64(),
                 );
+                let Some(point) = self.constrained_motion(&pointer, point) else {
+                    pointer.frame(self);
+                    return;
+                };
                 self.update_window_drag(point);
                 pointer.motion(
                     self,
