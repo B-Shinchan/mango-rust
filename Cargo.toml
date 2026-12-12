@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-or-later"
 description = "A Rust port of the Mango Wayland compositor"
-repository = "https://github.com/B-Shinchan/mango-rust"
+repository = "https://github.com/B-Shinchan/mangowm-rust"
 publish = false
 default-run = "mango-rust"
 

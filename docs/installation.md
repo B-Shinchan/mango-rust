@@ -190,13 +190,13 @@ Use a secondary session after the native test passes and you have verified the d
 Add the Rust flake to your existing system configuration. Substitute a verified published commit for `<verified-commit>`, and keep the corresponding `flake.lock` with the system configuration. Your host's `nixpkgs` input can stay on its existing pin.
 
 ```nix
-inputs.mango-rust.url = "github:B-Shinchan/mango-rust/<verified-commit>";
+inputs.mango-rust.url = "github:B-Shinchan/mangowm-rust/<verified-commit>";
 ```
 
 For a local build-only candidate, use a reviewed local branch and commit. This input path is specific to the machine. [Nix flake references](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix3-flake.html)
 
 ```nix
-inputs.mango-rust.url = "git+file:///absolute/path/to/mango-rust?ref=<branch>&rev=<verified-commit>";
+inputs.mango-rust.url = "git+file:///absolute/path/to/mangowm-rust?ref=<branch>&rev=<verified-commit>";
 ```
 
 Both modules build Mango with the package set supplied by their host. Use Home Manager's `useGlobalPkgs` when sharing the NixOS package set. Overriding the package with a standalone flake output can mix an older glibc with newer Mesa drivers in `/run/opengl-driver`. Check EGL loader errors before assuming the GPU is missing. For build-only staging set `addLoginEntry = false;` and keep the current default session.
