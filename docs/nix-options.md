@@ -84,6 +84,38 @@ true
 *Declared by:*
  - [\<mango/nix/nixos-modules\.nix>](https://github.com/mangowm/mango/blob/main/nix/nixos-modules.nix)
 
+
+
+### manageSession
+
+
+
+Whether to enable importing the Mango login environment and managing mango-session\.target\.
+
+
+
+*Type:*
+boolean
+
+
+
+*Default:*
+
+```nix
+false
+```
+
+
+
+*Example:*
+
+```nix
+true
+```
+
+*Declared by:*
+ - [\<mango/nix/nixos-modules\.nix>](https://github.com/mangowm/mango/blob/main/nix/nixos-modules.nix)
+
 ## Home Manager
 
 **Configure mangowm declaratively via `wayland.windowManager.mango`.**
@@ -392,7 +424,6 @@ list of string
 
 ```nix
 [
-  "systemctl --user reset-failed"
   "systemctl --user start mango-session.target"
 ]
 ```
@@ -421,6 +452,8 @@ list of string
 [
   "DISPLAY"
   "WAYLAND_DISPLAY"
+  "MANGO_INSTANCE_SIGNATURE"
+  "XDG_SESSION_DESKTOP"
   "XDG_CURRENT_DESKTOP"
   "XDG_SESSION_TYPE"
   "NIXOS_OZONE_WL"
