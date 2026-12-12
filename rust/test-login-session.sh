@@ -40,7 +40,11 @@ SH
 cat >"$sandbox/bin/systemctl" <<'SH'
 #!/usr/bin/env bash
 echo "$*" >>"$sandbox/events"
-if [[ $2 == is-active ]]; then exit "$already_active"; fi
+if [[ $2 == is-active ]]; then
+    if [[ $# == 4 ]]; then exit "${replacement:-3}"; fi
+    [[ $* == *"graphical-session.target" ]] || exit 1
+    exit "$already_active"
+fi
 SH
 cat >"$sandbox/bin/dbus-update-activation-environment" <<'SH'
 #!/usr/bin/env bash
@@ -51,13 +55,23 @@ export NIRI_SOCKET=host DISPLAY=:99 WAYLAND_DISPLAY=host
 export already_active=0
 if "$sandbox/bin/mango-session"; then exit 1; fi
 [[ $(wc -l <"$sandbox/events") == 1 ]]
+export already_active=1
+if "$sandbox/bin/mango-session"; then exit 1; fi
+[[ $(wc -l <"$sandbox/events") == 2 ]]
+: >"$sandbox/events"
 export already_active=3
 status=0
 "$sandbox/bin/mango-session" || status=$?
 [[ $status == 23 ]]
 mapfile -t events < "$sandbox/events"
-[[ ${events[2]} == "import wayland-test test-ipc --systemd "* ]]
-[[ ${events[3]} == "--user start mango-session.target" ]]
+[[ ${events[1]} == "import wayland-test test-ipc --systemd "* ]]
+[[ ${events[2]} == "--user start mango-session.target" ]]
 [[ ${events[4]} == "--user stop mango-session.target" ]]
 [[ ${events[5]} == *"WAYLAND_DISPLAY= DISPLAY= MANGO_INSTANCE_SIGNATURE="* ]]
+export replacement=0
+: >"$sandbox/events"
+status=0
+"$sandbox/bin/mango-session" || status=$?
+[[ $status == 23 && $(wc -l <"$sandbox/events") == 4 ]]
+[[ $(tail -1 "$sandbox/events") == "--user is-active --quiet niri.service" ]]
 echo 'Login wrapper isolation, activation order, failure status and cleanup passed'
