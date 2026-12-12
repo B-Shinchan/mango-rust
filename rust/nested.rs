@@ -135,7 +135,9 @@ pub(crate) fn run_with_readiness(
             (Some(frame), Some(repeat)) => Some(frame.min(repeat)),
             (frame, repeat) => frame.or(repeat),
         };
-        event_loop.dispatch(timeout, &mut ready)?;
+        let idle_timeout = desktop.poll_idle(now);
+        display.flush_clients()?;
+        event_loop.dispatch(timeout.into_iter().chain(idle_timeout).min(), &mut ready)?;
         for stream in ready.clients.drain(..) {
             let client_state = Arc::new(ClientState::for_connection(&stream));
             if let Err(error) = desktop.display.insert_client(stream, client_state) {

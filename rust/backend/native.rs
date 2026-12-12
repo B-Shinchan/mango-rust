@@ -1196,6 +1196,7 @@ pub(crate) fn run_with_readiness(
     state.render_all(&handle);
 
     while state.running && !state.desktop.should_quit() {
+        let idle_timeout = state.desktop.poll_idle(Instant::now());
         display.flush_clients()?;
         let repeat_timeout = (!state.paused)
             .then(|| state.desktop.next_shortcut_repeat_timeout(Instant::now()))
@@ -1203,7 +1204,10 @@ pub(crate) fn run_with_readiness(
         let dispatch_timeout = Some(repeat_timeout.map_or(Duration::from_millis(16), |d| {
             d.min(Duration::from_millis(16))
         }));
-        event_loop.dispatch(dispatch_timeout, &mut state)?;
+        event_loop.dispatch(
+            dispatch_timeout.into_iter().chain(idle_timeout).min(),
+            &mut state,
+        )?;
 
         let mut redraw_all = x11.dispatch(&mut state.desktop);
         let session_events = std::mem::take(&mut state.session_events);

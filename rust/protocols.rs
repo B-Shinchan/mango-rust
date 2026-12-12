@@ -2,6 +2,7 @@ use std::os::unix::net::UnixStream;
 
 #[cfg(test)]
 mod clipboard_tests;
+pub(crate) mod idle;
 mod surface_preferences;
 
 use smithay::{

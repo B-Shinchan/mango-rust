@@ -380,6 +380,12 @@ impl Desktop {
     }
 
     pub(crate) fn input<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        if !matches!(
+            event,
+            InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+        ) {
+            self.idle.activity(Instant::now());
+        }
         match event {
             InputEvent::Keyboard { event, .. } => {
                 self.key(event.key_code(), event.state(), event.time_msec());

@@ -661,12 +661,12 @@ pub(crate) const GLOBAL_OPTIONS: &[GlobalOptionSpec] = &[
     opt!("numlock_on", DEFER_INPUT, GlobalValueKind::BoolInt),
     opt!(
         "idle_inhibit_ignore_visible",
-        DEFER_WM,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!(
         "idle_inhibit_when_fullscreen",
-        DEFER_WM,
+        OptionHandling::Applied,
         GlobalValueKind::BoolInt
     ),
     opt!("repeat_rate", OptionHandling::Applied),
@@ -1007,6 +1007,16 @@ fn apply_layout_option(
         "gap_outer_vertical" => {
             if let Some(v) = parse_ranged_i32(key, trimmed, 0, 1000, file, line, raw_line, errors) {
                 layout.gap_outer_vertical = v;
+            }
+        }
+        "idle_inhibit_when_fullscreen" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.idle_inhibit_when_fullscreen = v;
+            }
+        }
+        "idle_inhibit_ignore_visible" => {
+            if let Some(v) = parse_strict_bool(key, trimmed, file, line, raw_line, errors) {
+                layout.idle_inhibit_ignore_visible = v;
             }
         }
         "smart_gaps" => {
